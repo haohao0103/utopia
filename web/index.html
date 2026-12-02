@@ -5,13 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!-- 标签页图标：public/favicon.svg 原样进产物根目录，由服务端托管 -->
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- 字体样式表异步加载：head 里的同步 <link rel=stylesheet> 是渲染阻塞的，
+         离线/内网环境连不上 Google Fonts 时整页白屏直到浏览器超时（实测踩过）。
+         media=print + onload 切回 all：字体连不上也只是回落系统字体，页面照常渲染 -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Manrope:wght@500;600;700&display=swap"
+      media="print"
+      onload="this.media='all'"
     />
-    <title>Utopia</title>
+    <title>本体引擎</title>
     <!-- 首帧前定主题：与 src/theme.ts 同一套解法。放在 head 里、样式之前，
          刷新时才不会先闪一下暗底再变浅 -->
     <script>

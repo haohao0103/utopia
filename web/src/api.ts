@@ -116,6 +116,7 @@ export type ScenarioPack = {
   summary: { zh: string; en: string };
   classes: number;
   properties: number;
+  rules: number;
   questions: number;
 };
 

@@ -19,6 +19,7 @@ vi.hoisted(() => {
 });
 
 import {
+  factHoldsAt,
   fmtInterval,
   proofIndentClass,
   PROOF_INDENT_CAP,
@@ -54,6 +55,32 @@ const base: EntityFact = {
 };
 
 const isoDay = "2024-03-15T00:00:00Z";
+
+describe("factHoldsAt", () => {
+  const sept = "2026-09-01T00:00:00.000Z";
+  const nov = "2026-11-30T00:00:00.000Z";
+
+  it("9 月成立的旧值在 9 月是现行、在 11 月折进 past", () => {
+    const old = {
+      ...base,
+      holds_from: "2026-08-05T00:00:00Z",
+      holds_to: "2026-10-09T00:00:00Z",
+    };
+    expect(factHoldsAt(old, sept)).toBe(true);
+    expect(factHoldsAt(old, nov)).toBe(false);
+  });
+
+  it("10 月才成立的新值在 9 月不算现行", () => {
+    const fresh = { ...base, holds_from: "2026-10-09T00:00:00Z", holds_to: null };
+    expect(factHoldsAt(fresh, sept)).toBe(false);
+    expect(factHoldsAt(fresh, nov)).toBe(true);
+  });
+
+  it("开放区间：没起点一直都在，没终点一直持续", () => {
+    expect(factHoldsAt(base, sept)).toBe(true);
+    expect(factHoldsAt({ ...base, holds_to: sept }, sept)).toBe(false); // to 是开区间
+  });
+});
 
 describe("fmtInterval", () => {
   it("eternal 不画区间", () => {

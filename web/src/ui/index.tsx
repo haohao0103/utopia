@@ -78,9 +78,7 @@ export function Wordmark({ className }: { className?: string }) {
   return (
     <a
       href={S.app.siteUrl}
-      target="_blank"
-      rel="noreferrer"
-      title="utopia.bi"
+      title={S.app.name}
       className={cn("relative inline-flex text-ink", className)}
       style={{ fontFamily: "var(--font-brand)", letterSpacing: "0.01em" }}
     >

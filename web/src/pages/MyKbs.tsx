@@ -357,7 +357,7 @@ function NewKbModal({
             options={(scenarioPacks.data?.packs ?? []).map((p) => ({
               value: p.id,
               label: p.name[lang],
-              hint: `${p.summary[lang]} · ${S.settings.kbs.scenariosCount(p.classes, p.properties, p.questions)}`,
+              hint: `${p.summary[lang]} · ${S.settings.kbs.scenariosCount(p.classes, p.properties, p.rules, p.questions)}`,
             }))}
             placeholder={S.settings.kbs.scenariosPick}
             emptyHint={S.settings.kbs.scenariosNone}
@@ -377,4 +377,3 @@ function NewKbModal({
     </Dialog>
   );
 }
-
