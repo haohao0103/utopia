@@ -1,0 +1,876 @@
+{
+  "id": "profile-assets",
+  "name": {
+    "zh": "画像运营资产",
+    "en": "Profile operation assets"
+  },
+  "summary": {
+    "zh": "画像平台的人群、标签、策略及其血缘：谁圈了谁、谁依赖谁、口径是什么、停用一个标签会影响谁",
+    "en": "Crowds, tags and strategies on a profile platform with their lineage: who selects whom, who depends on whom, what a definition means, and what a retired tag affects"
+  },
+  "classes": [
+    {
+      "key": "crowd",
+      "label": {
+        "zh": "人群",
+        "en": "Crowd"
+      },
+      "description": {
+        "zh": "画像平台上圈定的一组对象：司机、用户、搬家小哥或企业。有自己的名称、业务意图和圈选规则，可被策略引用或被其他人群复用。原文写「大车司机车贴提醒人群」「纯新客人群」。",
+        "en": "A crowd defined on the profile platform: a set of drivers, users, movers or companies. It has a name, a business intent and selection rules, and a strategy or another crowd may reuse it."
+      }
+    },
+    {
+      "key": "tag",
+      "label": {
+        "zh": "标签",
+        "en": "Tag"
+      },
+      "description": {
+        "zh": "画像平台上的一个标签或画像字段，有口径定义、更新周期和状态。原文写「车型标签」「月活标签」「司机认证城市」。",
+        "en": "A tag or profile attribute on the platform, with a definition, an update cycle and a status."
+      }
+    },
+    {
+      "key": "strategy",
+      "label": {
+        "zh": "策略",
+        "en": "Strategy"
+      },
+      "description": {
+        "zh": "由流程画布承载的运营策略或动作：外呼、短信、补贴发放、触达。引用人群并面向某类业务对象。原文写「AI外呼」「车贴到期提醒」「司机补贴发放」。",
+        "en": "An operational strategy or action carried by a flow canvas: an outbound call, a message, a subsidy payout. It references a crowd and targets some kind of business object."
+      }
+    },
+    {
+      "key": "operator",
+      "label": {
+        "zh": "运营",
+        "en": "Operator"
+      },
+      "description": {
+        "zh": "创建或负责人群、标签、策略的运营人员或运营团队。原文写「运力中心-司机体验部-司机关怀组」「稳定性团队」。",
+        "en": "An operator or operations team who creates or owns crowds, tags and strategies."
+      }
+    },
+    {
+      "key": "subject",
+      "label": {
+        "zh": "业务主体",
+        "en": "Business subject"
+      },
+      "description": {
+        "zh": "画像所刻画或策略所触达的业务对象类型：用户、司机、搬家小哥、企业、订单。只作为类型出现，不记录个体。",
+        "en": "The kind of business object a profile describes or a strategy reaches: user, driver, mover, company, order. Appears only as a type, not as individuals."
+      }
+    },
+    {
+      "key": "crowd_needs_review",
+      "parents": [
+        "crowd"
+      ],
+      "label": {
+        "zh": "待复核人群",
+        "en": "Crowd needing review"
+      },
+      "description": {
+        "zh": "由业务规则归类的人群子类：口径失效的人群被规则归到这里，供复核队列圈出。归类是派生的（is_a），不改人群断言的类；上游恢复后归类随前提退场。",
+        "en": "The rule-concluded crowd subclass: crowds with a stale caliber are typed here for the review queue. The typing is derived (is_a) and never replaces the asserted class; it retires with its premises when the upstream is restored."
+      }
+    }
+  ],
+  "attributes": [
+    {
+      "key": "crowd_name",
+      "host": "crowd",
+      "label": {
+        "zh": "人群名称",
+        "en": "Crowd name"
+      },
+      "description": {
+        "zh": "人群在平台上的名称，体现业务意图。原文写「人群名称为大车司机车贴提醒」。",
+        "en": "The crowd's name on the platform, which carries the business intent."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "business_intent",
+      "host": "crowd",
+      "label": {
+        "zh": "业务意图",
+        "en": "Business intent"
+      },
+      "description": {
+        "zh": "运营想圈的对象的文字描述，和人群名称可能不一致。原文写「意图：圈选所有大车司机」「希望覆盖已认证的大车司机」。",
+        "en": "What the operator meant to select, in words; may disagree with the name."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "crowd_status",
+      "host": "crowd",
+      "label": {
+        "zh": "人群状态",
+        "en": "Crowd status"
+      },
+      "description": {
+        "zh": "人群的生命周期状态，取值：草稿、已上线、已停用。原文写「状态：已上线」。",
+        "en": "The crowd's lifecycle status: draft, online or retired."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "crowd_size",
+      "host": "crowd",
+      "label": {
+        "zh": "人群量级",
+        "en": "Crowd size"
+      },
+      "description": {
+        "zh": "人群当前命中的对象数量，单位是人。原文写「人群量级 12.4 万」「命中 85000 人」。",
+        "en": "How many objects a crowd currently matches, in persons."
+      },
+      "datatype": "number",
+      "unit": "人",
+      "functional": false
+    },
+    {
+      "key": "owner_team",
+      "host": "crowd",
+      "label": {
+        "zh": "负责团队",
+        "en": "Owner team"
+      },
+      "description": {
+        "zh": "负责该人群的运营团队名称。原文写「负责团队：运力中心-司机体验部」。",
+        "en": "The operations team responsible for the crowd."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_name",
+      "host": "tag",
+      "label": {
+        "zh": "标签名称",
+        "en": "Tag name"
+      },
+      "description": {
+        "zh": "标签的名称。原文写「车型标签」「月活」。",
+        "en": "The tag's name."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_definition",
+      "host": "tag",
+      "label": {
+        "zh": "口径定义",
+        "en": "Definition"
+      },
+      "description": {
+        "zh": "标签的统计口径，一句话说明怎么算。原文写「近 30 天内有完单的司机」「按车型字段取值，大型车为大车」。",
+        "en": "The tag's statistical definition, in one sentence."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_status",
+      "host": "tag",
+      "label": {
+        "zh": "标签状态",
+        "en": "Tag status"
+      },
+      "description": {
+        "zh": "标签的状态，取值：已上线、已停用、开发中。原文写「标签已停用」「状态：已上线」。",
+        "en": "The tag's status: online, retired or in development."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "update_cycle",
+      "host": "tag",
+      "label": {
+        "zh": "更新周期",
+        "en": "Update cycle"
+      },
+      "description": {
+        "zh": "标签多久重新计算一次。原文写「T+1 更新」「每小时更新」。",
+        "en": "How often the tag is recomputed."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_impact_flag",
+      "host": "tag",
+      "label": {
+        "zh": "停用影响标记",
+        "en": "Retirement impact flag"
+      },
+      "description": {
+        "zh": "由业务规则推出的标签影响标记：状态为已停用时标为「影响中」。不是文档原文；下游的圈选告警规则经连接边在标签这一侧读它（规则链，0030）。停用被更正后标记随前提退场。",
+        "en": "The rule-concluded impact flag on a tag: marked as impacting while the status reads retired. Not document text; the downstream selection-alert rule reads it on the tag side across the join edge (rule chaining, 0030). It retires with its premises when the retirement is corrected."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "crowd_caliber_status",
+      "host": "crowd",
+      "label": {
+        "zh": "口径状态",
+        "en": "Caliber status"
+      },
+      "description": {
+        "zh": "人群的口径判定，取值：有效、口径失效。可由原文断言，也可经对话受控写回（remember → 人工审核）写入。下游的待复核归类与策略告警规则读它；失效读数被撤回后下游派生结论随前提退场。",
+        "en": "The caliber judgment on a crowd: valid or stale. It can be asserted from the text or written through governed chat write-back (remember → human review). The downstream needs-review typing and strategy-alert rules read it; when the stale reading is retracted the downstream conclusions retire with their premises."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "strategy_name",
+      "host": "strategy",
+      "label": {
+        "zh": "策略名称",
+        "en": "Strategy name"
+      },
+      "description": {
+        "zh": "策略或动作的名称。原文写「车贴到期提醒」「AI 托管外呼」。",
+        "en": "The strategy's or action's name."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "strategy_status",
+      "host": "strategy",
+      "label": {
+        "zh": "策略状态",
+        "en": "Strategy status"
+      },
+      "description": {
+        "zh": "策略的状态，取值：已上线、已停用、草稿。原文写「策略已上线」。",
+        "en": "The strategy's status: online, retired or draft."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "channel",
+      "host": "strategy",
+      "label": {
+        "zh": "触达渠道",
+        "en": "Channel"
+      },
+      "description": {
+        "zh": "策略触达对象的渠道。原文写「渠道：短信」「AI 外呼」。",
+        "en": "The channel a strategy reaches its audience through."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "launch_time",
+      "host": "strategy",
+      "label": {
+        "zh": "上线时间",
+        "en": "Launch time"
+      },
+      "description": {
+        "zh": "策略上线的时间。原文写「2023-07-11 上线」。",
+        "en": "When a strategy went live."
+      },
+      "datatype": "date",
+      "functional": true
+    },
+    {
+      "key": "operator_name",
+      "host": "operator",
+      "label": {
+        "zh": "姓名",
+        "en": "Name"
+      },
+      "description": {
+        "zh": "运营人员的姓名或团队名。原文写「张伟」「司机关怀组」。",
+        "en": "The operator's name or the team's name."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "department",
+      "host": "operator",
+      "label": {
+        "zh": "部门",
+        "en": "Department"
+      },
+      "description": {
+        "zh": "运营所属部门。原文写「运力中心-司机体验部」。",
+        "en": "The department an operator belongs to."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "subject_name",
+      "host": "subject",
+      "label": {
+        "zh": "主体名称",
+        "en": "Subject name"
+      },
+      "description": {
+        "zh": "业务主体类型的名称：用户、司机、搬家小哥、企业、订单。",
+        "en": "The name of a business subject type."
+      },
+      "datatype": "text",
+      "functional": true
+    }
+  ],
+  "relations": [
+    {
+      "key": "selects",
+      "label": {
+        "zh": "圈选",
+        "en": "Selects"
+      },
+      "description": {
+        "zh": "主语人群的圈选规则里用了宾语标签：「大车司机人群圈选车型标签」。边上带运算符、取值和时间窗口。方向：人群 → 标签。",
+        "en": "The subject crowd's selection rule uses the object tag. The edge carries an operator, a value and a time window. Direction: crowd → tag."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "tag"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "depends_on",
+      "label": {
+        "zh": "依赖",
+        "en": "Depends on"
+      },
+      "description": {
+        "zh": "主语人群在圈选时引用或复用了宾语人群：「纯新客人群依赖 30 天未活跃人群」。方向：人群 → 人群。",
+        "en": "The subject crowd references or reuses the object crowd. Direction: crowd → crowd."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "crowd"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "targets",
+      "label": {
+        "zh": "使用",
+        "en": "Uses"
+      },
+      "description": {
+        "zh": "主语策略引用宾语人群作为触达对象：「车贴到期提醒策略使用大车司机人群」。方向：策略 → 人群。",
+        "en": "The subject strategy uses the object crowd as its audience. Direction: strategy → crowd."
+      },
+      "domains": [
+        "strategy"
+      ],
+      "ranges": [
+        "crowd"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "strategy_caliber_alert",
+      "label": {
+        "zh": "口径告警",
+        "en": "Caliber alert"
+      },
+      "description": {
+        "zh": "由业务规则推出的告警边：策略使用的人群口径状态=口径失效时，推出「策略 口径告警 人群」。判据不是文档原文；口径读数被撤回后随前提一起退场。方向：策略 → 人群。",
+        "en": "The rule-concluded alert edge: when a crowd the strategy uses reads caliber_status=stale, the rule concludes strategy caliber_alert crowd. Not document text; retires with its premises when the caliber reading is retracted. Direction: strategy → crowd."
+      },
+      "domains": [
+        "strategy"
+      ],
+      "ranges": [
+        "crowd"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "crowd_retired_selection",
+      "label": {
+        "zh": "失效圈选",
+        "en": "Stale selection"
+      },
+      "description": {
+        "zh": "由业务规则链推出的告警边：人群圈选的标签停用影响标记=影响中（上游规则的结论）时，推出「人群 失效圈选 标签」。指向的正是出问题的那个标签，不必逐条圈选边去看状态。停用被更正后随前提一起退场。方向：人群 → 标签。",
+        "en": "The rule-chained alert edge: when a tag the crowd selects has its impact flag reading impacting (an upstream rule's conclusion), the rule concludes crowd stale_selection tag. It points at exactly the tag that went wrong, so no selection edge has to be inspected by hand. Retires with its premises when the retirement is corrected. Direction: crowd → tag."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "tag"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "owned_by",
+      "label": {
+        "zh": "归属",
+        "en": "Owned by"
+      },
+      "description": {
+        "zh": "主语资产（人群、标签或策略）由宾语运营创建或负责。方向：资产 → 运营。",
+        "en": "The subject asset is created or owned by the object operator. Direction: asset → operator."
+      },
+      "domains": [
+        "crowd",
+        "tag",
+        "strategy"
+      ],
+      "ranges": [
+        "operator"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "faces",
+      "label": {
+        "zh": "面向",
+        "en": "Faces"
+      },
+      "description": {
+        "zh": "主语人群面向宾语业务主体：「大车司机人群面向司机」。方向：人群 → 主体。",
+        "en": "The subject crowd faces the object business subject. Direction: crowd → subject."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "subject"
+      ],
+      "temporal": "eternal"
+    },
+    {
+      "key": "portrays",
+      "label": {
+        "zh": "刻画",
+        "en": "Portrays"
+      },
+      "description": {
+        "zh": "主语标签刻画宾语业务主体：「车型标签刻画司机」。方向：标签 → 主体。",
+        "en": "The tag portrays the object business subject. Direction: tag → subject."
+      },
+      "domains": [
+        "tag"
+      ],
+      "ranges": [
+        "subject"
+      ],
+      "temporal": "eternal"
+    },
+    {
+      "key": "reaches",
+      "label": {
+        "zh": "触达",
+        "en": "Reaches"
+      },
+      "description": {
+        "zh": "主语策略触达宾语业务主体：「车贴到期提醒策略触达司机」。方向：策略 → 主体。",
+        "en": "The subject strategy reaches the object business subject. Direction: strategy → subject."
+      },
+      "domains": [
+        "strategy"
+      ],
+      "ranges": [
+        "subject"
+      ],
+      "temporal": "eternal"
+    }
+  ],
+  "rules": [
+    {
+      "name": {
+        "zh": "标签停用 → 影响标记",
+        "en": "Retired tag → impact flag"
+      },
+      "description": {
+        "zh": "标签状态为已停用时，推出标签的停用影响标记 = 影响中。这条属性结论进下一轮推导的输入池，下游的圈选告警规则经连接边在标签这一侧读它（规则链，0030）。停用被更正后标记随前提退场。",
+        "en": "When a tag's status reads retired, conclude the tag's impact flag = impacting. This attribute conclusion feeds the next inference round's input pool, and the downstream selection-alert rule reads it on the tag side across the join edge (rule chaining, 0030). It retires with its premises when the retirement is corrected."
+      },
+      "subject": "tag",
+      "conclusion": "attribute",
+      "conclude_attribute": "tag_impact_flag",
+      "conclude_value": {
+        "zh": "影响中",
+        "en": "impacting"
+      },
+      "conditions": [
+        {
+          "attribute": "tag_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "已停用"
+            ],
+            "en": [
+              "retired"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "影响中的标签 → 失效圈选",
+        "en": "Impacting tag → stale selection"
+      },
+      "description": {
+        "zh": "人群经「圈选」边连到的标签停用影响标记为影响中时，推出「人群 失效圈选 标签」。标记是上一条规则推出的属性结论（规则链，0030），经连接边在 Y 侧读取（0047）。前提：圈选边与那条标记；区间是它们的交集，停用被更正后整条链退场。",
+        "en": "When a tag reached from a crowd by a selects edge has its impact flag reading impacting, conclude crowd stale_selection tag. The flag is the previous rule's attribute conclusion (rule chaining, 0030), read on the Y side across the join edge (0047). Premises: the selection edge and the flag; the interval is their intersection, and the whole chain retires when the retirement is corrected."
+      },
+      "subject": "crowd",
+      "conclusion": "relation",
+      "conclude_relation": "crowd_retired_selection",
+      "join": "selects",
+      "conditions": [
+        {
+          "attribute": "tag_impact_flag",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "影响中"
+            ],
+            "en": [
+              "impacting"
+            ]
+          },
+          "side": "y"
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "口径失效 → 待复核",
+        "en": "Stale caliber → needs review"
+      },
+      "description": {
+        "zh": "人群的口径状态为口径失效时，把人群归类为「待复核」。归类结论也是派生的（is_a），会进下一轮推导的输入——这是规则链上「结论当条件」的第三种用法（0030）。上游恢复后归类随前提退场。",
+        "en": "When a crowd's caliber status reads stale, conclude the crowd is_a NeedsReview. The typing conclusion is derived too and feeds the next round of inference — a third way a conclusion becomes a premise on the rule chain (0030). It retires with its premises when the upstream is restored."
+      },
+      "subject": "crowd",
+      "conclusion": "typing",
+      "conclude_class": "crowd_needs_review",
+      "conditions": [
+        {
+          "attribute": "crowd_caliber_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "口径失效"
+            ],
+            "en": [
+              "stale"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "人群口径失效 → 策略口径告警",
+        "en": "Stale crowd caliber → strategy alert"
+      },
+      "description": {
+        "zh": "策略经「使用」边连到的人群口径失效时，推出「策略 口径告警 人群」（0047 关系结论，条件在 Y 侧读人群的口径判定）。口径判定可以是原文断言，也可以来自受控写回；撤回后再物化，告警边随前提退场。",
+        "en": "When a crowd reached from a strategy by a targets edge has a stale caliber, conclude strategy caliber_alert crowd (the 0047 relation conclusion, reading the crowd's judgment on the Y side). The judgment may be asserted from the text or arrive via governed write-back; retract it and re-materialize, and the alert edge retires with its premises."
+      },
+      "subject": "strategy",
+      "conclusion": "relation",
+      "conclude_relation": "strategy_caliber_alert",
+      "join": "targets",
+      "conditions": [
+        {
+          "attribute": "crowd_caliber_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "口径失效"
+            ],
+            "en": [
+              "stale"
+            ]
+          },
+          "side": "y"
+        }
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "question": {
+        "zh": "某个人群圈选了哪些标签，每个标签的取值和时间窗口是什么？",
+        "en": "Which tags does a crowd select, with what value and time window?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag"
+        ],
+        "properties": [
+          "selects"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群依赖哪些其他人群，又被哪些人群复用？",
+        "en": "Which crowds does a crowd depend on, and which reuse it?"
+      },
+      "needs": {
+        "classes": [
+          "crowd"
+        ],
+        "properties": [
+          "depends_on"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群被哪些策略使用？",
+        "en": "Which strategies use a crowd?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "strategy"
+        ],
+        "properties": [
+          "targets"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个标签停用后，哪些人群圈选了它，又被哪些策略使用？",
+        "en": "When a tag is retired, which crowds select it, and which strategies use those crowds?"
+      },
+      "needs": {
+        "classes": [
+          "tag",
+          "crowd",
+          "strategy"
+        ],
+        "properties": [
+          "selects",
+          "targets"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群的名称或意图与圈选规则是否一致？",
+        "en": "Does a crowd's name or intent match its selection rules?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag"
+        ],
+        "properties": [
+          "selects",
+          "business_intent"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个策略由谁负责，触达哪些主体？",
+        "en": "Who owns a strategy and which subjects does it reach?"
+      },
+      "needs": {
+        "classes": [
+          "strategy",
+          "operator",
+          "subject"
+        ],
+        "properties": [
+          "owned_by",
+          "reaches"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群或标签的口径是什么，由谁负责？",
+        "en": "What is a crowd's or tag's definition and who owns it?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag",
+          "operator"
+        ],
+        "properties": [
+          "business_intent",
+          "tag_definition",
+          "owned_by"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群量级异常波动时，它圈选的标签里哪个最可能出问题？",
+        "en": "When a crowd's size swings, which selected tag most likely moved?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag"
+        ],
+        "properties": [
+          "crowd_size",
+          "selects"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "某个运营团队名下有哪些人群、标签、策略？",
+        "en": "Which crowds, tags and strategies belong to an operator?"
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag",
+          "strategy",
+          "operator"
+        ],
+        "properties": [
+          "owned_by"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "哪些人群出了「失效圈选」告警边？依据是什么？",
+        "en": "Which crowds gained a stale-selection alert edge, and on what premises?"
+      },
+      "expected_answer": {
+        "zh": "不逐跳查图：两级规则链一次物化跑完——「标签停用 → 影响标记」先把停用读数推成标签的影响标记（属性结论进下一轮输入池，0030），「影响中的标签 → 失效圈选」经圈选边在标签一侧读标记（0047），推出告警边（人群 → 出问题的那个标签）。rule_matches 列出每条结论的前提（哪条圈选边、哪条标记）和生效区间（它们的交集）。",
+        "en": "Not a hop-by-hop walk: one materialize runs the two-level rule chain — retired-tag → impact-flag first turns the retirement reading into the tag's flag (the attribute conclusion feeds the next round's input pool, 0030), then impacting-tag → stale-selection reads the flag on the tag side across the selects edge (0047) and concludes the alert edge (crowd → exactly the tag that went wrong). rule_matches lists each conclusion's premises (the selection edge, the flag) and validity window (their intersection)."
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "tag"
+        ],
+        "properties": [
+          "selects",
+          "tag_status",
+          "tag_impact_flag",
+          "crowd_retired_selection"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "哪些策略因人群口径失效而被推出口径告警边？这个判定是谁推出来的、凭什么？",
+        "en": "Which strategies gained a caliber-alert edge because of a stale crowd, and which rule concluded it on what premises?"
+      },
+      "expected_answer": {
+        "zh": "「人群口径失效 → 策略口径告警」规则（0047 关系结论）：策略经 targets 边连到的人群口径状态=口径失效时，推出「策略 口径告警 人群」边。条件在 Y 侧读人群的口径判定；口径判定可以是原文断言，也可以来自受控写回。点开派生边的溯源面板看前提（哪条 targets 边、哪条口径读数）；撤回口径读数后再物化，告警边随前提退场。",
+        "en": "The stale-crowd → strategy-alert rule (the 0047 relation conclusion): when a crowd reached from a strategy by a targets edge reads caliber_status=stale, conclude strategy caliber_alert crowd. The condition reads the crowd's judgment on the Y side; the judgment may be asserted from the text or arrive via governed write-back. Open the derived edge's provenance panel for its premises (the targets edge, the caliber reading); retract the reading and re-materialize, and the alert edge retires with its premises."
+      },
+      "needs": {
+        "classes": [
+          "strategy",
+          "crowd"
+        ],
+        "properties": [
+          "targets",
+          "crowd_caliber_status",
+          "strategy_caliber_alert"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "口径失效的人群会被自动归到哪个类？复核队列怎么圈出它们？",
+        "en": "Which class are stale-caliber crowds automatically typed into, and how does the review queue pick them out?"
+      },
+      "expected_answer": {
+        "zh": "「口径失效 → 待复核」规则把口径状态=口径失效的人群归类为「待复核人群」（typing 结论，派生 is_a）。按类过滤即得复核队列；归类不改人群断言的类，口径读数被撤回后再物化，归类随前提退场，队列自动清空。",
+        "en": "The stale-caliber → needs-review rule types crowds reading caliber_status=stale as NeedsReview (the typing conclusion, a derived is_a). Filtering by that class yields the review queue; the typing never replaces the asserted class, and when the caliber reading is retracted and re-materialized it retires with its premises and the queue empties itself."
+      },
+      "needs": {
+        "classes": [
+          "crowd",
+          "crowd_needs_review"
+        ],
+        "properties": [
+          "crowd_caliber_status"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "通过对话记住一条标签停用读数并确认采纳后，下游的人群告警和策略告警会出现吗？",
+        "en": "After remembering a tag-retirement reading via chat and confirming the proposal, do the downstream crowd and strategy alerts appear?"
+      },
+      "expected_answer": {
+        "zh": "会。受控写回闭环（0070/0072）：remember 的提案进待确认队列 → 确认采纳落图（留痕、可对账）→ 点一次「立即重算」（POST /rules/run）物化。记住「标签状态=已停用」：两级规则链推出影响标记和失效圈选告警边。记住「人群口径状态=口径失效」：待复核归类和策略口径告警边同时出现。撤回任一条读数后再重算一次，对应的派生结论自动退场（开着自动物化的库则等周期任务，不必手点）。",
+        "en": "Yes. The governed write-back loop (0070/0072): the remember proposal enters the confirmation queue → approval lands it in the graph (with provenance, reconciled) → one click on run-now (POST /rules/run) materializes. Remember tag_status=retired: the two-level chain concludes the impact flag and the stale-selection alert edge. Remember crowd caliber_status=stale: the needs-review typing and the strategy alert edge appear together. Retract either reading and run once more, and the corresponding derived conclusions retire automatically (a base with scheduled materialization on just waits for the periodic job)."
+      },
+      "needs": {
+        "classes": [
+          "tag",
+          "crowd",
+          "strategy"
+        ],
+        "properties": [
+          "tag_status",
+          "crowd_caliber_status",
+          "strategy_caliber_alert"
+        ]
+      }
+    },
+    {
+      "question": {
+        "zh": "停用标签的影响在什么时间段内成立？标签恢复后失效判定还在吗？",
+        "en": "Over what interval does a retired tag's impact hold, and does the stale judgment survive the tag's restoration?"
+      },
+      "expected_answer": {
+        "zh": "派生结论的区间是前提区间的交集：从停用记录生效起，到停用被更正/标签恢复为止。恢复后再物化，影响标记不在这一轮的结论集里，读它的失效圈选边下一轮也随之退场——整条链自动清退，不用写任何删除代码。",
+        "en": "A derived conclusion's interval is the intersection of its premises': from the retirement's effect until it is corrected or the tag restored. Re-materializing after restoration leaves the impact flag out of the wanted set, and the stale-selection edge reading it retires on the next round — the whole chain clears itself, no deletion code anywhere."
+      },
+      "needs": {
+        "classes": [
+          "tag",
+          "crowd",
+          "strategy"
+        ],
+        "properties": [
+          "tag_status",
+          "tag_impact_flag",
+          "crowd_retired_selection",
+          "crowd_caliber_status",
+          "strategy_caliber_alert"
+        ]
+      }
+    }
+  ]
+}

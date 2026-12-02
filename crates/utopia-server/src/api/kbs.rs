@@ -473,6 +473,7 @@ pub async fn list_scenario_packs(AuthUser(_): AuthUser) -> ApiResult<Json<serde_
                 "summary": { "zh": p.summary.zh, "en": p.summary.en },
                 "classes": p.classes.len(),
                 "properties": p.attributes.len() + p.relations.len(),
+                "rules": p.rules.len(),
                 "questions": p.questions.len(),
             })
         })
