@@ -1854,6 +1854,7 @@ export function Graph() {
         <EntityPanel
           kbId={kb.id}
           entityId={(selected ?? exiting)!}
+          timeT={timeT}
           exiting={!selected}
           intent={panelIntentRef}
           onClose={deselect}
@@ -2269,6 +2270,15 @@ function TimeScrubber({
 /* ============ 实体侧栏 ============ */
 
 /* 抽出来供 vitest 测；UI 段（`EntityPanel`）内部闭包用同名 */
+/** 一条事实在时间轴停的那一刻算不算「现行」（0022 的口径按读出来的区间判）。
+ *  与画布 `recomputeActive` 同一判据，只是那边比毫秒、这边比 ISO 串 */
+export function factHoldsAt(f: EntityFact, atIso: string): boolean {
+  return (
+    (!f.holds_from || f.holds_from <= atIso) &&
+    (!f.holds_to || f.holds_to > atIso)
+  );
+}
+
 /** 句子自己没写时间，但它所在那一节的文本说了自己是哪天的（0064）：「截至那天」。
  *
  * 这不是起点——报告里的「所属市场为全球」说的是那天是这样，不是从那天起——所以不画成
@@ -2828,6 +2838,7 @@ function ContestedChip({
 function EntityPanel({
   kbId,
   entityId,
+  timeT,
   exiting,
   intent,
   onClose,
@@ -2839,6 +2850,9 @@ function EntityPanel({
 }: {
   kbId: string;
   entityId: string;
+  /** 时间轴停在哪一刻（ms），null = 全时段。面板的「现行」跟着它判，
+   *  否则画布回到 9 月、面板还说着 11 月的世界 */
+  timeT: number | null;
   /** 正在演退场：还挂在 DOM 上，但已经不接受点击 */
   exiting: boolean;
   /** 打开时停在哪一档、展开哪一行；读一次就清掉 */
@@ -2927,10 +2941,9 @@ function EntityPanel({
      节尾的「N past」里——Wikidata 把历史值留在同一列表里靠结束时间区分，是同一个道理 */
   const sections = useMemo(() => {
     const all = detail.data?.facts ?? [];
-    const nowIso = new Date().toISOString();
-    const current = (f: EntityFact) =>
-      (!f.holds_from || f.holds_from <= nowIso) &&
-      (!f.holds_to || f.holds_to > nowIso);
+    // 「现行」按时间轴停的那一刻判；全时段（null）退回真实现在
+    const atIso = timeT === null ? new Date().toISOString() : new Date(timeT).toISOString();
+    const current = (f: EntityFact) => factHoldsAt(f, atIso);
     const order = (a: EntityFact, b: EntityFact) =>
       // 按**看到的那个写法**排序，不然 `worksFor` 与 `accessTo` 的先后
       // 跟屏幕上读到的 “works for” / “access to” 对不上
@@ -2946,7 +2959,7 @@ function EntityPanel({
       };
     };
     return { out: split("out"), in: split("in") };
-  }, [detail.data]);
+  }, [detail.data, timeT]);
 
   return (
     <div

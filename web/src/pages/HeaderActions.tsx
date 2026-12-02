@@ -1,11 +1,9 @@
 /* 顶栏右侧那一组：第一个链接（App 里是 Docs，Docs / 账户页里是回 App）+
-   GitHub·版本胶囊 + 告警铃 + 用户菜单。三个顶栏共用这一份——从前各自拼一遍，
+   版本胶囊 + 告警铃 + 用户菜单。三个顶栏共用这一份——从前各自拼一遍，
    内距和间距各差几像素，换页时右上角就跟着抖。 */
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import type { User } from "../api";
-import { S } from "../i18n";
-import { GithubMark } from "../ui";
 import { AlertBell } from "./AlertBell";
 import { UserMenu } from "./UserMenu";
 
@@ -24,21 +22,14 @@ export function HeaderActions({
 }) {
   return (
     <div className="ml-auto flex items-center gap-3">
-      {/* 项目入口是一对（链接 + GitHub·版本），彼此贴得比组间近 */}
+      {/* 项目入口 */}
       <div className="flex items-center gap-2">
         <Link to={link.to} className="u-navlink">
           {link.label}
         </Link>
-        <a
-          href={S.login.githubUrl}
-          target="_blank"
-          rel="noreferrer"
-          title="GitHub"
-          className="u-pill"
-        >
-          <GithubMark size={13} />
-          {version && <span className="u-num text-fine">v{version}</span>}
-        </a>
+        {version && (
+          <span className="u-pill u-num text-fine">v{version}</span>
+        )}
       </div>
       {user ? (
         <>

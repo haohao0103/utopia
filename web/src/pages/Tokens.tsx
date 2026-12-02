@@ -41,7 +41,7 @@ function mcpName(kbName: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "") || "kb";
-  return `utopia-${slug}`;
+  return `kb-${slug}`;
 }
 
 function mcpUrl(kbId: string): string {
@@ -66,8 +66,8 @@ function mcpSnippet(kbId: string, kbName: string, token: string): string {
 /** Codex 从环境变量读令牌，不把它写进 config.toml（#1494） */
 function codexSnippet(kbId: string, kbName: string, token: string): string {
   return [
-    `export UTOPIA_TOKEN=${token}`,
-    `codex mcp add ${mcpName(kbName)} --url ${mcpUrl(kbId)} --bearer-token-env-var UTOPIA_TOKEN`,
+    `export KB_TOKEN=${token}`,
+    `codex mcp add ${mcpName(kbName)} --url ${mcpUrl(kbId)} --bearer-token-env-var KB_TOKEN`,
   ].join("\n");
 }
 

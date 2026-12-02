@@ -27,6 +27,7 @@ import Sigma from "sigma";
 import { onThemeChange } from "../theme";
 import { EdgeArrowProgram, EdgeLineProgram } from "sigma/rendering";
 import EdgeCurveProgram, { EdgeCurvedArrowProgram } from "@sigma/edge-curve";
+import { EdgeSelfLoopProgram } from "./edgeSelfLoopProgram";
 import {
   drawWorldGrid,
   mix,
@@ -121,6 +122,7 @@ const EDGE_TYPE_ARROW = "arrow"; // 直线 + 箭头（EdgeArrowProgram）
 const EDGE_TYPE_CURVED_ARROW = "curvedArrow"; // 弧线 + 箭头（EdgeCurvedArrowProgram）
 const EDGE_TYPE_LINE = "line"; // 直线，无箭头（EdgeLineProgram）——互斥专用
 const EDGE_TYPE_CURVED_LINE = "curvedLine"; // 弧线，无箭头（EdgeCurveProgram）——互斥与别的边共用一对时
+const EDGE_TYPE_LOOP = "selfLoop"; // 自环（EdgeSelfLoopProgram）——domain === range，弧线程序在这里除零
 
 
 /** 结构边细、关系边粗一档——「语义关系比结构性信息更显眼」不能只靠颜色说,
@@ -158,9 +160,6 @@ const NODE_SIZE_MIN = 6;
 
 /** 并排偏移的步长；同一对类之间的关系边超过一条时用它扇开 */
 const RELATION_CURVATURE_STEP = 0.22;
-/** 自环（domain === range，如 married_to: Person→Person）没有「偏移」可言——
- *  给一个固定起始弯曲，否则退化成一个看不见的点 */
-const SELF_LOOP_BASE_CURVATURE = 1;
 
 /** 类数不超过这个数就全画——几十个类的手工本体，藏起一部分只会让人找不到
  *  自己刚建的类。超过它（导入的包动辄几百上千）才按「库用到了什么」取景 */
@@ -452,9 +451,11 @@ function layOutParallelEdges(graph: Graphology): void {
       const [source, target] = graph.extremities(edge);
       const kind = graph.getEdgeAttribute(edge, "kind") as string;
       if (source === target) {
+        // 自环走专门的程序：curvature 在这里是「第几条自环」的序号（1 起），
+        // 程序拿它把环撑大，不是弧线程序的弯曲度
         graph.mergeEdgeAttributes(edge, {
-          curvature: SELF_LOOP_BASE_CURVATURE + i * RELATION_CURVATURE_STEP,
-          type: typeFor(kind, true),
+          curvature: 1 + i,
+          type: EDGE_TYPE_LOOP,
         });
         return;
       }
@@ -803,6 +804,7 @@ export function OntologySchemaGraph({
           [EDGE_TYPE_LINE]: EdgeLineProgram,
           [EDGE_TYPE_CURVED_ARROW]: EdgeCurvedArrowProgram,
           [EDGE_TYPE_CURVED_LINE]: EdgeCurveProgram,
+          [EDGE_TYPE_LOOP]: EdgeSelfLoopProgram,
         }),
         minEdgeThickness: MIN_EDGE_THICKNESS,
         // 几十上百个类，缩到 0.05 就看得见全貌；实例图动辄上千，那边缩得更远
