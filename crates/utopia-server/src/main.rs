@@ -110,6 +110,18 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = AppConfig::load()?;
 
+    // 网关要求的标准协议之外的头（如 `hller`）在这里一次性装进 LLM 客户端：
+    // 头属于部署环境，不属于某次对话，所以不放工作区设置。
+    if let Some(raw) = cfg.llm_headers.as_deref() {
+        let headers: std::collections::HashMap<String, String> = serde_json::from_str(raw)
+            .map_err(|e| anyhow::anyhow!("UTOPIA_LLM_HEADERS 必须是 JSON 对象: {e}"))?;
+        utopia_llm::set_extra_headers(headers)?;
+    }
+    // 网关只开了单数 `/embedding` 这类路径差异，同样属于部署环境
+    if let Some(path) = cfg.embed_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        utopia_llm::set_embed_path(path.to_string())?;
+    }
+
     // 迁移要建表建触发器，运行时不需要那些权限。两者分开，应用才能用一个
     // 只读写业务表、对台账只增不改的受限角色连库。迁移池用完立即释放，
     // 那个高权限连接不在运行期常驻。

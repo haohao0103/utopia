@@ -4,7 +4,51 @@
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// 所有出站模型请求额外附带的头。
+///
+/// OpenAI 兼容协议没有自定义头的扩展点，而实际网关常要求协议之外的鉴权/租户头
+/// （内网网关的 `hller` 就是一例）。这类头是部署环境的事实，不属于任何一次对话，
+/// 所以由部署方在启动时声明一次，之后对 chat / embedding / 连通性测试一视同仁。
+static EXTRA_HEADERS: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// 声明部署级附加头。只在启动时调用一次；名字或值不合法时当场报错，
+/// 而不是让每个请求悄悄少一个头。
+pub fn set_extra_headers(headers: HashMap<String, String>) -> anyhow::Result<()> {
+    for (name, value) in &headers {
+        reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| anyhow::anyhow!("模型请求头名不合法 {name:?}: {e}"))?;
+        reqwest::header::HeaderValue::from_str(value)
+            .map_err(|e| anyhow::anyhow!("模型请求头 {name:?} 的值不合法: {e}"))?;
+    }
+    if EXTRA_HEADERS.set(headers).is_err() {
+        anyhow::bail!("模型请求头已经设置过，不能重复声明");
+    }
+    Ok(())
+}
+
+/// embedding 端点的路径。OpenAI 兼容协议写的是 `/embeddings`，但有的网关只开了
+/// 单数的 `/embedding`。路径是部署环境的事实，同附加头一样由部署方声明一次。
+/// 以 `/` 开头，否则拼出来的地址没有路径分隔。
+static EMBED_PATH: OnceLock<String> = OnceLock::new();
+
+/// 声明 embedding 端点路径。只在启动时调用一次。
+pub fn set_embed_path(path: String) -> anyhow::Result<()> {
+    if !path.starts_with('/') {
+        anyhow::bail!("UTOPIA_EMBED_PATH 必须以 / 开头: {path:?}");
+    }
+    if EMBED_PATH.set(path).is_err() {
+        anyhow::bail!("embedding 路径已经设置过，不能重复声明");
+    }
+    Ok(())
+}
+
+fn embed_path() -> &'static str {
+    EMBED_PATH.get().map(String::as_str).unwrap_or("/embeddings")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -621,6 +665,11 @@ impl LlmClient {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
+        if let Some(headers) = EXTRA_HEADERS.get() {
+            for (name, value) in headers {
+                req = req.header(name.as_str(), value.as_str());
+            }
+        }
         req
     }
 
@@ -1219,7 +1268,7 @@ impl LlmClient {
     /// 批量 embedding。
     pub async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         let resp = self
-            .request("/embeddings")
+            .request(embed_path())
             .json(&json!({ "model": self.model, "input": texts }))
             .send()
             .await

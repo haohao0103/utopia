@@ -46,6 +46,13 @@ pub struct AppConfig {
     /// `UTOPIA_OIDC_ALLOWED_DOMAINS` 自动开户）；打开就是身份提供方出事时的后门。
     /// `UTOPIA_PASSWORD_LOGIN`
     pub password_login: bool,
+    /// 所有出站模型请求额外附带的头，JSON 对象。OpenAI 兼容协议没有自定义头的
+    /// 扩展点，而内网网关常要求协议之外的鉴权/租户头（如 `hller`）；这类头是
+    /// 部署环境的事实，只能由部署方声明。`UTOPIA_LLM_HEADERS`
+    pub llm_headers: Option<String>,
+    /// embedding 端点的路径，缺省 `/embeddings`。有的网关只开了单数的 `/embedding`。
+    /// 与附加头同理，是部署环境的事实。`UTOPIA_EMBED_PATH`
+    pub embed_path: Option<String>,
     /// 被取代的分块把向量留几天。缺省不设：向量一直留着（0019 开放问题②），as-of 的
     /// 向量检索倒回多久都找得到。设了之后每天清一次，行与正文不动。取值收在 1 到 3650
     /// 之间（`retention::window`）。`UTOPIA_SUPERSEDED_VECTOR_DAYS`
@@ -68,6 +75,8 @@ impl Default for AppConfig {
             cookie_secure: false,
             open_registration: true,
             password_login: true,
+            llm_headers: None,
+            embed_path: None,
             superseded_vector_days: None,
         }
     }

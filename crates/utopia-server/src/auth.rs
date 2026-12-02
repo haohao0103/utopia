@@ -137,9 +137,21 @@ pub(crate) fn decode_user_id(state: &AppState, token: &str) -> Result<Uuid, AppE
     Ok(data.claims.sub)
 }
 
+/// 演示模式：`UTOPIA_DEMO_USER=<邮箱>` 时，没带凭据的请求一律以该账号身份放行。
+/// 只给本机演示用（部署在公网时不要设）；带了凭据仍走正常校验，
+/// 登录/登出等流程不受影响。两个提取器共用这一个口子。
+fn demo_user_email() -> Option<String> {
+    std::env::var("UTOPIA_DEMO_USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// 请求带来的凭据：Cookie `utopia_token` 优先，其次 `Authorization: Bearer`。
-fn presented_credential(parts: &Parts) -> Result<String, AppError> {
-    CookieJar::from_headers(&parts.headers)
+/// 都没有时看演示模式：给了 `UTOPIA_DEMO_USER` 就返回 None（调用方落到演示账号），
+/// 否则照旧 401。
+fn presented_credential(parts: &Parts) -> Result<Option<String>, AppError> {
+    let presented = CookieJar::from_headers(&parts.headers)
         .get(COOKIE_NAME)
         .map(|c| c.value().to_string())
         .or_else(|| {
@@ -149,8 +161,23 @@ fn presented_credential(parts: &Parts) -> Result<String, AppError> {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .map(|v| v.to_string())
+        });
+    match presented {
+        Some(token) => Ok(Some(token)),
+        None if demo_user_email().is_some() => Ok(None),
+        None => Err(AppError::Unauthorized),
+    }
+}
+
+/// 演示账号：按邮箱查库。查不到时报错而不是静默 401——配置错了要能在日志里看见。
+async fn demo_user(state: &AppState, email: &str) -> Result<User, AppError> {
+    utopia_store::accounts::find_user_by_email(&state.pool, email)
+        .await?
+        .ok_or_else(|| {
+            AppError::Other(anyhow::anyhow!(
+                "UTOPIA_DEMO_USER={email} 在库里不存在，演示模式无法放行"
+            ))
         })
-        .ok_or(AppError::Unauthorized)
 }
 
 /// 已登录用户提取器：Cookie `utopia_token` 或 `Authorization: Bearer`。
@@ -163,7 +190,10 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = presented_credential(parts)?;
+        let Some(token) = presented_credential(parts)? else {
+            let email = demo_user_email().expect("None 只在演示模式下出现");
+            return Ok(AuthUser(demo_user(state, &email).await?));
+        };
         let user_id = decode_user_id(state, &token)?;
         let user = utopia_store::accounts::find_user_by_id(&state.pool, user_id)
             .await?
@@ -198,7 +228,13 @@ impl FromRequestParts<AppState> for SessionOrToken {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let raw = presented_credential(parts)?;
+        let Some(raw) = presented_credential(parts)? else {
+            let email = demo_user_email().expect("None 只在演示模式下出现");
+            return Ok(Self {
+                user: demo_user(state, &email).await?,
+                pat: None,
+            });
+        };
         // 过期与撤销在 `authenticate` 的 SQL 里判；停用的人 `find_user_by_id` 挡住
         let (user_id, pat) = if raw.starts_with(utopia_store::tokens::PREFIX) {
             let pat = utopia_store::tokens::authenticate(&state.pool, raw.trim()).await?;
