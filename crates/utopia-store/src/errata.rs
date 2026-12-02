@@ -330,6 +330,31 @@ async fn property_by_key(
     )
 }
 
+/// 属性值按声明的 datatype 和单位读，读法与物化侧一致：数字落成可比的数，日期落成
+/// 规则 3 的写法。勘误的 add/revise 原来把原文字符串直接存进值里，number 属性上
+/// `"86000"` 与物化出的 `86000.0` 成了两行，规则比较也读不到数。读不动的保持原样
+async fn normalize_value(pool: &PgPool, predicate_id: Uuid, value: Option<Value>) -> Option<Value> {
+    let Some(mut v) = value else { return None };
+    let (datatype, unit): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT datatype, unit FROM relation_types WHERE id = $1")
+            .bind(predicate_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()?;
+    let Some(datatype) = datatype else { return Some(v) };
+    let read = utopia_extract::attribute_value(
+        &datatype,
+        unit.as_deref(),
+        v.get("value").unwrap_or(&v),
+    )?;
+    if !v.is_object() {
+        v = json!({});
+    }
+    v["value"] = read;
+    Some(v)
+}
+
 /// 一个名字解成库里的东西：已有的按名字找；没有的，只要这个名字是文档的原话，就按 0041 建一个
 /// 带名字事实的实体——文档说了一个新东西，勘误加事实不该因为抽取没把它当实体而作罢。不在文档
 /// 里的名字不建：那是 agent 编的
@@ -450,6 +475,10 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
                             Err("the revision changes nothing".into())
                         }
                         Ok((object_id, object_value)) => {
+                            let object_value = match object_value {
+                                Some(v) => normalize_value(pool, predicate_id, Some(v)).await,
+                                None => None,
+                            };
                             let property = match property {
                                 Some(k) => k.trim().to_string(),
                                 None => c.property.clone(),
@@ -480,15 +509,21 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
                 (Ok(subject_id), Some((predicate_id, kind))) => {
                     match object_of(pool, kb_id, &kind, object, input.document_text).await? {
                         Err(e) => Err(e),
-                        Ok((object_id, object_value)) => Ok(Some(Target {
-                            subject_id,
-                            predicate_id,
-                            object_id,
-                            object_value,
-                            subject: subject.trim().to_string(),
-                            property: property.trim().to_string(),
-                            object: object.trim().to_string(),
-                        })),
+                        Ok((object_id, object_value)) => {
+                            let object_value = match object_value {
+                                Some(v) => normalize_value(pool, predicate_id, Some(v)).await,
+                                None => None,
+                            };
+                            Ok(Some(Target {
+                                subject_id,
+                                predicate_id,
+                                object_id,
+                                object_value,
+                                subject: subject.trim().to_string(),
+                                property: property.trim().to_string(),
+                                object: object.trim().to_string(),
+                            }))
+                        }
                     }
                 }
             }
