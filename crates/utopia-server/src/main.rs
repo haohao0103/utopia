@@ -38,9 +38,11 @@ mod pushed_keys;
 mod query_engine;
 mod rdf;
 mod readers;
+mod relation_verify;
 mod retrieval;
 mod rss_full_content;
 mod scenario_packs;
+mod schema_profiling;
 mod search_recovery;
 mod state;
 mod ticket;
@@ -118,7 +120,12 @@ async fn main() -> anyhow::Result<()> {
         utopia_llm::set_extra_headers(headers)?;
     }
     // 网关只开了单数 `/embedding` 这类路径差异，同样属于部署环境
-    if let Some(path) = cfg.embed_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    if let Some(path) = cfg
+        .embed_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         utopia_llm::set_embed_path(path.to_string())?;
     }
 
@@ -420,6 +427,22 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
             mappings::explore_mappings(st, kb_id).await
+        }
+        // 列画像（0076 cut 1）：纯 SQL 证据，探索的提案提示词与评审卡片都读它
+        "profile_schema" => {
+            let kb_id: Uuid = job
+                .payload
+                .get("kb_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
+            let ds_id: Uuid = job
+                .payload
+                .get("datasource_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("payload 缺少 datasource_id"))?;
+            schema_profiling::profile_source(st, kb_id, ds_id).await
         }
         // 定时重推（0002 R1）。**先记时间再推**——推导抛错时也不该让这个库
         // 在下一分钟被重新扫起来，那会变成一个每分钟失败一次的循环

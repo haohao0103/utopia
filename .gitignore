@@ -39,3 +39,7 @@ _*.txt
 /scripts/bench/corpora/contracts/edgar/
 /scripts/bench/corpora/contracts/cuad/
 /scripts/bench/corpora/contracts/lease-kb-*.json
+
+# IDE 工程文件与本地校验留下的标记文件，都不进仓库
+.idea/
+.verify-push.json

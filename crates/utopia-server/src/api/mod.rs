@@ -274,6 +274,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             post(datasource_routes::sync_schema),
         )
         .route(
+            "/kbs/{id}/data-sources/{ds_id}/profile",
+            post(datasource_routes::profile),
+        )
+        .route(
             "/kbs/{id}/data-sources/explore",
             post(datasource_routes::explore),
         )
@@ -389,6 +393,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route(
             "/kbs/{id}/ontology/proposals/adopt",
             post(question_routes::adopt),
+        )
+        .route(
+            "/kbs/{id}/ontology/proposals/adopt-batch",
+            post(question_routes::adopt_batch),
         )
         // OWL 导入：预览与落库分开两个端点，绝不让上传即改本体。
         // 两者跑同一个 plan——分开的代码路径会分叉，而分叉意味着确认之后

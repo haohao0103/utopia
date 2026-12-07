@@ -1053,11 +1053,12 @@ async fn adopt_on(
     actor: Uuid,
 ) -> Result<(Adopted, Value), AppError> {
     // 先锁提案：同一条的另一次采纳、拒绝和代理的刷新都等这次提交，提交后它已不再开着。
-    // 只认代理提的：旧 Suggest 留下的提案没有采纳的入口
+    // 代理提的和探索提的（0076）走同一个入口；旧 Suggest 留下的提案没有采纳的入口
     let locked: Option<Locked> = sqlx::query_as(
-        "SELECT id, section, key, payload, proposed_by, serves, signatures
+        "SELECT id, section, key, payload, proposed_by, serves, signatures, evidence
            FROM ontology_proposals
-          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open' AND proposed_by = 'agent'
+          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'
+            AND proposed_by IN ('agent', 'exploration')
             FOR UPDATE",
     )
     .bind(kb_id)

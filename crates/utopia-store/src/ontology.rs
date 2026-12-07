@@ -1913,10 +1913,12 @@ pub struct StoredProposal {
     pub section: String,
     pub key: String,
     pub payload: serde_json::Value,
-    /// suggest | agent
+    /// suggest | agent | exploration
     pub proposed_by: String,
     pub serves: Vec<Uuid>,
     pub signatures: serde_json::Value,
+    /// SQL 算出来的证据（0076）：画像、join 探测、稠密 id 巧合守卫。代理的提案这里是 `{}`
+    pub evidence: serde_json::Value,
 }
 
 /// 代理的一条提案（0061 决定 2）：形状同 `save_proposals` 的一项，外加它服务的问题与会绑的形状
@@ -1935,13 +1937,24 @@ pub async fn save_agent_proposals(
     kb_id: Uuid,
     items: &[AgentProposal],
 ) -> AppResult<()> {
+    save_proposals_by(pool, kb_id, "agent", items).await
+}
+
+/// 同一张表、同一个采纳入口的另一个提议人（0076：`exploration`）。冲突规则一字不差：
+/// 已决定的不动，开着的刷新
+pub async fn save_proposals_by(
+    pool: &PgPool,
+    kb_id: Uuid,
+    proposed_by: &str,
+    items: &[AgentProposal],
+) -> AppResult<()> {
     for it in items {
         sqlx::query(
             "INSERT INTO ontology_proposals
                  (id, kb_id, section, key, payload, proposed_by, serves, signatures)
-             VALUES ($1, $2, $3, $4, $5, 'agent', $6, $7)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (kb_id, section, key) DO UPDATE
-               SET payload = EXCLUDED.payload, proposed_by = 'agent',
+               SET payload = EXCLUDED.payload, proposed_by = EXCLUDED.proposed_by,
                    serves = EXCLUDED.serves, signatures = EXCLUDED.signatures,
                    created_at = now()
                WHERE ontology_proposals.status = 'open'",
@@ -1951,12 +1964,158 @@ pub async fn save_agent_proposals(
         .bind(&it.section)
         .bind(&it.key)
         .bind(&it.payload)
+        .bind(proposed_by)
         .bind(&it.serves)
         .bind(&it.signatures)
         .execute(pool)
         .await?;
     }
     Ok(())
+}
+
+/// 只刷一条还开着的提案的 payload（0076：库表路采纳前补「最近的已有类」那一格）。
+/// 已决定的不动
+pub async fn refresh_open_payload(
+    pool: &PgPool,
+    kb_id: Uuid,
+    section: &str,
+    key: &str,
+    payload: &serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE ontology_proposals SET payload = $4
+          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'",
+    )
+    .bind(kb_id)
+    .bind(section)
+    .bind(key)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 库表路提案的证据（0076 决定 2）：写在哪条提案上，评审页就显示哪条的 SQL 证据。
+/// 只更新还开着的：人表过态的提案证据不再变
+pub async fn set_evidence(
+    pool: &PgPool,
+    kb_id: Uuid,
+    section: &str,
+    key: &str,
+    evidence: &serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE ontology_proposals SET evidence = $4
+          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'",
+    )
+    .bind(kb_id)
+    .bind(section)
+    .bind(key)
+    .bind(evidence)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 重跑探索时，这张源表上一轮还开着的提案让位给这一轮的（0076 决定 5：superseded）。
+/// 类与属性一起让位：一轮提案是一个整体，留半张旧半张新没法审。
+/// 返回让位的条数。**只动 open**：采纳过的类是本体，拒绝过的留痕给下一轮看，都不碰。
+/// 这一轮一张提案都没有时不调它——空跑不该把上一轮的成果清掉
+pub async fn supersede_open(
+    pool: &PgPool,
+    kb_id: Uuid,
+    source: &str,
+    table: &str,
+) -> AppResult<u64> {
+    let r = sqlx::query(
+        "UPDATE ontology_proposals
+            SET status = 'rejected', decided_at = now(),
+                reason = 'superseded: the exploration proposed this table again'
+          WHERE kb_id = $1 AND proposed_by = 'exploration' AND status = 'open'
+            AND payload->'source'->>'source' = $2 AND payload->'source'->>'table' = $3",
+    )
+    .bind(kb_id)
+    .bind(source)
+    .bind(table)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// 探索提过且**人采纳了**的属性对齐（0076 cut 3）：key、payload（label、domains、
+/// source 绑定）。口径提案引用它们——定义是对齐属性上的规则（0036 §4），
+/// 采纳的对齐是「这一列就是这个业务属性」的人背书，比 schema 裸列可信
+pub async fn exploration_adopted_attributes(
+    pool: &PgPool,
+    kb_id: Uuid,
+) -> AppResult<Vec<(String, serde_json::Value)>> {
+    Ok(sqlx::query_as(
+        "SELECT key, payload FROM ontology_proposals
+          WHERE kb_id = $1 AND proposed_by = 'exploration'
+            AND section = 'attribute_types' AND status = 'adopted'
+          ORDER BY key",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// 探索提过的源表，各带「还该不该再提」：开着或采纳过的不再提（增量编译，
+/// 0076 映射表）；人拒绝过的也不再提（0078 的记忆）。只有被 superseded 的
+/// 或从没提过的表才值得再花一次模型调用。返回 (source, table, blocked)
+pub async fn exploration_table_states(
+    pool: &PgPool,
+    kb_id: Uuid,
+) -> AppResult<Vec<(String, String, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT payload->'source'->>'source', payload->'source'->>'table',
+                bool_or(status <> 'rejected' OR decided_by IS NOT NULL)
+           FROM ontology_proposals
+          WHERE kb_id = $1 AND proposed_by = 'exploration'
+            AND payload->'source'->>'source' IS NOT NULL
+            AND payload->'source'->>'table' IS NOT NULL
+          GROUP BY 1, 2",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// 探索被人拒过的元素键（superseded 不算——那是机器让位，不是人的决定）：
+/// 下一轮不再提同名元素（0078 的记忆，同 `save_agent_proposals` 守的规则）
+pub async fn exploration_rejected_keys(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT key FROM ontology_proposals
+          WHERE kb_id = $1 AND proposed_by = 'exploration'
+            AND status = 'rejected' AND decided_by IS NOT NULL",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// 每张源表还挂得上的类键（0076 cut 2）：开着或采纳过的类提案。关系的
+/// domain/range 要它——被 superseded / 人拒掉的类不算。同表多条时取最新一条
+/// （supersede 之后同表至多一条开着的，采纳过的类键也稳定）
+pub async fn exploration_class_keys_by_table(
+    pool: &PgPool,
+    kb_id: Uuid,
+) -> AppResult<Vec<(Uuid, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT ON ((payload->'source'->>'datasource_id')::uuid,
+                             payload->'source'->>'table')
+                (payload->'source'->>'datasource_id')::uuid,
+                payload->'source'->>'table', key
+           FROM ontology_proposals
+          WHERE kb_id = $1 AND proposed_by = 'exploration' AND section = 'entity_types'
+            AND status IN ('open', 'adopted')
+            AND payload->'source'->>'datasource_id' IS NOT NULL
+          ORDER BY (payload->'source'->>'datasource_id')::uuid,
+                   payload->'source'->>'table', created_at DESC",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// 代理已经提过的形状（不论人怎么表的态）：下一轮不再为它们提——被拒的尤其不再提
@@ -2007,7 +2166,7 @@ pub async fn open_proposal(
     key: &str,
 ) -> AppResult<Option<StoredProposal>> {
     Ok(sqlx::query_as(
-        "SELECT section, key, payload, proposed_by, serves, signatures FROM ontology_proposals
+        "SELECT section, key, payload, proposed_by, serves, signatures, evidence FROM ontology_proposals
          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'",
     )
     .bind(kb_id)
@@ -2020,7 +2179,7 @@ pub async fn open_proposal(
 /// 还等着人看的提案。新的排前面——旧的那批已经被看过好几眼了。
 pub async fn open_proposals(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<StoredProposal>> {
     Ok(sqlx::query_as(
-        "SELECT section, key, payload, proposed_by, serves, signatures FROM ontology_proposals
+        "SELECT section, key, payload, proposed_by, serves, signatures, evidence FROM ontology_proposals
          WHERE kb_id = $1 AND status = 'open'
          ORDER BY created_at DESC, key",
     )

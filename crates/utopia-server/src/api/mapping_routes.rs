@@ -285,9 +285,26 @@ pub async fn create(
         .into());
     };
 
-    crate::mappings::ensure_concept_types(&state.pool, kb_id)
-        .await
-        .map_err(AppError::Other)?;
+    // 口径要落的 Metric / Dimension 类得先在本体里——从前这里悄悄代建
+    // （ensure_concept_types），一条写本体的路径，0012 不许（0076 cut 1）。
+    // 缺类就照本体的规矩答缺什么，本体页自己建（0009），或者采纳探索提的类提案
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM entity_types WHERE kb_id = $1 AND key = $2)",
+    )
+    .bind(kb_id)
+    .bind(&req.kind)
+    .fetch_one(&state.pool)
+    .await?;
+    if !exists {
+        return Err(AppError::invalid(
+            "missing_concept_type",
+            format!(
+                "The ontology has no {} class yet. Create it on the ontology page, or adopt the class proposal from mapping exploration first.",
+                req.kind
+            ),
+        )
+        .into());
+    }
     let (type_id,): (Uuid,) =
         sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = $1 AND key = $2")
             .bind(kb_id)

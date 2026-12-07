@@ -596,12 +596,18 @@ export const en = {
       object_missing: "Relation had no object",
       malformed_item: "The model's item did not fit the schema",
       truncated_reply: "The model's reply was cut off",
+      value_not_in_quote: "The value is not in the item's own quote",
+      name_not_in_text: "A name the model reported is not in this passage",
+      name_claimed_by_another:
+        "A name the model reported already belongs to another entity",
       quote_not_in_chunk: "Kept, but the quoted sentence is not in the text verbatim",
       time_not_in_quote: "A time mention's words are not in the text",
       unknown_ref: "The item points at nothing in the reply",
       chunk_unextracted: "A passage the endpoint could not answer for",
       phrase_is_value: "Kept, but the phrase is the value itself",
       phrase_is_subject: "Kept, but the phrase is the subject's own name",
+      object_undeclared:
+        "Kept, but the object was never declared as an entity and is read as a literal",
       object_is_value: "Kept, with the object read as a value",
       attr_datatype: "Kept as an open statement, but the value cannot be read as the attribute's datatype",
     } as Record<string, string>,
@@ -1945,6 +1951,32 @@ export const en = {
       `${changed} of ${decided} proposals changed`,
     proposalsChangedHint:
       "Of the agent's proposals people decided on, how many were rejected or edited before adoption.",
+    /* ---- 0076 cut 4: schema-aware coverage and the review workbench ---- */
+    explorationChip: "schema",
+    explorationChipHint:
+      "Proposed from a mounted database's schema and sampled data. Nothing enters the ontology until you adopt it.",
+    evidenceSample: (n: number) => `${n} rows sampled`,
+    evidenceJoinOk: "join verified",
+    evidenceJoinOkHint:
+      "A probe query joined real rows across the two tables — the link exists in the data, not just in the names.",
+    evidenceDeclaredFk: "declared FK",
+    evidenceDeclaredFkHint: "The database catalog declares this foreign key.",
+    evidenceContainment: (pct: number) => `${pct}% values contained`,
+    evidenceValues: "sample values",
+    adoptGroup: (n: number) => (n === 1 ? "Adopt this table" : `Adopt all ${n}`),
+    adoptGroupHint:
+      "Adopts every proposal from this source table in one click — class first, then its attributes.",
+    groupAdopted: (n: number) =>
+      n === 1 ? "Adopted 1 proposal" : `Adopted ${n} proposals`,
+    groupFailed: (n: number) =>
+      n === 1
+        ? "1 could not be adopted yet — see the message on it."
+        : `${n} could not be adopted yet — see the messages on them.`,
+    gapsTitle: "Questions still missing pieces",
+    gapsMissing: (keys: string) => `missing: ${keys}`,
+    gapsPending: (keys: string) => `waiting for adoption: ${keys}`,
+    gapsHint:
+      "Accepted questions whose classes or properties the ontology does not have yet. Keys waiting for adoption point at proposals in the queue below.",
     /* ---- Schema diagram ---- */
     schemaDiagram: "Schema diagram",
     /* 从前这句把「先加个类或导入 OWL 文件」说成了开始的前提，而本体本来就
@@ -2500,6 +2532,15 @@ export const en = {
     cardAutomationNote:
       "Applies from the next extraction on. Everything these do is listed and can be undone.",
     cardJobs: "Background jobs",
+    conventions: "Data conventions",
+    conventionsNote:
+      "Rules for asking questions of the data and for proposing definitions: units, " +
+      "what counts, what doesn't. None of this lives in the schema, so without it the " +
+      "assistant can only guess from column names. It goes into the prompt verbatim — " +
+      "one line saying \"retired crowds generate no reach\" is what keeps the reach " +
+      "metric from being filtered twice.",
+    conventionsPlaceholder:
+      "For example:\n1. Crowd size is dim_crowd.crowd_size, in people.\n2. Retired crowds count toward no reach metric.\n3. \"This month\" means the calendar month.",
     ontologyLang: "Language of this ontology",
     ontologyLangNote:
       "Which language class and relation descriptions are written in. Those go straight " +

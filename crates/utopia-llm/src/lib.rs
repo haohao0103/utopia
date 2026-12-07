@@ -47,7 +47,10 @@ pub fn set_embed_path(path: String) -> anyhow::Result<()> {
 }
 
 fn embed_path() -> &'static str {
-    EMBED_PATH.get().map(String::as_str).unwrap_or("/embeddings")
+    EMBED_PATH
+        .get()
+        .map(String::as_str)
+        .unwrap_or("/embeddings")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

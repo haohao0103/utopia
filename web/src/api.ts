@@ -149,6 +149,9 @@ export interface Kb {
   /** 内置本体按哪种语言播种、新描述写哪种语言。**跟语料走，不跟界面走**
       （界面语言在客户端，见 docs/decisions/0004） */
   ontology_lang: "en" | "zh";
+  /** 库主写给问数与探查的一句话约定（单位、口径、统计范围）。schema 里没有的
+      业务规矩只有这一处能进提示词——没有它，模型只能靠列名猜 */
+  data_conventions: string | null;
   /** 调用者在本库的角色（仅详情接口返回）：前端据此门控破坏性入口 */
   my_role?: "viewer" | "editor" | "admin" | "owner" | null;
 }
@@ -1372,6 +1375,14 @@ export interface QuestionReport {
   };
   /** 文档说了、本体还放不下的：没有类的类别词、没绑到属性的短语形状（代理读的就是这两样） */
   uncovered: { kind_words: number; phrases: number };
+  /** schema 感知覆盖（0076 cut 4）：认下的问题还缺哪些类/属性键。
+      missing = 本体真没有；pending = 有开着的提案等采纳 */
+  gaps?: {
+    id: string;
+    question: string;
+    missing: string[];
+    pending: string[];
+  }[];
 }
 
 
@@ -1412,7 +1423,7 @@ export interface UniquenessCandidate {
 /** 代理提的一条多带的几格（0061）：谁提的、服务哪些问题、会绑上哪些形状。
     Suggest 的一份没有这些，渲染照旧 */
 export interface AgentProposalFields {
-  proposed_by?: "suggest" | "agent";
+  proposed_by?: "suggest" | "agent" | "exploration";
   /** 服务的能力问题 id */
   serves?: string[];
   /** 会归到这个类下的类别词 */
@@ -1435,6 +1446,18 @@ export interface AgentProposalFields {
     }[];
     kind_words?: string[];
   };
+  /** 库表路的源绑定（0076）：这条提案说的是哪个源的哪张表哪一列。
+      评审按它分组；采纳后它就是可追溯的对齐 */
+  source?: {
+    datasource_id?: string;
+    source: string;
+    table: string;
+    column?: string;
+    expr?: string;
+  };
+  /** SQL 算出来的证据（0076）：类带各列统计，属性带画像（样本值、空值率），
+      关系带验证三闸的结果（declared_fk / join_probe / containment） */
+  evidence?: Record<string, unknown>;
 }
 
 export interface OntologyProposals {
@@ -2427,6 +2450,19 @@ export const api = {
     }>(`/api/v1/kbs/${kbId}/ontology/proposals/adopt`, {
       method: "POST",
       body: JSON.stringify({ section, key, ...(edits ?? {}) }),
+    }),
+  /** 批量采纳一组提案（0076 cut 4）：一次点击一组，逐条走同一个 adopt()。
+      按给的顺序执行——类在前关系在后；失败的带 code 列出来，成功的不回滚 */
+  adoptProposalsBatch: (
+    kbId: string,
+    items: { section: string; key: string }[],
+  ) =>
+    request<{
+      adopted: { section: string; key: string; id: string; skipped: unknown[] }[];
+      failed: { section: string; key: string; code: string | null; message: string }[];
+    }>(`/api/v1/kbs/${kbId}/ontology/proposals/adopt-batch`, {
+      method: "POST",
+      body: JSON.stringify({ items }),
     }),
   /** 能力问题（0061 决定 1） */
   listQuestions: (kbId: string) =>

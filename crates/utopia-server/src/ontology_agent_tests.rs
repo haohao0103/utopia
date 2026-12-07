@@ -23,19 +23,44 @@ async fn embed(State(m): State<Model>) -> Json<Value> {
     Json(json!({ "data": [] }))
 }
 async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResponse {
-    m.requests.lock().unwrap().push(body);
+    m.requests.lock().unwrap().push(body.clone());
     let text = {
         let mut replies = m.replies.lock().unwrap();
         if replies.is_empty() {
-            panic!("unexpected model request");
+            let reqs = m.requests.lock().unwrap();
+            let summary: Vec<String> = reqs
+                .iter()
+                .map(|b| {
+                    let p = b["messages"][0]["content"].as_str().unwrap_or("");
+                    let tables: Vec<&str> = p
+                        .match_indices("table ")
+                        .map(|(i, _)| p[i + 6..].split(':').next().unwrap_or("").trim())
+                        .collect();
+                    format!("stream={} len={} tables={tables:?}", b["stream"], p.len())
+                })
+                .collect();
+            panic!(
+                "unexpected model request #{}; so far:\n{}",
+                reqs.len(),
+                summary.join("\n")
+            );
         }
         replies.remove(0).to_string()
     };
-    let frame = json!({"choices":[{"delta":{"content":text}}]});
-    (
-        [("content-type", "text/event-stream")],
-        format!("data: {frame}\n\ndata: [DONE]\n\n"),
-    )
+    // 探索的口径 / 描述路走非流式（chat），本体路走流式（chat_at_streaming）：
+    // 同一段脚本两种封法，按请求里的 stream 答
+    if body["stream"] == true {
+        let frame = json!({"choices":[{"delta":{"content":text}}]});
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        )
+    } else {
+        (
+            [("content-type", "application/json")],
+            json!({"choices":[{"message":{"content":text}}]}).to_string(),
+        )
+    }
 }
 
 struct Fx {
@@ -256,6 +281,30 @@ impl Fx {
         .bind(self.kb.to_string())
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// 以这个库的编辑身份读一次接口
+    async fn get(&self, path: &str) -> anyhow::Result<(StatusCode, Value)> {
+        sqlx::query(
+            "INSERT INTO kb_members(kb_id,user_id,role) VALUES($1,$2,'editor') ON CONFLICT DO NOTHING",
+        )
+        .bind(self.kb)
+        .bind(self.user)
+        .execute(&self.pool)
+        .await?;
+        let token = crate::auth::issue_token(&self.state, self.user)?;
+        let request = Request::get(format!("/api/v1/kbs/{}{path}", self.kb))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let response = crate::api::router(self.state.clone(), &Default::default())
+            .oneshot(request)
+            .await?;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
     }
 
     /// 一个键留下了什么：同键的元素在不在、提案的状态、这个库的任务数、回归用例数
@@ -1340,4 +1389,681 @@ async fn adoption_skips_negative_examples_without_vetoing_creation_or_reuse() ->
         }
     }
     Ok(())
+}
+
+/// 库表路的提案（0076 cut 1）走同一个 `adopt()`：类和属性建出来、证据跟着提案、
+/// 同表重跑 superseded 不堆叠、人拒过的键进记忆而机器让位的不进
+#[tokio::test]
+async fn an_exploration_proposal_adopts_through_the_same_door_and_reruns_supersede(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(Vec::new()).await? else {
+        return Ok(());
+    };
+    let result = async {
+        let source = json!({"source": "shop-db", "table": "shop.orders"});
+        // 一条库表路的类提案，带表级证据
+        utopia_store::ontology::save_proposals_by(
+            &f.pool,
+            f.kb,
+            "exploration",
+            &[utopia_store::ontology::AgentProposal {
+                section: "entity_types".into(),
+                key: "purchase_order".into(),
+                payload: json!({
+                    "key": "purchase_order", "label": "订单", "description": "一笔购买",
+                    "parents": [], "source": source,
+                }),
+                serves: Vec::new(),
+                signatures: json!({"phrases": [], "kind_words": []}),
+            }],
+        )
+        .await?;
+        utopia_store::ontology::set_evidence(
+            &f.pool, f.kb, "entity_types", "purchase_order",
+            &json!({"columns": [{"column": "id", "is_primary_key": true}]}),
+        )
+        .await?;
+        // closest 补格：只刷 open 的 payload
+        utopia_store::ontology::refresh_open_payload(
+            &f.pool, f.kb, "entity_types", "purchase_order",
+            &json!({
+                "key": "purchase_order", "label": "订单", "description": "一笔购买",
+                "parents": [], "source": source,
+                "closest": [{"key": "organization", "label": "Organization", "distance": 0.8}],
+            }),
+        )
+        .await?;
+        let p = utopia_store::ontology::open_proposal(&f.pool, f.kb, "entity_types", "purchase_order")
+            .await?
+            .expect("open");
+        assert_eq!(p.proposed_by, "exploration");
+        assert_eq!(p.payload["closest"][0]["key"], "organization");
+        assert_eq!(p.evidence["columns"][0]["column"], "id");
+
+        // 采纳走文档路同一扇门：类建出来，提案标 adopted
+        let class = adopt(&f.state, f.kb, "entity_types", "purchase_order", AdoptEdits::default(), f.user).await?;
+        let classes = utopia_store::ontology::entity_type_views(&f.pool, f.kb).await?;
+        let created = classes.iter().find(|c| c.key == "purchase_order").expect("class built");
+        assert_eq!(created.id, class.id);
+        assert_eq!(created.label, "订单");
+
+        // 属性提案挂在刚采纳的类上，采纳后 kind=attribute、域指向那个类
+        utopia_store::ontology::save_proposals_by(
+            &f.pool,
+            f.kb,
+            "exploration",
+            &[utopia_store::ontology::AgentProposal {
+                section: "attribute_types".into(),
+                key: "order_total".into(),
+                payload: json!({
+                    "key": "order_total", "label": "订单金额", "datatype": "number",
+                    "domains": ["purchase_order"],
+                    "source": {"source": "shop-db", "table": "shop.orders", "column": "total", "expr": "total"},
+                }),
+                serves: Vec::new(),
+                signatures: json!({"phrases": [], "kind_words": []}),
+            }],
+        )
+        .await?;
+        adopt(&f.state, f.kb, "attribute_types", "order_total", AdoptEdits::default(), f.user).await?;
+        let rels = utopia_store::ontology::relation_type_views(&f.pool, f.kb).await?;
+        let attr = rels.iter().find(|r| r.key == "order_total").expect("attribute built");
+        assert_eq!(attr.kind, "attribute");
+        assert_eq!(attr.datatype.as_deref(), Some("number"));
+        assert_eq!(attr.domains, vec![created.id]);
+
+        // 增量编译：采纳过的表不再提
+        let states = utopia_store::ontology::exploration_table_states(&f.pool, f.kb).await?;
+        assert!(states.contains(&("shop-db".into(), "shop.orders".into(), true)));
+
+        // 同表重跑：机器让位（superseded），decided_by 空，不算人的拒绝
+        utopia_store::ontology::save_proposals_by(
+            &f.pool,
+            f.kb,
+            "exploration",
+            &[utopia_store::ontology::AgentProposal {
+                section: "entity_types".into(),
+                key: "order_header".into(),
+                payload: json!({"key": "order_header", "label": "订单头", "parents": [], "source": source}),
+                serves: Vec::new(),
+                signatures: json!({"phrases": [], "kind_words": []}),
+            }],
+        )
+        .await?;
+        let n = utopia_store::ontology::supersede_open(&f.pool, f.kb, "shop-db", "shop.orders").await?;
+        assert_eq!(n, 1, "只 supersede 还开着的，adopted 不动");
+        assert!(utopia_store::ontology::exploration_rejected_keys(&f.pool, f.kb).await?.is_empty(),
+            "机器让位不是人的决定，不进拒绝记忆");
+
+        // 人拒过的键进记忆：下一轮不再提
+        utopia_store::ontology::save_proposals_by(
+            &f.pool,
+            f.kb,
+            "exploration",
+            &[utopia_store::ontology::AgentProposal {
+                section: "entity_types".into(),
+                key: "customer".into(),
+                payload: json!({"key": "customer", "label": "客户", "parents": [],
+                    "source": {"source": "shop-db", "table": "shop.customers"}}),
+                serves: Vec::new(),
+                signatures: json!({"phrases": [], "kind_words": []}),
+            }],
+        )
+        .await?;
+        utopia_store::ontology::reject_proposal(&f.pool, f.kb, "entity_types", "customer", Some("dup"), f.user).await?;
+        assert_eq!(utopia_store::ontology::exploration_rejected_keys(&f.pool, f.kb).await?, vec!["customer".to_string()]);
+        let states = utopia_store::ontology::exploration_table_states(&f.pool, f.kb).await?;
+        assert!(states.contains(&("shop-db".into(), "shop.customers".into(), true)));
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 数据验证的关系提案（0076 cut 2）落库级：真 PG 当数据源，join 探测在真行上跑。
+/// 值包含 + join 连上 → 提案入队（声明 FK 与名字猜的各一条）；join 连不上 →
+/// 完全不进队列、只记 reviews（declined）。junction 表在送模型之前就被确定性
+/// 判定剔除（判定记 reviews），根本不花模型调用。
+/// 画像没变的下一轮本体路一条模型都不调；采纳关系前必须先采纳两头的类
+/// （`lock_classes` 答 unknown_class），采纳后 domain/range 指到真类——0012 同一扇门。
+/// 巧合守卫与名字判断的分支在 relation_verify 的单元测试里验（真库里凑不出
+/// 「名字不搭界但 join 连得上」的稠密 id 巧合，硬凑的列也不是候选）。
+#[tokio::test]
+async fn verified_relations_propose_refused_ones_only_remember_and_adoption_locks_classes(
+) -> anyhow::Result<()> {
+    // 脚本按调用顺序：describe_data → 本体 tables（一批）→ 口径 []。
+    // junction（order_items）在送模型之前就被确定性判定剔除（判定记 reviews，
+    // 下一轮不再送），剩四张表恰好一批（TABLES_PER_CALL=4）。数据源是隔离库
+    let suffix = Uuid::now_v7().simple().to_string();
+    let schema = format!("relive_{}", &suffix[suffix.len() - 12..]);
+    // data_sources.name 全局唯一：带随机尾巴，测试中途挂掉也不挡下一次
+    let ds_name = format!("shop-live-{}", &suffix[suffix.len() - 12..]);
+    let table = |t: &str| format!("{schema}.{t}");
+    let Some(f) = Fx::new(vec![
+        json!({"description": "customers / orders / shipments / order_items / orphan", "questions": []}),
+        // 一批四张（BTreeMap 按表名排：customers / orders / orphan / shipments；
+        // order_items 是 junction，不送模型）
+        json!({"tables": [
+            {"source": ds_name, "table": table("customers"), "align_to": null,
+             "class": {"key": "customer", "label": "Customer", "description": "a buyer"},
+             "columns": [
+                {"column": "id", "role": "key"},
+                {"column": "name", "role": "attribute", "key": "customer_name", "label": "Name", "datatype": "text"}]},
+            {"source": ds_name, "table": table("orders"), "align_to": null,
+             "class": {"key": "purchase_order", "label": "Order", "description": "a purchase"},
+             "columns": [
+                {"column": "id", "role": "key"},
+                {"column": "customer_id", "role": "join"},
+                {"column": "seq", "role": "attribute", "key": "order_seq", "label": "Seq", "datatype": "number"},
+                {"column": "total", "role": "attribute", "key": "order_total", "label": "Total", "datatype": "number"}]},
+            {"source": ds_name, "table": table("orphan"), "align_to": null,
+             "class": {"key": "orphan_row", "label": "Orphan", "description": "rows whose order_id joins nothing"},
+             "columns": [
+                {"column": "id", "role": "key"},
+                {"column": "order_id", "role": "join"}]},
+            {"source": ds_name, "table": table("shipments"), "align_to": null,
+             "class": {"key": "shipment", "label": "Shipment", "description": "a delivery"},
+             "columns": [
+                {"column": "id", "role": "key"},
+                {"column": "order_id", "role": "join"}]}
+        ]}),
+        json!([]),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    let result = async {
+        let url = utopia_store::test_db::url().expect("url");
+        // 数据源用隔离库：PG 引擎的 fetch_schema 读整库所有非系统 schema，
+        // 拿测试库自己当源会把几十张应用表全卷进探索（模型脚本对不上）。
+        // 建库失败（角色没有 CREATEDB）就跳过，与 store 那边 scratch 同一形状
+        let db = format!("relive_db_{}", &suffix[suffix.len() - 12..]);
+        if sqlx::query(&format!("CREATE DATABASE {db}")).execute(&f.pool).await.is_err() {
+            eprintln!("跳过：建不了隔离库（角色没有 CREATEDB）");
+            return anyhow::Ok(());
+        }
+        let (head, _) = url.rsplit_once('/').expect("url has db segment");
+        let ds_url = format!("{head}/{db}");
+        let ds_pool = sqlx::PgPool::connect(&ds_url).await?;
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.customers (id int PRIMARY KEY, name text);
+             -- customer_id 声明 FK：快 path 也要过值包含与 join。
+             -- seq 不是候选（没有叫 seq/seqs 的表），它只是一列普通属性
+             CREATE TABLE {schema}.orders (id int PRIMARY KEY, customer_id int REFERENCES {schema}.customers(id), seq int, total numeric);
+             CREATE TABLE {schema}.shipments (id int PRIMARY KEY, order_id int);
+             CREATE TABLE {schema}.order_items (order_id int, product_id int);
+             INSERT INTO {schema}.customers VALUES (1,'a'),(2,'b'),(3,'c');
+             INSERT INTO {schema}.orders VALUES (10,1,900,5.0),(11,2,901,7.0);
+             -- shipments.order_id=10/77：10 在 orders.id 里（join 只要有一行
+             -- 连上就算过，名字猜的候选也入队），77 不在
+             INSERT INTO {schema}.shipments VALUES (1,10),(2,77);
+             -- orphan.order_id=77/78：orders.id（10/11）里没有，join 一行都连不上
+             CREATE TABLE {schema}.orphan (id int PRIMARY KEY, order_id int);
+             INSERT INTO {schema}.orphan VALUES (1,77),(2,78);"
+        ))
+        .execute(&ds_pool)
+        .await?;
+        ds_pool.close().await;
+        utopia_core::secrets::init(utopia_core::secrets::generate_key());
+        let ds = utopia_store::datasources::create(&f.pool, &ds_name, "postgres", &ds_url, f.user).await?;
+        utopia_store::datasources::mount(&f.pool, f.kb, ds).await?;
+        let full = |t: &str| format!("{schema}.{t}");
+
+        // 列画像先行（真实任务序：挂载排画像，探索读画像）。
+        // junction 不送模型，剩四张表恰好一批（TABLES_PER_CALL=4），一轮全提完
+        crate::schema_profiling::profile_source(&f.state, f.kb, ds).await?;
+        crate::mappings::explore_mappings(&f.state, f.kb).await?;
+
+        // —— 队列里只有验证过的两条：声明 FK（orders.customer_id→customers.id）
+        // 与名字猜的（shipments.order_id→orders.id，10 连得上）——
+        let open = utopia_store::ontology::open_proposals(&f.pool, f.kb).await?;
+        let rels: Vec<_> = open.iter().filter(|p| p.section == "relation_types").collect();
+        assert_eq!(rels.len(), 2, "声明 FK 与名字猜的各一条过三闸：{rels:?}");
+        let rel = rels.iter().find(|p| p.key == "orders_customer").expect("declared fk relation");
+        assert_eq!(rel.payload["domains"], json!(["purchase_order"]));
+        assert_eq!(rel.payload["ranges"], json!(["customer"]));
+        assert_eq!(rel.evidence["declared_fk"], json!(true));
+        assert_eq!(rel.evidence["join_probe"], json!(true));
+        assert_eq!(rel.evidence["containment"], json!(1.0));
+        let ship_rel = rels.iter().find(|p| p.key == "shipments_order").expect("name-guessed relation");
+        assert_eq!(ship_rel.payload["domains"], json!(["shipment"]));
+        assert_eq!(ship_rel.payload["ranges"], json!(["purchase_order"]));
+        assert_eq!(ship_rel.evidence["declared_fk"], json!(false));
+        // junction 不提类：order_items 没有类提案，order_item 这个键不存在
+        assert!(open.iter().all(|p| p.key != "order_item"));
+        assert!(open.iter().any(|p| p.key == "customer" && p.section == "entity_types"));
+        assert!(open.iter().any(|p| p.key == "orphan_row" && p.section == "entity_types"));
+
+        // —— join 连不上的完全不进队列，只进记忆 ——
+        let reviews = utopia_store::agent_reviews::list(&f.pool, f.kb).await?;
+        let rc: Vec<_> = reviews.iter().filter(|r| r.kind == "relation_candidate").collect();
+        let declined = |from: &str, to: &str| rc.iter().find(|r| {
+            r.shape["from"] == json!(from) && r.shape["to"] == json!(to) && r.outcome == "declined"
+        });
+        // orphan.order_id=77/78：orders.id（10/11）里没有，join 一行都连不上
+        let orph = declined(&format!("{}.order_id", full("orphan")), &format!("{}.id", full("orders")))
+            .expect("orphan declined");
+        assert!(orph.basis.starts_with("join:"), "{}", orph.basis);
+        assert!(open.iter().all(|p| p.key != "orphan_order"));
+        // proposed 的也在记忆里，target 指向队列里那条
+        let proposed: Vec<_> = rc.iter().filter(|r| r.outcome == "proposed").collect();
+        assert_eq!(proposed.len(), 2);
+        assert!(proposed.iter().any(|r| r.target.as_deref() == Some("orders_customer")));
+        assert!(proposed.iter().any(|r| r.target.as_deref() == Some("shipments_order")));
+        // junction 的判定也进了记忆：第二轮据此跳过，不再送模型
+        assert!(reviews.iter().any(|r| r.kind == "junction_table"
+            && r.shape["table"] == json!(full("order_items")) && r.outcome == "declined"));
+
+        // —— 画像没变的下一轮：declined / proposed 的都不再重测。表都提过（blocked），
+        // 本体路一条模型都不调：第二轮只有描述与口径两次请求 ——
+        {
+            let mut replies = f.model.replies.lock().unwrap();
+            replies.push(json!({"description": "round two", "questions": []}));
+            replies.push(json!([]));
+        }
+        let before = f.requests().await;
+        crate::mappings::explore_mappings(&f.state, f.kb).await?;
+        assert_eq!(f.requests().await, before + 2, "第二轮本体路不该再调模型");
+
+        // —— 采纳：类没建之前关系采纳不了（0012 / lock_classes）——
+        let err = adopt(&f.state, f.kb, "relation_types", &rel.key, AdoptEdits::default(), f.user)
+            .await
+            .expect_err("classes not adopted yet");
+        assert!(matches!(err, utopia_core::AppError::Invalid { code: "unknown_class", .. }), "{err:?}");
+        // 提案还开着，什么都没写
+        assert!(utopia_store::ontology::open_proposal(&f.pool, f.kb, "relation_types", &rel.key).await?.is_some());
+        // 先采纳两头的类，再采纳关系：走文档路同一扇门
+        adopt(&f.state, f.kb, "entity_types", "purchase_order", AdoptEdits::default(), f.user).await?;
+        adopt(&f.state, f.kb, "entity_types", "customer", AdoptEdits::default(), f.user).await?;
+        let built = adopt(&f.state, f.kb, "relation_types", &rel.key, AdoptEdits::default(), f.user).await?;
+        let views = utopia_store::ontology::relation_type_views(&f.pool, f.kb).await?;
+        let rv = views.iter().find(|r| r.id == built.id).expect("relation built");
+        assert_eq!(rv.kind, "relation");
+        let classes = utopia_store::ontology::entity_type_views(&f.pool, f.kb).await?;
+        let cid = classes.iter().find(|c| c.key == "customer").unwrap().id;
+        let oid = classes.iter().find(|c| c.key == "purchase_order").unwrap().id;
+        assert_eq!(rv.domains, vec![oid]);
+        assert_eq!(rv.ranges, vec![cid]);
+        anyhow::Ok(())
+    }
+    .await;
+    // 源与画像：kb 级联清画像，源要显式删（name 全局唯一）
+    let _ = utopia_store::datasources::delete(&f.pool, {
+        let mounted = utopia_store::datasources::mounted(&f.pool, f.kb).await?;
+        mounted.first().map(|d| d.id).unwrap_or(Uuid::nil())
+    })
+    .await;
+    // 隔离库整个删掉（WITH FORCE：引擎池可能还挂着连接）
+    let _ = sqlx::query(&format!(
+        "DROP DATABASE IF EXISTS relive_db_{} WITH (FORCE)",
+        &suffix[suffix.len() - 12..]
+    ))
+    .execute(&f.pool)
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 口径提案合流（0076 cut 3）落库级：口径提示词带上「已采纳的属性对齐」与
+/// 「开放图陈述」两半上下文——定义是对齐属性上的规则（0036 §4）。
+/// 第一轮没有采纳的对齐，提示词没有那一段；采纳类与属性后第二轮有，且指向
+/// 真的源表列。口径走 concept_mappings.propose()（0011 审流）：proposed 落库、
+/// 人确认才 confirmed、已表态的重提不覆盖、revise 留 revisions 痕。
+/// 本体元素（类/属性）依旧只有 adopt() 一扇门（0012）。
+#[tokio::test]
+async fn mapping_proposals_cite_adopted_alignments_and_open_statements() -> anyhow::Result<()> {
+    let suffix = Uuid::now_v7().simple().to_string();
+    let schema = format!("maplive_{}", &suffix[suffix.len() - 12..]);
+    let ds_name = format!("shop-map-{}", &suffix[suffix.len() - 12..]);
+    let table = |t: &str| format!("{schema}.{t}");
+    // 脚本：describe → 本体 tables（一张表一批）→ 口径一条 GMV。
+    // 第二轮：describe → 口径（表已提过，本体路不调模型）
+    let Some(f) = Fx::new(vec![
+        json!({"description": "orders: one row per purchase", "questions": []}),
+        json!({"tables": [
+            {"source": ds_name, "table": table("orders"), "align_to": null,
+             "class": {"key": "purchase_order", "label": "Order", "description": "a purchase"},
+             "columns": [
+                {"column": "id", "role": "key"},
+                {"column": "total", "role": "attribute", "key": "order_total", "label": "Total", "datatype": "number"},
+                {"column": "is_test", "role": "attribute", "key": "order_is_test", "label": "Test flag", "datatype": "number"}]}
+        ]}),
+        json!([{"name": "GMV", "kind": "metric", "source": ds_name,
+            "definition": {"table": table("orders"), "expr": "sum(total)", "unit": "CNY"},
+            "summary": "sum of order totals",
+            "rationale": "orders.total is the paid amount"}]),
+        json!({"description": "round two", "questions": []}),
+        json!([{"name": "Net sales", "kind": "metric", "source": ds_name,
+            "definition": {"table": table("orders"), "expr": "sum(total) FILTER (WHERE is_test = 0)", "unit": "CNY"},
+            "summary": "order totals excluding test orders",
+            "rationale": "built over the adopted alignment order_total; test orders don't count"}]),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    let result = async {
+        let url = utopia_store::test_db::url().expect("url");
+        let db = format!("maplive_db_{}", &suffix[suffix.len() - 12..]);
+        if sqlx::query(&format!("CREATE DATABASE {db}"))
+            .execute(&f.pool)
+            .await
+            .is_err()
+        {
+            eprintln!("跳过：建不了隔离库（角色没有 CREATEDB）");
+            return anyhow::Ok(());
+        }
+        let (head, _) = url.rsplit_once('/').expect("url has db segment");
+        let ds_url = format!("{head}/{db}");
+        let ds_pool = sqlx::PgPool::connect(&ds_url).await?;
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.orders (id int PRIMARY KEY, total numeric, is_test int);
+             INSERT INTO {schema}.orders VALUES (1,100.0,0),(2,50.0,1),(3,70.0,0);"
+        ))
+        .execute(&ds_pool)
+        .await?;
+        ds_pool.close().await;
+        utopia_core::secrets::init(utopia_core::secrets::generate_key());
+        let ds = utopia_store::datasources::create(&f.pool, &ds_name, "postgres", &ds_url, f.user)
+            .await?;
+        utopia_store::datasources::mount(&f.pool, f.kb, ds).await?;
+        // Metric / Dimension 两个概念类：口径提议挂概念实体用（人采纳类那一步）
+        for (key, label, desc) in crate::mappings::CONCEPT_TYPES {
+            utopia_store::ontology::create_entity_type(
+                &f.pool,
+                f.kb,
+                key,
+                label,
+                "#000",
+                "circle",
+                &[],
+                desc,
+            )
+            .await?;
+        }
+        // 人写的约定进提示词：schema 里没有这句话（#570）
+        utopia_store::kbs::update(
+            &f.pool,
+            f.kb,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Test orders (is_test = 1) never count."),
+        )
+        .await?;
+        crate::schema_profiling::profile_source(&f.state, f.kb, ds).await?;
+
+        // —— 第一轮：没有采纳的对齐，提示词没有那一段；开放图陈述有（Fx 种的两条）——
+        crate::mappings::explore_mappings(&f.state, f.kb).await?;
+        {
+            let reqs = f.model.requests.lock().unwrap();
+            let mapping_prompt = reqs.last().unwrap()["messages"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !mapping_prompt.contains("Adopted attribute alignments"),
+                "还没采纳过对齐"
+            );
+            assert!(
+                mapping_prompt.contains("Open-graph statements"),
+                "开放图陈述该在"
+            );
+            assert!(
+                mapping_prompt.contains("Test orders (is_test = 1) never count."),
+                "人写的约定该在"
+            );
+        }
+        // 口径落库：proposed，可追溯源表列
+        let proposed = utopia_store::mappings::proposed(&f.pool, f.kb, 100, 0).await?;
+        let gmv = proposed
+            .iter()
+            .find(|m| m.concept_name == "GMV")
+            .expect("GMV proposed");
+        assert_eq!(gmv.status, "proposed");
+        assert_eq!(gmv.table_name.as_deref(), Some(table("orders").as_str()));
+        assert_eq!(gmv.expr.as_deref(), Some("sum(total)"));
+        assert!(
+            utopia_store::mappings::confirmed(&f.pool, f.kb, 100)
+                .await?
+                .is_empty(),
+            "没人确认就没有生效口径"
+        );
+
+        // —— 采纳类与属性（0012 同一扇门），对齐才算数 ——
+        adopt(
+            &f.state,
+            f.kb,
+            "entity_types",
+            "purchase_order",
+            AdoptEdits::default(),
+            f.user,
+        )
+        .await?;
+        adopt(
+            &f.state,
+            f.kb,
+            "attribute_types",
+            "order_total",
+            AdoptEdits::default(),
+            f.user,
+        )
+        .await?;
+        adopt(
+            &f.state,
+            f.kb,
+            "attribute_types",
+            "order_is_test",
+            AdoptEdits::default(),
+            f.user,
+        )
+        .await?;
+        let aligned = utopia_store::ontology::exploration_adopted_attributes(&f.pool, f.kb).await?;
+        assert_eq!(aligned.len(), 2);
+        let (_, total_payload) = aligned.iter().find(|(k, _)| k == "order_total").unwrap();
+        assert_eq!(total_payload["source"]["table"], json!(table("orders")));
+        assert_eq!(total_payload["source"]["expr"], json!("total"));
+
+        // —— 第二轮：提示词带上采纳的对齐，指向真的源表列 ——
+        crate::mappings::explore_mappings(&f.state, f.kb).await?;
+        {
+            let reqs = f.model.requests.lock().unwrap();
+            let mapping_prompt = reqs.last().unwrap()["messages"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                mapping_prompt.contains("Adopted attribute alignments"),
+                "采纳过的对齐该进提示词"
+            );
+            assert!(
+                mapping_prompt.contains(&format!(
+                    "Total (order_total) on {ds_name}.{} [total]",
+                    table("orders")
+                )),
+                "对齐要指到真的源表列：{mapping_prompt}"
+            );
+            assert!(mapping_prompt.contains("Test flag (order_is_test)"));
+        }
+        let proposed = utopia_store::mappings::proposed(&f.pool, f.kb, 100, 0).await?;
+        let net = proposed
+            .iter()
+            .find(|m| m.concept_name == "Net sales")
+            .expect("Net sales proposed");
+        assert!(
+            net.expr.as_deref().unwrap().contains("is_test = 0"),
+            "约定落进了表达式"
+        );
+
+        // —— 0011 审流：人确认才生效；已表态的重提不覆盖 ——
+        utopia_store::mappings::decide(&f.pool, f.kb, gmv.id, "confirmed", f.user).await?;
+        let confirmed = utopia_store::mappings::confirmed(&f.pool, f.kb, 100).await?;
+        assert!(confirmed.iter().any(|m| m.id == gmv.id));
+        // 重提同一条（概念, 源）：confirmed 的行不动
+        let (_, written) = utopia_store::mappings::propose(
+            &f.pool,
+            f.kb,
+            gmv.concept_id,
+            &ds_name,
+            Some(&table("orders")),
+            Some("count(*)"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await?;
+        assert!(!written, "已确认的口径不被重提覆盖");
+        let still = utopia_store::mappings::confirmed(&f.pool, f.kb, 100).await?;
+        assert_eq!(
+            still
+                .iter()
+                .find(|m| m.id == gmv.id)
+                .unwrap()
+                .expr
+                .as_deref(),
+            Some("sum(total)")
+        );
+        // 人拒过的也不复活
+        utopia_store::mappings::decide(&f.pool, f.kb, net.id, "rejected", f.user).await?;
+        let (_, written) = utopia_store::mappings::propose(
+            &f.pool,
+            f.kb,
+            net.concept_id,
+            &ds_name,
+            Some(&table("orders")),
+            Some("sum(total)"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await?;
+        assert!(!written, "已拒绝的口径不被重提复活");
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = utopia_store::datasources::delete(&f.pool, {
+        let mounted = utopia_store::datasources::mounted(&f.pool, f.kb).await?;
+        mounted.first().map(|d| d.id).unwrap_or(Uuid::nil())
+    })
+    .await;
+    let _ = sqlx::query(&format!(
+        "DROP DATABASE IF EXISTS maplive_db_{} WITH (FORCE)",
+        &suffix[suffix.len() - 12..]
+    ))
+    .execute(&f.pool)
+    .await;
+    // decided_by / written_by 指向 users，不级联：口径先清，组织才删得掉
+    sqlx::query("DELETE FROM concept_mappings WHERE kb_id=$1")
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    f.cleanup().await?;
+    result
+}
+
+/// 批量采纳（0076 cut 4）：一组一次点击，逐条走同一个 adopt()——类先建，
+/// 关系的定义域才锁得到它。中间一条失败（域不存在）带稳定 code 列出来，
+/// 前后成功的不回滚；报告的 gaps 从「等采纳」变成齐了
+#[tokio::test]
+async fn adopt_batch_builds_a_group_and_keeps_successes_when_one_fails() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(Vec::new()).await? else {
+        return Ok(());
+    };
+    // 认下的问题点名要 city 和 founded_in：两个键都有开着的提案
+    let needs = json!({ "classes": ["city"], "properties": ["founded_in"] });
+    competency_questions::create(
+        &f.pool,
+        f.kb,
+        competency_questions::NewQuestion {
+            question: "Which cities were organizations founded in?",
+            expected_answer: None,
+            needs: Some(&needs),
+            origin: "person",
+            status: "accepted",
+            created_by: Some(f.user),
+        },
+    )
+    .await?;
+    f.seed("entity_types", "city", city(), json!({})).await?;
+    f.seed("relation_types", "founded_in", founded_in(), json!({}))
+        .await?;
+    // 一条注定失败的：域指向不存在的类
+    let broken = json!({ "key": "broken_rel", "label": "broken", "description": "x",
+                         "temporal": "state", "domains": ["no_such_class"], "ranges": ["place"],
+                         "proposed_by": "agent" });
+    f.seed("relation_types", "broken_rel", broken, json!({}))
+        .await?;
+
+    let (status, body) = f.get("/questions/report").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{body}");
+    assert!(gaps[0]["missing"].as_array().unwrap().is_empty());
+    assert_eq!(
+        gaps[0]["pending"],
+        json!(["city", "founded_in"]),
+        "both keys wait in the queue: {body}"
+    );
+
+    // 类在前、坏的在中间、关系在后：一次点击，成功的两条建出来，坏的带 code 留下
+    let batch = json!({ "items": [
+        { "section": "entity_types", "key": "city" },
+        { "section": "relation_types", "key": "broken_rel" },
+        { "section": "relation_types", "key": "founded_in" },
+    ]});
+    let (status, body) = f.post("/ontology/proposals/adopt-batch", batch).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["adopted"].as_array().unwrap().len(), 2, "{body}");
+    let failed = body["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{body}");
+    assert_eq!(failed[0]["key"], "broken_rel");
+    assert_eq!(failed[0]["code"], "unknown_class", "{body}");
+    let city = f.left_by("city").await?;
+    assert_eq!((city.0, city.1.as_str()), (true, "adopted"));
+    let founded = f.left_by("founded_in").await?;
+    assert_eq!(
+        (founded.0, founded.1.as_str()),
+        (true, "adopted"),
+        "the relation after the failure is built"
+    );
+    let broken = f.left_by("broken_rel").await?;
+    assert_eq!(
+        (broken.0, broken.1.as_str()),
+        (false, "open"),
+        "the failed one stays open for a person"
+    );
+
+    // 问题齐了：gaps 不再列它
+    let (status, body) = f.get("/questions/report").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["gaps"].as_array().unwrap().is_empty(), "{body}");
+
+    // 空批与超上限都拒
+    let (status, body) = f
+        .post("/ontology/proposals/adopt-batch", json!({ "items": [] }))
+        .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "batch_size");
+    let too_many: Vec<Value> = (0..51)
+        .map(|i| json!({ "section": "entity_types", "key": format!("k{i}") }))
+        .collect();
+    let (status, body) = f
+        .post(
+            "/ontology/proposals/adopt-batch",
+            json!({ "items": too_many }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "batch_size");
+    f.cleanup().await
 }

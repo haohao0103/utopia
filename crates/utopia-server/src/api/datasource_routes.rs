@@ -199,7 +199,10 @@ pub async fn mount(
     // 而问数看不见它有哪些表。改成：照实说挂载成了，schema 没成，并且
     // 报进告警中心，因为那之后就是一个静默的缺失状态（0009）
     match sync_schema_doc(&state, kb_id, ds_id).await {
-        Ok(synced) => Ok(Json(json!({ "ok": true, "schema_tables": synced }))),
+        Ok(synced) => {
+            enqueue_profile(&state, kb_id, ds_id).await;
+            Ok(Json(json!({ "ok": true, "schema_tables": synced })))
+        }
         Err(e) => {
             let name = source_name(&state, ds_id).await;
             crate::alerting::observe_schema_sync_failure(&state, kb_id, ds_id, &name, &e).await;
@@ -209,6 +212,20 @@ pub async fn mount(
                 "schema_error": e.to_string(),
             })))
         }
+    }
+}
+
+/// 结构刷新成功就排一次列画像（0076 cut 1）：证据跟着 schema 走。
+/// 排队失败只留日志——画像是顺手的证据，不该把「结构刷好了」这个事实改掉
+async fn enqueue_profile(state: &AppState, kb_id: Uuid, ds_id: Uuid) {
+    if let Err(e) = utopia_store::jobs::enqueue(
+        &state.pool,
+        "profile_schema",
+        json!({ "kb_id": kb_id, "datasource_id": ds_id }),
+    )
+    .await
+    {
+        tracing::warn!(%kb_id, %ds_id, error = %e, "列画像任务没排上，探索会缺证据");
     }
 }
 
@@ -244,7 +261,10 @@ pub async fn sync_schema(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Admin).await?;
     match sync_schema_doc(&state, kb_id, ds_id).await {
-        Ok(synced) => Ok(Json(json!({ "ok": true, "schema_tables": synced }))),
+        Ok(synced) => {
+            enqueue_profile(&state, kb_id, ds_id).await;
+            Ok(Json(json!({ "ok": true, "schema_tables": synced })))
+        }
         Err(e) => {
             let name = source_name(&state, ds_id).await;
             crate::alerting::observe_schema_sync_failure(&state, kb_id, ds_id, &name, &e).await;
@@ -281,6 +301,34 @@ pub async fn explore(
         return Err(AppError::invalid("no_data_sources", "No data sources mounted").into());
     }
     utopia_store::jobs::enqueue(&state.pool, "explore_mappings", json!({ "kb_id": kb_id })).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 手动重画一个源的列画像（0076 cut 1）。挂载与 sync-schema 会自动排一次；
+/// 数据变了、证据旧了，点这里重画，不用重刷结构文档
+pub async fn profile(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((kb_id, ds_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_kb(&state, &user, kb_id, Role::Admin).await?;
+    if !utopia_store::datasources::mounted(&state.pool, kb_id)
+        .await?
+        .iter()
+        .any(|d| d.id == ds_id)
+    {
+        return Err(AppError::invalid(
+            "source_not_mounted",
+            "That data source is not mounted on this knowledge base",
+        )
+        .into());
+    }
+    utopia_store::jobs::enqueue(
+        &state.pool,
+        "profile_schema",
+        json!({ "kb_id": kb_id, "datasource_id": ds_id }),
+    )
+    .await?;
     Ok(Json(json!({ "ok": true })))
 }
 

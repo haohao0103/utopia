@@ -215,6 +215,59 @@ pub struct QuestionReport {
     pub answered_graph_only: i64,
 }
 
+/// 一个认下的问题还缺什么（0076 cut 4，schema 感知覆盖）。needs 里记的是
+/// 提问题那一刻本体已有的键；缺的键分两档：库里没有这个元素（missing），
+/// 或有开着的提案还没人采纳（pending——采纳它问题就齐了）
+#[derive(Debug, Clone, Serialize)]
+pub struct QuestionGap {
+    pub id: Uuid,
+    pub question: String,
+    /// 本体里还没有、也没有开着提案的类/属性键
+    pub missing: Vec<String>,
+    /// 有开着的提案等着人采纳的键：采纳它们，这个问题就答得上了
+    pub pending: Vec<String>,
+}
+
+/// 认下的问题逐条对 needs 点名：哪些键本体还没有。纯函数，报告路由拼好
+/// 「已有键」「开着提案的键」两个集合后调它——测试不用连库
+pub fn question_gaps(
+    accepted: &[Question],
+    have: &std::collections::HashSet<String>,
+    open: &std::collections::HashSet<String>,
+) -> Vec<QuestionGap> {
+    accepted
+        .iter()
+        .filter_map(|q| {
+            let needs = q.needs.as_ref()?;
+            let keys: Vec<String> = ["classes", "properties"]
+                .iter()
+                .filter_map(|f| needs.get(*f).and_then(|v| v.as_array()))
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let missing: Vec<String> = keys
+                .iter()
+                .filter(|k| !have.contains(*k) && !open.contains(*k))
+                .cloned()
+                .collect();
+            let pending: Vec<String> = keys
+                .iter()
+                .filter(|k| !have.contains(*k) && open.contains(*k))
+                .cloned()
+                .collect();
+            if missing.is_empty() && pending.is_empty() {
+                return None;
+            }
+            Some(QuestionGap {
+                id: q.id,
+                question: q.question.clone(),
+                missing,
+                pending,
+            })
+        })
+        .collect()
+}
+
 pub async fn report(pool: &PgPool, kb_id: Uuid) -> AppResult<QuestionReport> {
     Ok(sqlx::query_as(
         "SELECT count(*) FILTER (WHERE status = 'accepted') AS accepted,
@@ -230,4 +283,55 @@ pub async fn report(pool: &PgPool, kb_id: Uuid) -> AppResult<QuestionReport> {
     .bind(kb_id)
     .fetch_one(pool)
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn q(needs: Option<serde_json::Value>) -> Question {
+        Question {
+            id: Uuid::nil(),
+            kb_id: Uuid::nil(),
+            question: "how many orders?".into(),
+            expected_answer: None,
+            needs,
+            origin: "agent".into(),
+            status: "accepted".into(),
+            created_by: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_checked_at: None,
+            last_result: None,
+        }
+    }
+
+    #[test]
+    fn gaps_split_missing_from_pending_and_skip_covered_questions() {
+        let set = |ks: &[&str]| {
+            ks.iter()
+                .map(|s| s.to_string())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let qs = vec![
+            // order 类已有；total 属性有开着的提案（pending）；status 谁都没有（missing）
+            q(Some(
+                json!({"classes": ["order"], "properties": ["total", "status"]}),
+            )),
+            // 全齐的不进 gaps
+            q(Some(json!({"classes": ["order"], "properties": []}))),
+            // 没记 needs 的（人写的）不点名
+            q(None),
+        ];
+        let gaps = question_gaps(&qs, &set(&["order"]), &set(&["total"]));
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].missing, vec!["status".to_string()]);
+        assert_eq!(gaps[0].pending, vec!["total".to_string()]);
+        // 已有键优先：提案开着但元素已建（文档路先采纳了），不算缺
+        let gaps = question_gaps(&qs[..1], &set(&["order", "total"]), &set(&["total"]));
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].pending.is_empty());
+        assert_eq!(gaps[0].missing, vec!["status".to_string()]);
+    }
 }

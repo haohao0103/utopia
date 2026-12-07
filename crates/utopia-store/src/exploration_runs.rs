@@ -25,8 +25,9 @@ pub mod drop_reason {
     pub const SOURCE: &str = "source";
     /// `kind` 不是 metric / dimension
     pub const KIND: &str = "kind";
-    /// 概念类查不到——本体里没有 Metric / Dimension，`ensure_concept_types`
-    /// 之后不该再发生
+    /// 概念类查不到——本体里没有 Metric / Dimension。0076 之后探索不再悄悄
+    /// 建类（`ensure_concept_types` 已退休），缺类就丢在这里，本体提案说缺什么，
+    /// 人采纳了类再重跑
     pub const TYPE: &str = "type";
     /// `definition` 不是一个对象，或者拿不出可执行的定义
     pub const DEFINITION: &str = "definition";

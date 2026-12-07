@@ -579,18 +579,19 @@ pub async fn stored_proposals(
         "entity_types": [], "relation_types": [], "attribute_types": [], "map_to": []
     });
     for p in stored {
-        // 只给代理提的（0061）。旧的 Suggest 那条路已经退役，它留在老库里的提案没有
-        // 采纳的入口了，摆出来只是一排点不动的按钮
-        if p.proposed_by != "agent" {
+        // 只给有采纳入口的：代理提的（0061）和探索提的（0076）。旧的 Suggest 那条路
+        // 已经退役，它留在老库里的提案没有采纳的入口了，摆出来只是一排点不动的按钮
+        if p.proposed_by != "agent" && p.proposed_by != "exploration" {
             continue;
         }
         if let Some(arr) = out.get_mut(&p.section).and_then(|v| v.as_array_mut()) {
             let mut item = p.payload;
-            // 多带三格：谁提的、服务哪些问题、会绑上哪些形状
+            // 多带几格：谁提的、服务哪些问题、会绑上哪些形状、SQL 证据（0076）
             if let Some(o) = item.as_object_mut() {
-                o.insert("proposed_by".into(), json!("agent"));
+                o.insert("proposed_by".into(), json!(p.proposed_by));
                 o.insert("serves".into(), json!(p.serves));
                 o.insert("signatures".into(), p.signatures);
+                o.insert("evidence".into(), p.evidence);
             }
             arr.push(item);
         }

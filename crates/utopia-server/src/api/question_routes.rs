@@ -199,11 +199,47 @@ pub async fn report(
     let q = questions::report(&state.pool, kb_id).await?;
     let p = utopia_store::ontology::agent_proposal_report(&state.pool, kb_id).await?;
     let uncovered = utopia_store::ontology::uncovered(&state.pool, kb_id).await?;
+    // schema 感知覆盖（0076 cut 4）：认下的问题逐条点名还缺哪些类/属性键。
+    // 缺的分两档：本体真没有（missing）与有开着的提案等采纳（pending）——
+    // 后者正是评审工作台该先点的那几条
+    let accepted = questions::accepted(&state.pool, kb_id).await?;
+    let mut have: std::collections::HashSet<String> =
+        utopia_store::graph::entity_types(&state.pool, kb_id)
+            .await?
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+    have.extend(
+        utopia_store::ontology::relation_type_views(&state.pool, kb_id)
+            .await?
+            .into_iter()
+            .map(|r| r.key),
+    );
+    // 字面值属性也存在 relation_types（kind=attribute）：视图只列关系，键要另收，
+    // 不然已有的属性会被报成「缺」
+    have.extend(
+        sqlx::query_scalar::<_, String>(
+            "SELECT key FROM relation_types WHERE kb_id=$1 AND kind='attribute'",
+        )
+        .bind(kb_id)
+        .fetch_all(&state.pool)
+        .await?,
+    );
+    let open: std::collections::HashSet<String> =
+        utopia_store::ontology::open_proposals(&state.pool, kb_id)
+            .await?
+            .into_iter()
+            .filter(|p| p.proposed_by == "agent" || p.proposed_by == "exploration")
+            .filter(|p| p.section != "map_to")
+            .map(|p| p.key)
+            .collect();
+    let gaps = questions::question_gaps(&accepted, &have, &open);
     let decided = p.adopted + p.rejected;
     let changed = p.adopted_edited + p.rejected;
     Ok(Json(json!({
         "questions": q,
         "uncovered": uncovered,
+        "gaps": gaps,
         "proposals": {
             "open": p.open,
             "adopted": p.adopted,
@@ -263,4 +299,72 @@ pub async fn adopt(
     Ok(Json(
         json!({ "id": adopted.id, "skipped": adopted.skipped }),
     ))
+}
+
+/// 批量采纳一组的条数上限：一次点击一组（0076 cut 4），不是无限批
+const ADOPT_BATCH_MAX: usize = 50;
+
+#[derive(Deserialize)]
+pub struct AdoptBatchReq {
+    /// [{section, key}]，按给的顺序逐条走同一个 adopt()——类在前关系在后，
+    /// 关系的 lock_classes 才锁得到刚建的类。每条一个事务：一条失败不拖垮整组
+    pub items: Vec<AdoptBatchItem>,
+}
+
+#[derive(Deserialize)]
+pub struct AdoptBatchItem {
+    pub section: String,
+    pub key: String,
+}
+
+/// 批量采纳（0076 cut 4）：一组提案一次点击。逐条复用单条采纳的同一扇门
+/// （0012），失败的带错误码列出来，成功的不回滚——评审 100 表的队列靠它
+pub async fn adopt_batch(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(kb_id): Path<Uuid>,
+    Json(req): Json<AdoptBatchReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
+    if req.items.is_empty() || req.items.len() > ADOPT_BATCH_MAX {
+        return Err(AppError::invalid(
+            "batch_size",
+            format!("between 1 and {ADOPT_BATCH_MAX} items per batch"),
+        )
+        .into());
+    }
+    let mut adopted = Vec::new();
+    let mut failed = Vec::new();
+    for item in &req.items {
+        match ontology_agent::adopt(
+            &state,
+            kb_id,
+            &item.section,
+            &item.key,
+            ontology_agent::AdoptEdits::default(),
+            user.id,
+        )
+        .await
+        {
+            Ok(a) => adopted.push(json!({
+                "section": item.section, "key": item.key, "id": a.id,
+                "skipped": a.skipped,
+            })),
+            Err(e) => {
+                // 稳定的 code 给界面查措辞（unknown_class / batch_size…），没有就 null
+                let code = match &e {
+                    AppError::Invalid { code, .. }
+                    | AppError::CodedConflict { code, .. }
+                    | AppError::CodedForbidden { code, .. } => Some(*code),
+                    AppError::NotFound => Some("not_found"),
+                    _ => None,
+                };
+                failed.push(json!({
+                    "section": item.section, "key": item.key,
+                    "code": code, "message": e.to_string(),
+                }));
+            }
+        }
+    }
+    Ok(Json(json!({ "adopted": adopted, "failed": failed })))
 }

@@ -58,7 +58,7 @@ pub struct QueryResult {
     pub truncated: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SchemaColumn {
     pub schema: String,
     pub table: String,

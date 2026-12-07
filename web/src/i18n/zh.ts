@@ -538,12 +538,16 @@ export const zh: Strings = {
       object_missing: "关系缺少宾语",
       malformed_item: "模型给的这一条结构不合",
       truncated_reply: "模型的输出被截断",
+      value_not_in_quote: "值不在它自己的引文里",
+      name_not_in_text: "模型报的别名不在这一段原文里",
+      name_claimed_by_another: "模型报的别名已经是另一个实体的名字",
       quote_not_in_chunk: "已保留，但引文不是原文原样",
       time_not_in_quote: "时间词不在原文里",
       unknown_ref: "这一条指向的东西不在回复里",
       chunk_unextracted: "这一段端点没能答上，没有进图",
       phrase_is_value: "已保留，但短语就是那个值",
       phrase_is_subject: "已保留，但短语就是主语的名字",
+      object_undeclared: "已保留，但宾语没被登记成实体，按字面值记下",
       object_is_value: "已保留，宾语按值记下",
       attr_datatype: "已保留为开放陈述，但值按属性声明的类型读不出来",
     },
@@ -1702,6 +1706,28 @@ export const zh: Strings = {
     proposalsChanged: (changed: number, decided: number) =>
       `${decided} 条提案表过态，${changed} 条被改或被拒`,
     proposalsChangedHint: "代理的提案里人表过态的，有几条被拒或改过再采纳。",
+    /* ---- 0076 cut 4：schema 感知覆盖与评审工作台 ---- */
+    explorationChip: "库表",
+    explorationChipHint:
+      "从挂载库的表结构与采样数据提的。人不采纳，一个字都不进本体。",
+    evidenceSample: (n: number) => `采样 ${n} 行`,
+    evidenceJoinOk: "join 已验证",
+    evidenceJoinOkHint:
+      "探测查询在两张表的真实行上连上了——这条关系在数据里存在，不只是名字像。",
+    evidenceDeclaredFk: "声明外键",
+    evidenceDeclaredFkHint: "数据库目录里声明了这条外键。",
+    evidenceContainment: (pct: number) => `值包含 ${pct}%`,
+    evidenceValues: "样本值",
+    adoptGroup: (n: number) => (n === 1 ? "采纳这张表" : `全部采纳（${n}）`),
+    adoptGroupHint:
+      "一次点击采纳这张源表的全部提案——先类，后它的属性。",
+    groupAdopted: (n: number) => `已采纳 ${n} 条提案`,
+    groupFailed: (n: number) => `${n} 条暂时采纳不了——看各条上的说明。`,
+    gapsTitle: "还缺东西的问题",
+    gapsMissing: (keys: string) => `缺：${keys}`,
+    gapsPending: (keys: string) => `等采纳：${keys}`,
+    gapsHint:
+      "认下的问题里，本体还没有它要的类或属性的。「等采纳」的键指向下面队列里的提案。",
     /* ---- 模式图 ---- */
     schemaDiagram: "模式图",
     schemaEmpty:
@@ -2189,6 +2215,13 @@ export const zh: Strings = {
     cardAutomation: "自动跑的那几件事",
     cardAutomationNote: "从下一次抽取起生效。它们做的每一步都记着，可以撤回。",
     cardJobs: "后台任务",
+    conventions: "数据约定",
+    conventionsNote:
+      "写给问数与口径探查的规矩：单位、统计范围、哪些不算数。表结构里没有这些，" +
+      "没有这一段，助手只能靠列名猜。它会原样进提示词——写「已停用人群不产生触达」" +
+      "这一句，触达口径才不会再加一遍过滤。",
+    conventionsPlaceholder:
+      "例如：\n1. 人群量级取 dim_crowd.crowd_size，单位是人。\n2. 已停用人群不计入任何触达指标。\n3. 「本月」指自然月。",
     ontologyLang: "本体的语言",
     ontologyLangNote:
       "类与关系的描述用哪种语言写。它们会被原样送进抽取提示词，" +

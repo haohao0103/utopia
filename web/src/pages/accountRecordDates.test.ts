@@ -56,7 +56,7 @@ describe("record moments on the account pages", () => {
       visibility: "restricted", is_default: false, auto_extend_ontology: true,
       materialize_inferences: false, auto_type_resolution: false, governance: false,
       governance_since: null, inference_interval_minutes: 60, last_inference_at: null,
-      ontology_lang: "en",
+      ontology_lang: "en", data_conventions: null,
     };
     // Alice 在上海早上 07:30 把我加进来；另一个库是我自己在零点整加入的
     const research: MyKb = {

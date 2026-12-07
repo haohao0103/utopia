@@ -40,6 +40,7 @@ import {
   Table,
   TBody,
   Td,
+  Textarea,
   Th,
   THead,
   Tr,
@@ -122,6 +123,7 @@ export function KbSettings() {
   const [governance, setGovernance] = useState(false);
   const [inferMins, setInferMins] = useState(60);
   const [ontoLang, setOntoLang] = useState<"en" | "zh">("en");
+  const [conventions, setConventions] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -160,11 +162,18 @@ export function KbSettings() {
     }
   }, [kbId, kb.data?.ontology_lang]);
 
+  useEffect(() => {
+    if (kb.data) {
+      setConventions(kb.data.data_conventions ?? "");
+    }
+  }, [kbId, kb.data?.data_conventions]);
+
   // 四张卡，四个保存：改名字那一下不该把下面的开关一起送上去
   const saveIdentity = useKbPatch(kbId!, setError);
   const saveVisibility = useKbPatch(kbId!, setError);
   const saveAutomation = useKbPatch(kbId!, setError);
   const saveLang = useKbPatch(kbId!, setError);
+  const saveConventions = useKbPatch(kbId!, setError);
 
   const removeKb = useMutation({
     mutationFn: () => api.deleteKb(kbId!),
@@ -197,6 +206,8 @@ export function KbSettings() {
     governance !== kb.data.governance ||
     inferMins !== kb.data.inference_interval_minutes;
   const langDirty = ontoLang !== kb.data.ontology_lang;
+  const conventionsDirty =
+    conventions.trim() !== (kb.data.data_conventions ?? "");
 
   const isDefault = kb.data.is_default;
   const sections: {
@@ -438,6 +449,38 @@ export function KbSettings() {
                     value: l,
                     label: LANG_NAMES[l],
                   }))}
+                />
+              </SettingsCard>
+
+              {/* 数据约定：schema 里没有的业务规矩（单位、统计范围、哪些不算数）
+                  只有这一处能进提示词。问数与口径探查都读它 */}
+              <SettingsCard
+                title={S.kbset.conventions}
+                hint={S.kbset.conventionsNote}
+                action={
+                  <>
+                    {saveConventions.isSuccess && !conventionsDirty && (
+                      <span className="text-small text-ink-2">{S.kbset.saved}</span>
+                    )}
+                    <Button variant="secondary" size="sm"
+                      disabled={!conventionsDirty || saveConventions.isPending}
+                      onClick={() =>
+                        saveConventions.mutate({
+                          data_conventions: conventions.trim(),
+                        })
+                      }
+                    >
+                      {S.kbset.save}
+                    </Button>
+                  </>
+                }
+              >
+                <Textarea
+                  className="w-full resize-y"
+                  rows={5}
+                  value={conventions}
+                  placeholder={S.kbset.conventionsPlaceholder}
+                  onChange={(e) => setConventions(e.target.value)}
                 />
               </SettingsCard>
 

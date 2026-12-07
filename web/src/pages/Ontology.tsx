@@ -1837,13 +1837,14 @@ function proposalCount(d: OntologyProposals | null | undefined): number {
 }
 
 /** 代理提案多带的几格（0061）：定义、会绑的形状、类别词、服务的问题。
-    Suggest 的一份没有 proposed_by，什么都不画 */
+    Suggest 的一份没有 proposed_by，什么都不画。库表路（0076）没有形状与类别词，
+    但有源表与 SQL 证据——同一个组件按 proposed_by 分岔 */
 function AgentMeta({
   p,
 }: {
   p: AgentProposalFields & { description?: string; forms?: string[] };
 }) {
-  if (p.proposed_by !== "agent") return null;
+  if (p.proposed_by !== "agent" && p.proposed_by !== "exploration") return null;
   const shapes = p.signatures?.phrases ?? [];
   const shapeText = shapes
     .map(
@@ -1855,9 +1856,24 @@ function AgentMeta({
   const examples = (p.examples ?? []).join("\n");
   return (
     <>
-      <Chip tone="success" title={S.ontology.askAgentHint}>
-        {S.ontology.agentChip}
-      </Chip>
+      {p.proposed_by === "exploration" ? (
+        <Chip tone="violet" title={S.ontology.explorationChipHint}>
+          {S.ontology.explorationChip}
+        </Chip>
+      ) : (
+        <Chip tone="success" title={S.ontology.askAgentHint}>
+          {S.ontology.agentChip}
+        </Chip>
+      )}
+      {p.source && (
+        <span
+          className="text-small font-mono text-ink-2 whitespace-nowrap"
+          title={`${p.source.source} · ${p.source.table}${p.source.column ? ` · ${p.source.column}` : ""}`}
+        >
+          {p.source.table}
+          {p.source.column ? `.${p.source.column}` : ""}
+        </span>
+      )}
       {p.description && (
         <span className="text-small text-ink-2 truncate" title={p.description}>
           {p.description}
@@ -1890,6 +1906,80 @@ function AgentMeta({
             .join("\n")}
         >
           {S.ontology.closestExisting(p.closest[0].key, p.closest[0].label)}
+        </span>
+      )}
+      <EvidenceMeta p={p} />
+    </>
+  );
+}
+
+/** SQL 算出来的证据（0076）：评审卡片显示的是探测与画像的数，不是模型说的话。
+    关系带三闸的勾（声明 FK / join 探测 / 值包含），属性带样本值与空值率 */
+function EvidenceMeta({ p }: { p: AgentProposalFields }) {
+  const ev = p.evidence;
+  if (!ev || Object.keys(ev).length === 0) return null;
+  const num = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
+  const joinOk = ev.join_probe === true;
+  const declared = ev.declared_fk === true;
+  const containment = num(ev.containment);
+  const sampled = num(ev.sampled_rows);
+  const nullRatio = num(ev.null_ratio);
+  const values = Array.isArray(ev.distinct_values)
+    ? (ev.distinct_values as unknown[]).filter((v) => v !== null)
+    : [];
+  // 类证据：各列统计拼成悬停文本，chip 只说采样了几行
+  const cols = Array.isArray(ev.columns) ? (ev.columns as Record<string, unknown>[]) : [];
+  const colsText = cols
+    .map((c) => {
+      const nr = num(c.null_ratio);
+      const dr = num(c.distinct_ratio);
+      return (
+        `${c.column} ${c.data_type}` +
+        (c.is_primary_key ? " PK" : "") +
+        (c.references_table ? ` → ${c.references_table}` : "") +
+        (nr !== null ? ` · null ${(nr * 100).toFixed(0)}%` : "") +
+        (dr !== null ? ` · distinct ${(dr * 100).toFixed(0)}%` : "")
+      );
+    })
+    .join("\n");
+  const tableSampled = num(cols[0]?.sampled_rows);
+  return (
+    <>
+      {declared && (
+        <Chip tone="neutral" title={S.ontology.evidenceDeclaredFkHint}>
+          {S.ontology.evidenceDeclaredFk}
+        </Chip>
+      )}
+      {joinOk && (
+        <Chip tone="success" title={S.ontology.evidenceJoinOkHint}>
+          ✓ {S.ontology.evidenceJoinOk}
+        </Chip>
+      )}
+      {containment !== null && containment >= 0 && (
+        <span className="text-small text-ink-2 whitespace-nowrap">
+          {S.ontology.evidenceContainment(Math.round(containment * 100))}
+        </span>
+      )}
+      {cols.length > 0 && tableSampled !== null && (
+        <span className="text-small text-ink-2 whitespace-nowrap" title={colsText}>
+          {S.ontology.evidenceSample(tableSampled)}
+        </span>
+      )}
+      {sampled !== null && cols.length === 0 && (
+        <span
+          className="text-small text-ink-2 whitespace-nowrap"
+          title={nullRatio !== null ? `null ${(nullRatio * 100).toFixed(0)}%` : undefined}
+        >
+          {S.ontology.evidenceSample(sampled)}
+        </span>
+      )}
+      {values.length > 0 && (
+        <span
+          className="text-small text-ink-2 truncate max-w-40"
+          title={`${S.ontology.evidenceValues}: ${values.map(String).join(" · ")}`}
+        >
+          {values.slice(0, 5).map(String).join(" · ")}
         </span>
       )}
     </>
@@ -2117,11 +2207,14 @@ function MissesPanel({
   onChanged: () => void;
   onError: (e: unknown) => void;
 }) {
-  // 文档说了、本体还放不下的有多少（代理读的那两样）：空着的本体不等于「覆盖了语料」
-  const uncovered = useQuery({
+  // 文档说了、本体还放不下的有多少（代理读的那两样）：空着的本体不等于「覆盖了语料」。
+  // gaps（0076 cut 4）：认下的问题还缺哪些类/属性键，等采纳的指向下面的队列
+  const reportData = useQuery({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
-  }).data?.uncovered;
+  }).data;
+  const uncovered = reportData?.uncovered;
+  const gaps = reportData?.gaps ?? [];
   const [proposals, setProposals] = useState<OntologyProposals | null>(null);
   // 叫了代理之后等它：任务在后台跑，隔几秒看一眼库里有没有新提案（0061）。
   // 记的是叫它那一刻提案的条数——多出来了就是它答完了；两分钟没动静就不等了
@@ -2228,6 +2321,41 @@ function MissesPanel({
       </Button>
     </>
   );
+  // 一组一次点击（0076 cut 4）：服务端逐条走同一个 adopt()，类在前属性在后。
+  // 失败的留在队列里带话，成功的不回滚——100 表的评审靠它才点得完
+  const [batchFailures, setBatchFailures] = useState<Map<string, string>>(
+    new Map(),
+  );
+  const adoptBatch = useMutation({
+    mutationFn: (items: { section: Section; key: string }[]) =>
+      api.adoptProposalsBatch(kbId, items),
+    onSuccess: (d) => {
+      if (d.adopted.length > 0) {
+        toast.success(S.ontology.groupAdopted(d.adopted.length));
+        setProposals((prev) => {
+          if (!prev) return prev;
+          const gone = new Set(d.adopted.map((a) => `${a.section}:${a.key}`));
+          return {
+            ...prev,
+            map_to: (prev.map_to ?? []).filter((x) => !gone.has(`map_to:${x.key}`)),
+            entity_types: prev.entity_types.filter((x) => !gone.has(`entity_types:${x.key}`)),
+            relation_types: prev.relation_types.filter((x) => !gone.has(`relation_types:${x.key}`)),
+            attribute_types: (prev.attribute_types ?? []).filter((x) => !gone.has(`attribute_types:${x.key}`)),
+          };
+        });
+        onChanged();
+      }
+      if (d.failed.length > 0) toast.info(S.ontology.groupFailed(d.failed.length));
+      // 失败的话挂在各条卡片上——toast 只报个数，评审人要知道**为什么**采不了
+      setBatchFailures((prev) => {
+        const next = new Map(prev);
+        for (const a of d.adopted) next.delete(`${a.section}:${a.key}`);
+        for (const f of d.failed) next.set(`${f.section}:${f.key}`, f.message);
+        return next;
+      });
+    },
+    onError,
+  });
 
   return (
     // 整页视图不再套一层卡片：标题是页标题，正文平铺（与 Refine / Rules 同一副样子）
@@ -2255,6 +2383,30 @@ function MissesPanel({
             ? S.ontology.uncovered(uncovered.kind_words, uncovered.phrases)
             : S.ontology.noMisses}
         </p>
+      )}
+      {/* schema 感知覆盖（0076 cut 4）：认下的问题还缺哪些键。等采纳的键
+          指向下面队列里的提案——先点它们，问题就齐了 */}
+      {gaps.length > 0 && (
+        <div className="mt-3" title={S.ontology.gapsHint}>
+          <h4 className="mb-1 text-small font-semibold text-ink-2">
+            {S.ontology.gapsTitle}
+          </h4>
+          <div className="space-y-1">
+            {gaps.map((g) => (
+              <div key={g.id} className="flex items-center gap-2 text-body">
+                <span className="text-ink truncate">{g.question}</span>
+                {g.pending.length > 0 && (
+                  <Chip tone="info">{S.ontology.gapsPending(g.pending.join(", "))}</Chip>
+                )}
+                {g.missing.length > 0 && (
+                  <span className="text-small text-ink-2 truncate">
+                    {S.ontology.gapsMissing(g.missing.join(", "))}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
       )}
       {proposals && (
         <div className="mt-4 border-t border-line pt-3">
@@ -2284,46 +2436,101 @@ function MissesPanel({
                 {actions("map_to", p.key, S.ontology.mapOver)}
               </div>
             ))}
-            {proposals.entity_types.map((p) => (
-              <div key={p.key} className="flex items-center gap-2 text-body">
-                <Chip tone="info">C</Chip>
-                <span className="font-mono text-ink-2">{p.key}</span>
-                <span className="text-ink">{p.label}</span>
-                {p.reason && (
-                  <span className="text-small text-ink-2 truncate">{p.reason}</span>
-                )}
-                <AgentMeta p={p} />
-                {actions("entity_types", p.key, S.ontology.approve)}
-              </div>
-            ))}
-            {proposals.relation_types.map((p) => (
-              <div key={p.key} className="flex items-center gap-2 text-body">
-                <Chip tone="violet">P</Chip>
-                <span className="font-mono text-ink-2">{p.key}</span>
-                <span className="text-ink">{p.label}</span>
-                {p.temporal && <Chip tone="neutral">{p.temporal}</Chip>}
-                {p.reason && (
-                  <span className="text-small text-ink-2 truncate">{p.reason}</span>
-                )}
-                <AgentMeta p={p} />
-                {actions("relation_types", p.key, S.ontology.approve)}
-              </div>
-            ))}
-            {(proposals.attribute_types ?? []).map((p) => (
-              <div key={`attr-${p.key}`} className="flex items-center gap-2 text-body">
-                {/* A 而不是 P：字面值那一档跟关系是两回事，界面上分得清 */}
-                <Chip tone="warn">A</Chip>
-                <span className="font-mono text-ink-2">{p.key}</span>
-                <span className="text-ink">{p.label}</span>
-                <Chip tone="neutral">{p.datatype ?? "text"}</Chip>
-                {p.unit && <Chip tone="neutral">{p.unit}</Chip>}
-                {p.reason && (
-                  <span className="text-small text-ink-2 truncate">{p.reason}</span>
-                )}
-                <AgentMeta p={p} />
-                {actions("attribute_types", p.key, S.ontology.approve)}
-              </div>
-            ))}
+            {/* 库表路按源表分组（0076 cut 4）：一张表的类 + 属性 + 出边一组，
+                组头一次点击全采纳（类在前，属性与关系在后）。文档路的照旧平铺 */}
+            {(() => {
+              type Row = { section: Section; p: AgentProposalFields & { key: string; label: string; reason?: string; temporal?: string; datatype?: string; unit?: string } };
+              const all: Row[] = [
+                ...proposals.entity_types.map((p) => ({ section: "entity_types" as Section, p })),
+                ...proposals.relation_types.map((p) => ({ section: "relation_types" as Section, p })),
+                ...(proposals.attribute_types ?? []).map((p) => ({ section: "attribute_types" as Section, p })),
+              ];
+              const groups = new Map<string, Row[]>();
+              const flat: Row[] = [];
+              for (const r of all) {
+                if (r.p.proposed_by === "exploration" && r.p.source) {
+                  const k = `${r.p.source.source} · ${r.p.source.table}`;
+                  const g = groups.get(k) ?? [];
+                  g.push(r);
+                  groups.set(k, g);
+                } else {
+                  flat.push(r);
+                }
+              }
+              const order: Record<Section, number> = {
+                entity_types: 0, relation_types: 1, attribute_types: 2, map_to: 3,
+              };
+              const row = (r: Row) => {
+                const failMsg = batchFailures.get(`${r.section}:${r.p.key}`);
+                return (
+                <div key={`${r.section}-${r.p.key}`} className="flex items-center gap-2 text-body">
+                  <Chip tone={r.section === "entity_types" ? "info" : r.section === "relation_types" ? "violet" : "warn"}>
+                    {r.section === "entity_types" ? "C" : r.section === "relation_types" ? "P" : "A"}
+                  </Chip>
+                  <span className="font-mono text-ink-2">{r.p.key}</span>
+                  <span className="text-ink">{r.p.label}</span>
+                  {r.section === "attribute_types" && (
+                    <Chip tone="neutral">{r.p.datatype ?? "text"}</Chip>
+                  )}
+                  {r.p.unit && <Chip tone="neutral">{r.p.unit}</Chip>}
+                  {r.p.temporal && <Chip tone="neutral">{r.p.temporal}</Chip>}
+                  {r.p.reason && (
+                    <span className="text-small text-ink-2 truncate">{r.p.reason}</span>
+                  )}
+                  <AgentMeta p={r.p} />
+                  {/* 批量采纳失败的话（0076 cut 4）：toast 只报个数，为什么采不了写在这条上 */}
+                  {failMsg && (
+                    <span className="text-small text-danger truncate" title={failMsg}>
+                      {failMsg}
+                    </span>
+                  )}
+                  {actions(r.section, r.p.key, S.ontology.approve)}
+                </div>
+                );
+              };
+              return (
+                <>
+                  {[...groups.entries()].map(([label, rows]) => {
+                    const sorted = [...rows].sort((a, b) => order[a.section] - order[b.section]);
+                    return (
+                      <div key={label} className="rounded-panel border border-line p-2">
+                        <div className="mb-1 flex items-center gap-2">
+                          <TableIcon size={13} className="text-ink-2" />
+                          <span className="font-mono text-small text-ink-2">{label}</span>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            className="ml-auto"
+                            title={S.ontology.adoptGroupHint}
+                            disabled={adoptBatch.isPending}
+                            onClick={() => {
+                              // 服务端一批最多 50 条；宽表一组可能超——切成多批顺序发，
+                              // 对评审人仍是一次点击（0076 cut 4 的 100 表验收线）
+                              const items = sorted.map((r) => ({ section: r.section, key: r.p.key }));
+                              const chunks: { section: Section; key: string }[][] = [];
+                              for (let i = 0; i < items.length; i += 50) chunks.push(items.slice(i, i + 50));
+                              void (async () => {
+                                for (const c of chunks) {
+                                  try {
+                                    await adoptBatch.mutateAsync(c);
+                                  } catch {
+                                    break; // onError 已 toast；剩下的批不再发
+                                  }
+                                }
+                              })();
+                            }}
+                          >
+                            {S.ontology.adoptGroup(sorted.length)}
+                          </Button>
+                        </div>
+                        <div className="space-y-2">{sorted.map(row)}</div>
+                      </div>
+                    );
+                  })}
+                  {flat.map(row)}
+                </>
+              );
+            })()}
             {proposalCount(proposals) === 0 && (
               <p className="text-body text-ink-2">—</p>
             )}

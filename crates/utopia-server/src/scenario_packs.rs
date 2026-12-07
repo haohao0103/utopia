@@ -356,15 +356,14 @@ pub async fn install(
         }
         // 规则排在类与属性之后：条件与结论指向的键此时都已建好。同名的跳过，
         // 与类/属性同一条规矩；认不出的键丢掉那条规则并报告，不装半截的
-        let existing_rules: HashSet<String> = sqlx::query_as::<_, (String,)>(
-            "SELECT name FROM attribute_rules WHERE kb_id = $1",
-        )
-        .bind(kb_id)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(n,)| n)
-        .collect();
+        let existing_rules: HashSet<String> =
+            sqlx::query_as::<_, (String,)>("SELECT name FROM attribute_rules WHERE kb_id = $1")
+                .bind(kb_id)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|(n,)| n)
+                .collect();
         let mut installed_rules = existing_rules;
         for rule in &pack.rules {
             let name = rule.name.get(lang);

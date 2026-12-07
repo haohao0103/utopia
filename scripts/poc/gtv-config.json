@@ -1,0 +1,137 @@
+{
+  "base": "http://127.0.0.1:1516/api/v1",
+  "database_url": "postgres://alan@127.0.0.1:5432/utopia_gtv_poc",
+  "account": { "email": "gtv-poc@utopia.local", "password": "gtv-poc-2026" },
+  "kb": { "name": "配对GTV归因POC" },
+  "datasource": {
+    "name": "罗盘测试库（占位·本机PG）",
+    "conn_string": "postgres://alan@127.0.0.1:5432/utopia_gtv_poc"
+  },
+  "questions": [
+    "配对GTV 由哪些因子相乘得到？",
+    "每个因子的口径（表、表达式、单位）是什么？",
+    "因子之间的相乘顺序是什么？",
+    "配对GTV 在哪个流程阶段度量？",
+    "配对GTV 可以按哪些维度切分？",
+    "估价到履约的流程阶段顺序是什么？",
+    "分解是否完整（是否恰好 6 个因子）？",
+    "口径缺失的因子有哪些？"
+  ],
+  "classes": [
+    { "key": "metric", "label": "指标", "description": "可度量的业务指标，含复合指标与其分解因子" },
+    { "key": "dimension", "label": "维度", "description": "切分指标的角度" },
+    { "key": "business_process", "label": "业务过程", "description": "端到端的业务过程" },
+    { "key": "process_stage", "label": "流程阶段", "description": "业务过程中的一个阶段" }
+  ],
+  "qualifier_attributes": [
+    { "key": "seq", "label": "序号", "datatype": "text" },
+    { "key": "filter_expr", "label": "过滤条件", "datatype": "text" },
+    { "key": "caliber_ref", "label": "口径引用", "datatype": "text" }
+  ],
+  "relations": [
+    {
+      "key": "decomposes_into",
+      "label": "分解为",
+      "domains": ["metric"],
+      "ranges": ["metric"],
+      "asymmetric": true,
+      "irreflexive": true,
+      "qualifiers": ["seq", "filter_expr", "caliber_ref"],
+      "description": "复合指标分解出的乘法因子；方向不可逆"
+    },
+    {
+      "key": "next_stage",
+      "label": "下一阶段",
+      "domains": ["process_stage"],
+      "ranges": ["process_stage"],
+      "asymmetric": true,
+      "irreflexive": true,
+      "transitive": true,
+      "description": "流程阶段的先后顺序"
+    },
+    {
+      "key": "measured_at_stage",
+      "label": "度量于阶段",
+      "domains": ["metric"],
+      "ranges": ["process_stage"]
+    },
+    {
+      "key": "sliced_by",
+      "label": "切分维度",
+      "domains": ["metric"],
+      "ranges": ["dimension"]
+    }
+  ],
+  "kind_words": [
+    { "word": "指标", "class": "metric" },
+    { "word": "维度", "class": "dimension" },
+    { "word": "业务过程", "class": "business_process" },
+    { "word": "流程阶段", "class": "process_stage" }
+  ],
+  "documents": [
+    {
+      "external_id": "gtv-decomposition",
+      "entities": [
+        ["配对GTV", "指标", 1],
+        ["估价用户数", "指标", 1],
+        ["估转率", "指标", 1],
+        ["人均下单量", "指标", 1],
+        ["响应率", "指标", 1],
+        ["履约率", "指标", 1],
+        ["单均价", "指标", 1],
+        ["估价阶段", "流程阶段", 1],
+        ["履约阶段", "流程阶段", 1],
+        ["城市", "维度", 1]
+      ],
+      "statements": [
+        [null, "配对GTV", "decomposes_into", "估价用户数", null, { "seq": "1", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_uv" }, null, null],
+        [null, "配对GTV", "decomposes_into", "估转率", null, { "seq": "2", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_cvr" }, null, null],
+        [null, "配对GTV", "decomposes_into", "人均下单量", null, { "seq": "3", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_orders" }, null, null],
+        [null, "配对GTV", "decomposes_into", "响应率", null, { "seq": "4", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_resp" }, null, null],
+        [null, "配对GTV", "decomposes_into", "履约率", null, { "seq": "5", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_fulfill" }, null, null],
+        [null, "配对GTV", "decomposes_into", "单均价", null, { "seq": "6", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_aov" }, null, null],
+        ["配对GTV 在估价阶段度量", "配对GTV", "measured_at_stage", "估价阶段", null, null, null, null],
+        ["履约率 在履约阶段度量", "履约率", "measured_at_stage", "履约阶段", null, null, null, null],
+        ["配对GTV 可按城市切分", "配对GTV", "sliced_by", "城市", null, null, null, null]
+      ]
+    },
+    {
+      "external_id": "gtv-process-chain",
+      "entities": [
+        ["配对GTV履约过程", "业务过程", 1],
+        ["估价阶段", "流程阶段", 1],
+        ["响应阶段", "流程阶段", 1],
+        ["履约阶段", "流程阶段", 1]
+      ],
+      "statements": [
+        ["估价阶段之后是响应阶段", "估价阶段", "next_stage", "响应阶段", null, null, null, null],
+        ["响应阶段之后是履约阶段", "响应阶段", "next_stage", "履约阶段", null, null, null, null]
+      ]
+    },
+    {
+      "external_id": "gtv-reverse-probe",
+      "entities": [
+        ["配对GTV", "指标", 1],
+        ["估价用户数", "指标", 1]
+      ],
+      "statements": [
+        [null, "估价用户数", "decomposes_into", "配对GTV", null, null, null, null]
+      ]
+    }
+  ],
+  "mappings": [
+    { "concept": "估价用户数", "kind": "metric", "table_name": "dwd_pair_gtv_uv_di", "expr": "count(distinct user_id)", "unit": "人", "summary": "占位：待罗盘测试库确认" },
+    { "concept": "估转率", "kind": "metric", "table_name": "dwd_pair_gtv_cvr_di", "expr": "count(distinct order_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+    { "concept": "人均下单量", "kind": "metric", "table_name": "dwd_pair_gtv_orders_di", "expr": "count(order_id) / count(distinct user_id)", "unit": "单/人", "summary": "占位：待罗盘测试库确认" },
+    { "concept": "响应率", "kind": "metric", "table_name": "dwd_pair_gtv_resp_di", "expr": "count(distinct resp_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+    { "concept": "履约率", "kind": "metric", "table_name": "dwd_pair_gtv_fulfill_di", "expr": "count(distinct fulfill_user_id) / count(distinct resp_user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+    { "concept": "单均价", "kind": "metric", "table_name": "dwd_pair_gtv_aov_di", "expr": "sum(gmv) / count(order_id)", "unit": "元/单", "summary": "占位：待罗盘测试库确认" }
+  ],
+  "regression_phrases": ["decomposes_into", "next_stage"],
+  "expect": {
+    "decomposition_edges": 6,
+    "qualifiers_per_edge": 3,
+    "next_stage_edges": 2,
+    "asymmetry_violations": 1
+  }
+}

@@ -18,5 +18,10 @@ export default defineConfig({
     // 纯逻辑单测，不起 DOM：queryDefaults 那张表、事件失效的合并
     include: ["src/**/*.test.ts"],
     environment: "node",
+    // vitest 5 默认连 process.hrtime 一起伪造，而它自己的钩子超时记账也用 hrtime：
+    // 只要 beforeEach 装假定时器、afterEach 还原，afterEach 就会当场报 Hook timed out。
+    // nextTick / queueMicrotask 本来就不在默认伪造名单里，这里只多摘掉 hrtime，
+    // Date、performance、setImmediate 等照旧伪造，单测语义不变。
+    fakeTimers: { toNotFake: ["hrtime", "nextTick", "queueMicrotask"] },
   },
 });

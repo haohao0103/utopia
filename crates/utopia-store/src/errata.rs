@@ -334,7 +334,7 @@ async fn property_by_key(
 /// 规则 3 的写法。勘误的 add/revise 原来把原文字符串直接存进值里，number 属性上
 /// `"86000"` 与物化出的 `86000.0` 成了两行，规则比较也读不到数。读不动的保持原样
 async fn normalize_value(pool: &PgPool, predicate_id: Uuid, value: Option<Value>) -> Option<Value> {
-    let Some(mut v) = value else { return None };
+    let mut v = value?;
     let (datatype, unit): (Option<String>, Option<String>) =
         sqlx::query_as("SELECT datatype, unit FROM relation_types WHERE id = $1")
             .bind(predicate_id)
@@ -342,12 +342,11 @@ async fn normalize_value(pool: &PgPool, predicate_id: Uuid, value: Option<Value>
             .await
             .ok()
             .flatten()?;
-    let Some(datatype) = datatype else { return Some(v) };
-    let read = utopia_extract::attribute_value(
-        &datatype,
-        unit.as_deref(),
-        v.get("value").unwrap_or(&v),
-    )?;
+    let Some(datatype) = datatype else {
+        return Some(v);
+    };
+    let read =
+        utopia_extract::attribute_value(&datatype, unit.as_deref(), v.get("value").unwrap_or(&v))?;
     if !v.is_object() {
         v = json!({});
     }
