@@ -6,6 +6,7 @@
 //   node scripts/poc/gtv-init.mjs --fresh    # 先删掉同名库再重建（干净基线）
 //   node scripts/poc/gtv-init.mjs --dry-run  # 只打印将发出的写请求
 //   node scripts/poc/gtv-init.mjs --verify   # 不写任何东西，只跑验收
+//   GTV_KB_NAME='配对GTV归因POC·演示' node scripts/poc/gtv-init.mjs   # 换一个库名，旁边另建一个库
 //
 // 全程不依赖模型：statements 源跳过 embedding，关系短语走本体确定性绑定（#1242），
 // 类别词走人工判定 API。
@@ -26,6 +27,7 @@ const BASE = process.env.UTOPIA_BASE ?? cfg.base;
 const DB = process.env.UTOPIA_DATABASE_URL ?? cfg.database_url;
 const ZERO = '00000000-0000-0000-0000-000000000000';
 const SOURCE_NAME = 'gtv-statements';
+const KB_NAME = process.env.GTV_KB_NAME ?? cfg.kb.name;
 
 let token = '';
 const results = [];
@@ -77,7 +79,7 @@ function check(name, ok, detail = '') {
 const listOf = (v, key) => (Array.isArray(v) ? v : (v?.[key] ?? []));
 
 async function entityId(kb, name) {
-  const r = await api('GET', `/kbs/${kb}/entities?q=${encodeURIComponent(name)}&exact=1&limit=20`);
+  const r = await api('GET', `/kbs/${kb}/entities?q=${encodeURIComponent(name)}&exact=true&limit=20`);
   const hit = listOf(r, 'entities').find((e) => (e.canonical_name ?? e.name) === name);
   if (!hit) throw new Error(`实体未找到：${name}`);
   return hit.id;
@@ -105,14 +107,14 @@ async function main() {
 
   step(1, '知识库');
   let kb = listOf(await api('GET', `/workspaces/${ws.id}/kbs`), 'kbs').find(
-    (k) => k.name === cfg.kb.name,
+    (k) => k.name === KB_NAME,
   );
   if (kb && FRESH && !NO_WRITE) {
     log(`  --fresh：删除已有库 ${kb.id}`);
     await api('DELETE', `/kbs/${kb.id}`, undefined, { tolerate: [404, 405] });
     kb = null;
   }
-  if (!kb) kb = await api('POST', `/workspaces/${ws.id}/kbs`, { name: cfg.kb.name });
+  if (!kb) kb = await api('POST', `/workspaces/${ws.id}/kbs`, { name: KB_NAME });
   const kbId = kb.id;
   log(`  kb=${kbId}`);
 
@@ -250,17 +252,20 @@ async function main() {
   }
 
   step(6, '数据源与口径（占位）');
-  const dss = listOf(await api('GET', '/admin/data-sources'), 'sources');
-  let ds = dss.find((d) => d.name === cfg.datasource.name);
+  const listDs = async () => listOf(await api('GET', '/admin/data-sources'), 'data_sources');
+  let ds = (await listDs()).find((d) => d.name === cfg.datasource.name);
   if (!ds) {
-    const r = await api('POST', '/admin/data-sources', {
-      name: cfg.datasource.name,
-      conn_string: cfg.datasource.conn_string,
-    });
-    ds = { id: r.id };
+    const r = await api(
+      'POST',
+      '/admin/data-sources',
+      { name: cfg.datasource.name, conn_string: cfg.datasource.conn_string },
+      { tolerate: [409, 500] },
+    );
+    ds = r?.id ? { id: r.id } : (await listDs()).find((d) => d.name === cfg.datasource.name);
   }
+  if (!ds) throw new Error('数据源创建失败');
   await api('PUT', `/kbs/${kbId}/data-sources/${ds.id}`, {}, { tolerate: [400, 409] });
-  const haveMaps = Number(psql(`SELECT count(*) FROM mappings WHERE kb_id='${kbId}'`));
+  const haveMaps = Number(psql(`SELECT count(*) FROM concept_mappings WHERE kb_id='${kbId}'`));
   if (!NO_WRITE && haveMaps === 0) {
     for (const m of cfg.mappings) {
       await api('POST', `/kbs/${kbId}/mappings`, {
@@ -286,21 +291,22 @@ async function main() {
     }
   }
   const seen = new Set();
+  const q = (s) => s.replace(/'/g, "''");
   for (const t of targets) {
     const key = `${t.subject}|${t.phrase}|${t.object}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const sid = await entityId(kbId, t.subject);
-    const d = await detail(kbId, sid);
-    const open = d.facts.find(
-      (f) =>
-        f.inferred === true &&
-        f.direction === 'out' &&
-        f.predicate_key === t.phrase &&
-        f.other_name === t.object,
+    // 开放陈述不在实体详情里（详情只回类型化事实），直接按签名查库定位
+    t.statement_id = psql(
+      `SELECT f.id FROM facts f
+         JOIN entities s ON s.id = f.subject_id AND s.kb_id = f.kb_id
+         LEFT JOIN entities o ON o.id = f.object_id AND o.kb_id = f.kb_id
+        WHERE f.kb_id='${kbId}' AND f.layer='open' AND f.invalidated_at IS NULL
+          AND s.canonical_name='${q(t.subject)}' AND f.phrase='${q(t.phrase)}'
+          AND o.canonical_name='${q(t.object)}'
+        LIMIT 1`,
     );
-    if (!open) throw new Error(`开放陈述未找到：${key}`);
-    t.statement_id = open.id;
+    if (!t.statement_id) throw new Error(`开放陈述未找到：${key}`);
   }
   const existingCases = listOf(await api('GET', `/kbs/${kbId}/ontology/regressions`), 'cases');
   const haveStmts = new Set(existingCases.map((c) => c.statement_id));
@@ -329,10 +335,16 @@ async function main() {
   step(9, '验收');
   const ontoNow = await api('GET', `/kbs/${kbId}/ontology`);
   check('4 个类', ontoNow.entity_types.length === 4, `实际 ${ontoNow.entity_types.length}`);
+  const relKeys = new Set(ontoNow.relation_types.map((t) => t.key));
+  const wantKeys = [
+    ...cfg.relations.map((r) => r.key),
+    ...cfg.qualifier_attributes.map((a) => a.key),
+  ];
+  const missing = wantKeys.filter((k) => !relKeys.has(k));
   check(
-    '7 条属性/关系（4 关系 + 3 限定属性）',
-    ontoNow.relation_types.length === 7,
-    `实际 ${ontoNow.relation_types.length}`,
+    '4 条关系 + 3 个限定属性全部声明（known_as 为系统自带）',
+    missing.length === 0,
+    `缺失 ${missing.join(',') || '无'}；实际 ${[...relKeys].join(',')}`,
   );
 
   const gtv = await detail(kbId, gtvId);
@@ -347,7 +359,7 @@ async function main() {
 
   const qualRows = psql(
     `SELECT f.id, count(q.role)
-       FROM facts f JOIN relation_types r ON r.id = f.relation_type_id
+       FROM facts f JOIN relation_types r ON r.id = f.predicate_id
        LEFT JOIN statement_qualifiers q ON q.fact_id = f.id
       WHERE f.kb_id='${kbId}' AND f.layer='typed' AND f.invalidated_at IS NULL
         AND r.key='decomposes_into'
@@ -398,14 +410,16 @@ async function main() {
 
   const stageId = await entityId(kbId, '估价阶段');
   const stage = await detail(kbId, stageId);
-  const derivedNext = (stage.derived ?? []).filter((f) => f.predicate_key === 'next_stage');
+  const derivedNext = (stage.derived ?? []).filter(
+    (f) => f.rule === 'transitive' && f.object === '履约阶段',
+  );
   check(
     'next_stage 传递闭包推出「估价阶段 → 履约阶段」',
-    derivedNext.some((f) => f.other_name === '履约阶段'),
-    `derived=${JSON.stringify((stage.derived ?? []).map((f) => `${f.predicate_key}:${f.other_name}`))}`,
+    derivedNext.length > 0,
+    `derived=${JSON.stringify((stage.derived ?? []).map((f) => `${f.rule}:${f.subject}->${f.object}`))}`,
   );
 
-  const maps = Number(psql(`SELECT count(*) FROM mappings WHERE kb_id='${kbId}'`));
+  const maps = Number(psql(`SELECT count(*) FROM concept_mappings WHERE kb_id='${kbId}'`));
   check('6 条因子口径（占位）已落库', maps === cfg.mappings.length, `实际 ${maps}`);
 
   const failed = results.filter((r) => !r.ok);

@@ -90,9 +90,9 @@
         [null, "配对GTV", "decomposes_into", "响应率", null, { "seq": "4", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_resp" }, null, null],
         [null, "配对GTV", "decomposes_into", "履约率", null, { "seq": "5", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_fulfill" }, null, null],
         [null, "配对GTV", "decomposes_into", "单均价", null, { "seq": "6", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_aov" }, null, null],
-        ["配对GTV 在估价阶段度量", "配对GTV", "measured_at_stage", "估价阶段", null, null, null, null],
-        ["履约率 在履约阶段度量", "履约率", "measured_at_stage", "履约阶段", null, null, null, null],
-        ["配对GTV 可按城市切分", "配对GTV", "sliced_by", "城市", null, null, null, null]
+        [null, "配对GTV", "measured_at_stage", "估价阶段", null, null, null, null],
+        [null, "履约率", "measured_at_stage", "履约阶段", null, null, null, null],
+        [null, "配对GTV", "sliced_by", "城市", null, null, null, null]
       ]
     },
     {
@@ -104,8 +104,8 @@
         ["履约阶段", "流程阶段", 1]
       ],
       "statements": [
-        ["估价阶段之后是响应阶段", "估价阶段", "next_stage", "响应阶段", null, null, null, null],
-        ["响应阶段之后是履约阶段", "响应阶段", "next_stage", "履约阶段", null, null, null, null]
+        [null, "估价阶段", "next_stage", "响应阶段", null, null, null, null],
+        [null, "响应阶段", "next_stage", "履约阶段", null, null, null, null]
       ]
     },
     {
