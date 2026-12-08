@@ -2,7 +2,7 @@
   "base": "http://127.0.0.1:1516/api/v1",
   "database_url": "postgres://alan@127.0.0.1:5432/utopia_gtv_poc",
   "account": { "email": "gtv-poc@utopia.local", "password": "gtv-poc-2026" },
-  "kb": { "name": "配对GTV归因POC" },
+  "kb": { "name": "订单全生命周期归因本体·A" },
   "datasource": {
     "name": "罗盘测试库（占位·本机PG）",
     "conn_string": "postgres://alan@127.0.0.1:5432/utopia_gtv_poc"
@@ -15,101 +15,511 @@
     "配对GTV 可以按哪些维度切分？",
     "估价到履约的流程阶段顺序是什么？",
     "分解是否完整（是否恰好 6 个因子）？",
-    "口径缺失的因子有哪些？"
+    "口径缺失的因子有哪些？",
+    "一笔订单从估价到结算要经过哪些阶段？",
+    "订单全生命周期分哪几条泳道？",
+    "哪些状态迁移由司机触发？",
+    "哪些阶段是异常出口（超时、拒单、取消）？"
   ],
-  "classes": [
-    { "key": "metric", "label": "指标", "description": "可度量的业务指标，含复合指标与其分解因子" },
-    { "key": "dimension", "label": "维度", "description": "切分指标的角度" },
-    { "key": "business_process", "label": "业务过程", "description": "端到端的业务过程" },
-    { "key": "process_stage", "label": "流程阶段", "description": "业务过程中的一个阶段" }
-  ],
-  "qualifier_attributes": [
-    { "key": "seq", "label": "序号", "datatype": "text" },
-    { "key": "filter_expr", "label": "过滤条件", "datatype": "text" },
-    { "key": "caliber_ref", "label": "口径引用", "datatype": "text" }
-  ],
-  "relations": [
+  "business": {
+    "note": "A 阶段业务本体层。阶段 canonical_name = 泳道简称.状态码（订单 COMPLETED 与账单 COMPLETED 同码不同阶段，加泳道前缀保证全局唯一）；迁移 canonical_name = FROM→TO，同一 FROM→TO 有多条触发路径时追加 #触发方。属性（state_code/is_terminal 等）本阶段只声明不灌事实，留给 B 阶段与指标挂载一起落。",
+    "classes": [
+      { "key": "business_process", "label": "业务过程", "description": "端到端的业务过程，如订单全生命周期" },
+      { "key": "lane", "label": "泳道", "description": "业务过程中的一条并行链路：估价、订单主流程、配对履约、账单结算" },
+      { "key": "process_stage", "label": "流程阶段", "description": "状态机中的一个状态；canonical_name 为 泳道.状态码" },
+      { "key": "transition", "label": "状态迁移", "description": "一次状态迁移（事件）；canonical_name 为 FROM→TO，归因下钻的终点" },
+      { "key": "role", "label": "角色", "description": "触发或参与迁移的角色：用户、司机、商户、平台系统、超时机制" },
+      { "key": "business_object", "label": "业务对象", "description": "业务单据或对象：订单、估价单、配对单、账单、费用项" }
+    ],
+    "attributes": [
+      { "key": "state_code", "label": "状态码", "datatype": "text", "domains": ["process_stage"] },
+      { "key": "is_terminal", "label": "是否终态", "datatype": "bool", "domains": ["process_stage"] },
+      { "key": "is_exception", "label": "是否异常出口", "datatype": "bool", "domains": ["process_stage"] },
+      { "key": "reversible", "label": "可否回退", "datatype": "bool", "domains": ["process_stage", "transition"] },
+      { "key": "trigger_condition", "label": "触发条件", "datatype": "text", "domains": ["transition"] },
+      { "key": "sla", "label": "时限", "datatype": "text", "domains": ["transition"] },
+      { "key": "actor_type", "label": "角色类型", "datatype": "text", "domains": ["role"] },
+      { "key": "object_type", "label": "对象类型", "datatype": "text", "domains": ["business_object"] }
+    ],
+    "relations": [
+      {
+        "key": "next_stage",
+        "label": "下一阶段",
+        "domains": ["process_stage"],
+        "ranges": ["process_stage"],
+        "asymmetric": true,
+        "irreflexive": true,
+        "transitive": true,
+        "description": "状态机的主序；传递闭包给出「上游阶段 → 下游阶段」的影响面"
+      },
+      {
+        "key": "in_lane",
+        "label": "所属泳道",
+        "domains": ["process_stage"],
+        "ranges": ["lane"],
+        "functional": true,
+        "description": "一个阶段只属于一条泳道；跨泳道归属会被 functional 公理拦下"
+      },
+      {
+        "key": "lane_of",
+        "label": "泳道所属过程",
+        "domains": ["lane"],
+        "ranges": ["business_process"],
+        "functional": true,
+        "description": "泳道归属的业务过程"
+      },
+      {
+        "key": "from_stage",
+        "label": "迁出阶段",
+        "domains": ["transition"],
+        "ranges": ["process_stage"],
+        "functional": true,
+        "description": "一次迁移的起点"
+      },
+      {
+        "key": "to_stage",
+        "label": "迁入阶段",
+        "domains": ["transition"],
+        "ranges": ["process_stage"],
+        "functional": true,
+        "description": "一次迁移的终点"
+      },
+      {
+        "key": "triggered_by",
+        "label": "触发方",
+        "domains": ["transition"],
+        "ranges": ["role"],
+        "description": "谁触发了这次迁移——归因下钻的终点"
+      },
+      {
+        "key": "acts_on",
+        "label": "作用对象",
+        "domains": ["transition"],
+        "ranges": ["business_object"],
+        "description": "这次迁移作用在哪个单据上"
+      },
+      {
+        "key": "produces",
+        "label": "产出对象",
+        "domains": ["transition"],
+        "ranges": ["business_object"],
+        "description": "这次迁移新产出的单据（跨泳道衔接处）"
+      }
+    ],
+    "kind_words": [
+      { "word": "业务过程", "class": "business_process" },
+      { "word": "泳道", "class": "lane" },
+      { "word": "流程阶段", "class": "process_stage" },
+      { "word": "状态迁移", "class": "transition" },
+      { "word": "角色", "class": "role" },
+      { "word": "业务对象", "class": "business_object" }
+    ],
+    "documents": [
+      {
+        "external_id": "order-lanes-and-main-flow",
+        "entities": [
+          ["订单全生命周期", "业务过程", 1],
+          ["估价泳道", "泳道", 1],
+          ["订单主流程泳道", "泳道", 1],
+          ["配对履约泳道", "泳道", 1],
+          ["账单结算泳道", "泳道", 1],
+          ["估价.估价完成", "流程阶段", 1],
+          ["订单.TBC", "流程阶段", 1],
+          ["订单.CONFIRMED", "流程阶段", 1],
+          ["订单.FULFILLING", "流程阶段", 1],
+          ["订单.COMPLETED", "流程阶段", 1],
+          ["订单.CANCELLED", "流程阶段", 1],
+          ["估价.估价完成→订单.TBC", "状态迁移", 1],
+          ["订单.TBC→订单.CONFIRMED", "状态迁移", 1],
+          ["订单.CONFIRMED→订单.FULFILLING", "状态迁移", 1],
+          ["订单.FULFILLING→订单.COMPLETED", "状态迁移", 1],
+          ["订单.TBC→订单.CANCELLED", "状态迁移", 1],
+          ["订单.CONFIRMED→订单.CANCELLED", "状态迁移", 1],
+          ["用户", "角色", 1],
+          ["司机", "角色", 1],
+          ["商户", "角色", 1],
+          ["平台系统", "角色", 1],
+          ["超时机制", "角色", 1],
+          ["订单", "业务对象", 1],
+          ["估价单", "业务对象", 1],
+          ["配对单", "业务对象", 1],
+          ["账单", "业务对象", 1],
+          ["费用项", "业务对象", 1]
+        ],
+        "statements": [
+          [null, "估价泳道", "lane_of", "订单全生命周期", null, null, null, null],
+          [null, "订单主流程泳道", "lane_of", "订单全生命周期", null, null, null, null],
+          [null, "配对履约泳道", "lane_of", "订单全生命周期", null, null, null, null],
+          [null, "账单结算泳道", "lane_of", "订单全生命周期", null, null, null, null],
+
+          [null, "估价.估价完成", "in_lane", "估价泳道", null, null, null, null],
+          [null, "订单.TBC", "in_lane", "订单主流程泳道", null, null, null, null],
+          [null, "订单.CONFIRMED", "in_lane", "订单主流程泳道", null, null, null, null],
+          [null, "订单.FULFILLING", "in_lane", "订单主流程泳道", null, null, null, null],
+          [null, "订单.COMPLETED", "in_lane", "订单主流程泳道", null, null, null, null],
+          [null, "订单.CANCELLED", "in_lane", "订单主流程泳道", null, null, null, null],
+
+          [null, "估价.估价完成", "next_stage", "订单.TBC", null, null, null, null],
+          [null, "订单.TBC", "next_stage", "订单.CONFIRMED", null, null, null, null],
+          [null, "订单.CONFIRMED", "next_stage", "订单.FULFILLING", null, null, null, null],
+          [null, "订单.FULFILLING", "next_stage", "订单.COMPLETED", null, null, null, null],
+          [null, "订单.TBC", "next_stage", "订单.CANCELLED", null, null, null, null],
+          [null, "订单.CONFIRMED", "next_stage", "订单.CANCELLED", null, null, null, null],
+
+          [null, "估价.估价完成→订单.TBC", "from_stage", "估价.估价完成", null, null, null, null],
+          [null, "估价.估价完成→订单.TBC", "to_stage", "订单.TBC", null, null, null, null],
+          [null, "估价.估价完成→订单.TBC", "triggered_by", "用户", null, null, null, null],
+          [null, "估价.估价完成→订单.TBC", "acts_on", "估价单", null, null, null, null],
+          [null, "估价.估价完成→订单.TBC", "produces", "订单", null, null, null, null],
+
+          [null, "订单.TBC→订单.CONFIRMED", "from_stage", "订单.TBC", null, null, null, null],
+          [null, "订单.TBC→订单.CONFIRMED", "to_stage", "订单.CONFIRMED", null, null, null, null],
+          [null, "订单.TBC→订单.CONFIRMED", "triggered_by", "用户", null, null, null, null],
+          [null, "订单.TBC→订单.CONFIRMED", "acts_on", "订单", null, null, null, null],
+
+          [null, "订单.CONFIRMED→订单.FULFILLING", "from_stage", "订单.CONFIRMED", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.FULFILLING", "to_stage", "订单.FULFILLING", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.FULFILLING", "triggered_by", "平台系统", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.FULFILLING", "acts_on", "订单", null, null, null, null],
+
+          [null, "订单.FULFILLING→订单.COMPLETED", "from_stage", "订单.FULFILLING", null, null, null, null],
+          [null, "订单.FULFILLING→订单.COMPLETED", "to_stage", "订单.COMPLETED", null, null, null, null],
+          [null, "订单.FULFILLING→订单.COMPLETED", "triggered_by", "平台系统", null, null, null, null],
+          [null, "订单.FULFILLING→订单.COMPLETED", "acts_on", "订单", null, null, null, null],
+
+          [null, "订单.TBC→订单.CANCELLED", "from_stage", "订单.TBC", null, null, null, null],
+          [null, "订单.TBC→订单.CANCELLED", "to_stage", "订单.CANCELLED", null, null, null, null],
+          [null, "订单.TBC→订单.CANCELLED", "triggered_by", "超时机制", null, null, null, null],
+          [null, "订单.TBC→订单.CANCELLED", "acts_on", "订单", null, null, null, null],
+
+          [null, "订单.CONFIRMED→订单.CANCELLED", "from_stage", "订单.CONFIRMED", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.CANCELLED", "to_stage", "订单.CANCELLED", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.CANCELLED", "triggered_by", "商户", null, null, null, null],
+          [null, "订单.CONFIRMED→订单.CANCELLED", "acts_on", "订单", null, null, null, null]
+        ]
+      },
+      {
+        "external_id": "pair-fulfillment-flow",
+        "entities": [
+          ["配对履约泳道", "泳道", 1],
+          ["配对.TO_BE_MATCHED", "流程阶段", 1],
+          ["配对.MATCHING", "流程阶段", 1],
+          ["配对.ON_GOING", "流程阶段", 1],
+          ["配对.LOADING", "流程阶段", 1],
+          ["配对.ORDER_LOADED", "流程阶段", 1],
+          ["配对.UNLOADING", "流程阶段", 1],
+          ["配对.DRIVER_COMPLETED", "流程阶段", 1],
+          ["配对.ORDER_TIMEOUT", "流程阶段", 1],
+          ["配对.DRIVER_REJECTED", "流程阶段", 1],
+          ["配对.ORDER_CANCEL_SYSTEM", "流程阶段", 1],
+          ["配对.TO_BE_MATCHED→配对.MATCHING", "状态迁移", 1],
+          ["配对.MATCHING→配对.ON_GOING", "状态迁移", 1],
+          ["配对.ON_GOING→配对.LOADING", "状态迁移", 1],
+          ["配对.LOADING→配对.ORDER_LOADED", "状态迁移", 1],
+          ["配对.ORDER_LOADED→配对.UNLOADING", "状态迁移", 1],
+          ["配对.UNLOADING→配对.DRIVER_COMPLETED", "状态迁移", 1],
+          ["配对.MATCHING→配对.ORDER_TIMEOUT", "状态迁移", 1],
+          ["配对.MATCHING→配对.DRIVER_REJECTED", "状态迁移", 1],
+          ["配对.ON_GOING→配对.ORDER_CANCEL_SYSTEM", "状态迁移", 1],
+          ["用户", "角色", 1],
+          ["司机", "角色", 1],
+          ["商户", "角色", 1],
+          ["平台系统", "角色", 1],
+          ["超时机制", "角色", 1],
+          ["订单", "业务对象", 1],
+          ["估价单", "业务对象", 1],
+          ["配对单", "业务对象", 1],
+          ["账单", "业务对象", 1],
+          ["费用项", "业务对象", 1]
+        ],
+        "statements": [
+          [null, "配对.TO_BE_MATCHED", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.MATCHING", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.ON_GOING", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.LOADING", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.ORDER_LOADED", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.UNLOADING", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.ORDER_TIMEOUT", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.DRIVER_REJECTED", "in_lane", "配对履约泳道", null, null, null, null],
+          [null, "配对.ORDER_CANCEL_SYSTEM", "in_lane", "配对履约泳道", null, null, null, null],
+
+          [null, "配对.TO_BE_MATCHED", "next_stage", "配对.MATCHING", null, null, null, null],
+          [null, "配对.MATCHING", "next_stage", "配对.ON_GOING", null, null, null, null],
+          [null, "配对.ON_GOING", "next_stage", "配对.LOADING", null, null, null, null],
+          [null, "配对.LOADING", "next_stage", "配对.ORDER_LOADED", null, null, null, null],
+          [null, "配对.ORDER_LOADED", "next_stage", "配对.UNLOADING", null, null, null, null],
+          [null, "配对.UNLOADING", "next_stage", "配对.DRIVER_COMPLETED", null, null, null, null],
+          [null, "配对.MATCHING", "next_stage", "配对.ORDER_TIMEOUT", null, null, null, null],
+          [null, "配对.MATCHING", "next_stage", "配对.DRIVER_REJECTED", null, null, null, null],
+          [null, "配对.ON_GOING", "next_stage", "配对.ORDER_CANCEL_SYSTEM", null, null, null, null],
+
+          [null, "配对.TO_BE_MATCHED→配对.MATCHING", "from_stage", "配对.TO_BE_MATCHED", null, null, null, null],
+          [null, "配对.TO_BE_MATCHED→配对.MATCHING", "to_stage", "配对.MATCHING", null, null, null, null],
+          [null, "配对.TO_BE_MATCHED→配对.MATCHING", "triggered_by", "平台系统", null, null, null, null],
+          [null, "配对.TO_BE_MATCHED→配对.MATCHING", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.MATCHING→配对.ON_GOING", "from_stage", "配对.MATCHING", null, null, null, null],
+          [null, "配对.MATCHING→配对.ON_GOING", "to_stage", "配对.ON_GOING", null, null, null, null],
+          [null, "配对.MATCHING→配对.ON_GOING", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.MATCHING→配对.ON_GOING", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.ON_GOING→配对.LOADING", "from_stage", "配对.ON_GOING", null, null, null, null],
+          [null, "配对.ON_GOING→配对.LOADING", "to_stage", "配对.LOADING", null, null, null, null],
+          [null, "配对.ON_GOING→配对.LOADING", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.ON_GOING→配对.LOADING", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.LOADING→配对.ORDER_LOADED", "from_stage", "配对.LOADING", null, null, null, null],
+          [null, "配对.LOADING→配对.ORDER_LOADED", "to_stage", "配对.ORDER_LOADED", null, null, null, null],
+          [null, "配对.LOADING→配对.ORDER_LOADED", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.LOADING→配对.ORDER_LOADED", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.ORDER_LOADED→配对.UNLOADING", "from_stage", "配对.ORDER_LOADED", null, null, null, null],
+          [null, "配对.ORDER_LOADED→配对.UNLOADING", "to_stage", "配对.UNLOADING", null, null, null, null],
+          [null, "配对.ORDER_LOADED→配对.UNLOADING", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.ORDER_LOADED→配对.UNLOADING", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.UNLOADING→配对.DRIVER_COMPLETED", "from_stage", "配对.UNLOADING", null, null, null, null],
+          [null, "配对.UNLOADING→配对.DRIVER_COMPLETED", "to_stage", "配对.DRIVER_COMPLETED", null, null, null, null],
+          [null, "配对.UNLOADING→配对.DRIVER_COMPLETED", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.UNLOADING→配对.DRIVER_COMPLETED", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.MATCHING→配对.ORDER_TIMEOUT", "from_stage", "配对.MATCHING", null, null, null, null],
+          [null, "配对.MATCHING→配对.ORDER_TIMEOUT", "to_stage", "配对.ORDER_TIMEOUT", null, null, null, null],
+          [null, "配对.MATCHING→配对.ORDER_TIMEOUT", "triggered_by", "超时机制", null, null, null, null],
+          [null, "配对.MATCHING→配对.ORDER_TIMEOUT", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.MATCHING→配对.DRIVER_REJECTED", "from_stage", "配对.MATCHING", null, null, null, null],
+          [null, "配对.MATCHING→配对.DRIVER_REJECTED", "to_stage", "配对.DRIVER_REJECTED", null, null, null, null],
+          [null, "配对.MATCHING→配对.DRIVER_REJECTED", "triggered_by", "司机", null, null, null, null],
+          [null, "配对.MATCHING→配对.DRIVER_REJECTED", "acts_on", "配对单", null, null, null, null],
+
+          [null, "配对.ON_GOING→配对.ORDER_CANCEL_SYSTEM", "from_stage", "配对.ON_GOING", null, null, null, null],
+          [null, "配对.ON_GOING→配对.ORDER_CANCEL_SYSTEM", "to_stage", "配对.ORDER_CANCEL_SYSTEM", null, null, null, null],
+          [null, "配对.ON_GOING→配对.ORDER_CANCEL_SYSTEM", "triggered_by", "平台系统", null, null, null, null],
+          [null, "配对.ON_GOING→配对.ORDER_CANCEL_SYSTEM", "acts_on", "配对单", null, null, null, null]
+        ]
+      },
+      {
+        "external_id": "billing-and-cross-lane",
+        "entities": [
+          ["账单结算泳道", "泳道", 1],
+          ["账单.SEND_BILL", "流程阶段", 1],
+          ["账单.EXTRA_FEE_PENDING", "流程阶段", 1],
+          ["账单.PAYMENT_PENDING", "流程阶段", 1],
+          ["账单.BILL_COMPLETED", "流程阶段", 1],
+          ["订单.CONFIRMED", "流程阶段", 1],
+          ["配对.TO_BE_MATCHED", "流程阶段", 1],
+          ["配对.DRIVER_COMPLETED", "流程阶段", 1],
+          ["订单.CONFIRMED→配对.TO_BE_MATCHED", "状态迁移", 1],
+          ["配对.DRIVER_COMPLETED→账单.SEND_BILL", "状态迁移", 1],
+          ["账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "状态迁移", 1],
+          ["账单.EXTRA_FEE_PENDING→账单.PAYMENT_PENDING", "状态迁移", 1],
+          ["账单.SEND_BILL→账单.PAYMENT_PENDING", "状态迁移", 1],
+          ["账单.PAYMENT_PENDING→账单.BILL_COMPLETED#用户", "状态迁移", 1],
+          ["账单.PAYMENT_PENDING→账单.BILL_COMPLETED#司机", "状态迁移", 1],
+          ["账单.PAYMENT_PENDING→账单.BILL_COMPLETED#平台系统", "状态迁移", 1],
+          ["用户", "角色", 1],
+          ["司机", "角色", 1],
+          ["商户", "角色", 1],
+          ["平台系统", "角色", 1],
+          ["超时机制", "角色", 1],
+          ["订单", "业务对象", 1],
+          ["估价单", "业务对象", 1],
+          ["配对单", "业务对象", 1],
+          ["账单", "业务对象", 1],
+          ["费用项", "业务对象", 1]
+        ],
+        "statements": [
+          [null, "账单.SEND_BILL", "in_lane", "账单结算泳道", null, null, null, null],
+          [null, "账单.EXTRA_FEE_PENDING", "in_lane", "账单结算泳道", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING", "in_lane", "账单结算泳道", null, null, null, null],
+          [null, "账单.BILL_COMPLETED", "in_lane", "账单结算泳道", null, null, null, null],
+
+          [null, "订单.CONFIRMED", "next_stage", "配对.TO_BE_MATCHED", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED", "next_stage", "账单.SEND_BILL", null, null, null, null],
+          [null, "账单.SEND_BILL", "next_stage", "账单.EXTRA_FEE_PENDING", null, null, null, null],
+          [null, "账单.EXTRA_FEE_PENDING", "next_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.SEND_BILL", "next_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING", "next_stage", "账单.BILL_COMPLETED", null, null, null, null],
+
+          [null, "订单.CONFIRMED→配对.TO_BE_MATCHED", "from_stage", "订单.CONFIRMED", null, null, null, null],
+          [null, "订单.CONFIRMED→配对.TO_BE_MATCHED", "to_stage", "配对.TO_BE_MATCHED", null, null, null, null],
+          [null, "订单.CONFIRMED→配对.TO_BE_MATCHED", "triggered_by", "平台系统", null, null, null, null],
+          [null, "订单.CONFIRMED→配对.TO_BE_MATCHED", "acts_on", "订单", null, null, null, null],
+          [null, "订单.CONFIRMED→配对.TO_BE_MATCHED", "produces", "配对单", null, null, null, null],
+
+          [null, "配对.DRIVER_COMPLETED→账单.SEND_BILL", "from_stage", "配对.DRIVER_COMPLETED", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED→账单.SEND_BILL", "to_stage", "账单.SEND_BILL", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED→账单.SEND_BILL", "triggered_by", "平台系统", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED→账单.SEND_BILL", "acts_on", "配对单", null, null, null, null],
+          [null, "配对.DRIVER_COMPLETED→账单.SEND_BILL", "produces", "账单", null, null, null, null],
+
+          [null, "账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "from_stage", "账单.SEND_BILL", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "to_stage", "账单.EXTRA_FEE_PENDING", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "triggered_by", "司机", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "acts_on", "账单", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.EXTRA_FEE_PENDING", "produces", "费用项", null, null, null, null],
+
+          [null, "账单.EXTRA_FEE_PENDING→账单.PAYMENT_PENDING", "from_stage", "账单.EXTRA_FEE_PENDING", null, null, null, null],
+          [null, "账单.EXTRA_FEE_PENDING→账单.PAYMENT_PENDING", "to_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.EXTRA_FEE_PENDING→账单.PAYMENT_PENDING", "triggered_by", "用户", null, null, null, null],
+          [null, "账单.EXTRA_FEE_PENDING→账单.PAYMENT_PENDING", "acts_on", "账单", null, null, null, null],
+
+          [null, "账单.SEND_BILL→账单.PAYMENT_PENDING", "from_stage", "账单.SEND_BILL", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.PAYMENT_PENDING", "to_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.PAYMENT_PENDING", "triggered_by", "平台系统", null, null, null, null],
+          [null, "账单.SEND_BILL→账单.PAYMENT_PENDING", "acts_on", "账单", null, null, null, null],
+
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#用户", "from_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#用户", "to_stage", "账单.BILL_COMPLETED", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#用户", "triggered_by", "用户", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#用户", "acts_on", "账单", null, null, null, null],
+
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#司机", "from_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#司机", "to_stage", "账单.BILL_COMPLETED", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#司机", "triggered_by", "司机", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#司机", "acts_on", "账单", null, null, null, null],
+
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#平台系统", "from_stage", "账单.PAYMENT_PENDING", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#平台系统", "to_stage", "账单.BILL_COMPLETED", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#平台系统", "triggered_by", "平台系统", null, null, null, null],
+          [null, "账单.PAYMENT_PENDING→账单.BILL_COMPLETED#平台系统", "acts_on", "账单", null, null, null, null]
+        ]
+      }
+    ],
+    "pending_wildcards": ["ORDER_CANCEL_*"],
+    "pending_roles": ["运营"]
+  },
+  "metrics": {
+    "note": "指标层 B 阶段：分解骨架 + 切分维度 + measured_at_stage 挂载边（每条带 measure_role 分子/分母）。锚点阶段的状态码从阶段 canonical_name（泳道.状态码）读出；分解边的 filter_expr 统一写成 state_code in (…)，只引用本体里存在的阶段状态码。state_code 等属性本阶段仍只声明不灌事实——属性短语要靠对齐器或人判才绑得上类型化事实，无模型环境绑不了。",
+    "classes": [
+      { "key": "metric", "label": "指标", "description": "可度量的业务指标，含复合指标与其分解因子" },
+      { "key": "dimension", "label": "维度", "description": "切分指标的角度" }
+    ],
+    "qualifier_attributes": [
+      { "key": "seq", "label": "序号", "datatype": "text", "domains": ["metric"] },
+      { "key": "filter_expr", "label": "过滤条件", "datatype": "text", "domains": ["metric"] },
+      { "key": "caliber_ref", "label": "口径引用", "datatype": "text", "domains": ["metric"] },
+      { "key": "measure_role", "label": "度量角色", "datatype": "text", "domains": ["metric"] }
+    ],
+    "relations": [
+      {
+        "key": "decomposes_into",
+        "label": "分解为",
+        "domains": ["metric"],
+        "ranges": ["metric"],
+        "asymmetric": true,
+        "irreflexive": true,
+        "qualifiers": ["seq", "filter_expr", "caliber_ref"],
+        "description": "复合指标分解出的乘法因子；方向不可逆"
+      },
+      {
+        "key": "measured_at_stage",
+        "label": "度量于阶段",
+        "domains": ["metric"],
+        "ranges": ["process_stage"],
+        "qualifiers": ["measure_role"],
+        "description": "指标锚在哪个流程阶段上度量；measure_role 区分分子/分母口径"
+      },
+      {
+        "key": "sliced_by",
+        "label": "切分维度",
+        "domains": ["metric"],
+        "ranges": ["dimension"]
+      }
+    ],
+    "kind_words": [
+      { "word": "指标", "class": "metric" },
+      { "word": "维度", "class": "dimension" }
+    ],
+    "documents": [
+      {
+        "external_id": "gtv-decomposition",
+        "entities": [
+          ["配对GTV", "指标", 1],
+          ["估价用户数", "指标", 1],
+          ["估转率", "指标", 1],
+          ["人均下单量", "指标", 1],
+          ["响应率", "指标", 1],
+          ["履约率", "指标", 1],
+          ["单均价", "指标", 1],
+          ["城市", "维度", 1],
+          ["估价.估价完成", "流程阶段", 1],
+          ["订单.CONFIRMED", "流程阶段", 1],
+          ["配对.MATCHING", "流程阶段", 1],
+          ["配对.ON_GOING", "流程阶段", 1],
+          ["配对.DRIVER_COMPLETED", "流程阶段", 1],
+          ["账单.BILL_COMPLETED", "流程阶段", 1]
+        ],
+        "statements": [
+          [null, "配对GTV", "decomposes_into", "估价用户数", null, { "seq": "1", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_uv" }, null, null],
+          [null, "配对GTV", "decomposes_into", "估转率", null, { "seq": "2", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_cvr" }, null, null],
+          [null, "配对GTV", "decomposes_into", "人均下单量", null, { "seq": "3", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_orders" }, null, null],
+          [null, "配对GTV", "decomposes_into", "响应率", null, { "seq": "4", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_resp" }, null, null],
+          [null, "配对GTV", "decomposes_into", "履约率", null, { "seq": "5", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_fulfill" }, null, null],
+          [null, "配对GTV", "decomposes_into", "单均价", null, { "seq": "6", "filter_expr": "state_code in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_aov" }, null, null],
+          [null, "配对GTV", "sliced_by", "城市", null, null, null, null],
+
+          [null, "配对GTV", "measured_at_stage", "账单.BILL_COMPLETED", null, { "measure_role": "分子" }, null, null],
+          [null, "估价用户数", "measured_at_stage", "估价.估价完成", null, { "measure_role": "分子" }, null, null],
+          [null, "估转率", "measured_at_stage", "订单.CONFIRMED", null, { "measure_role": "分子" }, null, null],
+          [null, "估转率", "measured_at_stage", "估价.估价完成", null, { "measure_role": "分母" }, null, null],
+          [null, "人均下单量", "measured_at_stage", "订单.CONFIRMED", null, { "measure_role": "分子" }, null, null],
+          [null, "响应率", "measured_at_stage", "配对.ON_GOING", null, { "measure_role": "分子" }, null, null],
+          [null, "响应率", "measured_at_stage", "配对.MATCHING", null, { "measure_role": "分母" }, null, null],
+          [null, "履约率", "measured_at_stage", "配对.DRIVER_COMPLETED", null, { "measure_role": "分子" }, null, null],
+          [null, "履约率", "measured_at_stage", "配对.ON_GOING", null, { "measure_role": "分母" }, null, null],
+          [null, "单均价", "measured_at_stage", "账单.BILL_COMPLETED", null, { "measure_role": "分子" }, null, null]
+        ]
+      }
+    ],
+    "mappings": [
+      { "concept": "估价用户数", "kind": "metric", "table_name": "dwd_pair_gtv_uv_di", "expr": "count(distinct user_id)", "unit": "人", "summary": "占位：待罗盘测试库确认" },
+      { "concept": "估转率", "kind": "metric", "table_name": "dwd_pair_gtv_cvr_di", "expr": "count(distinct order_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+      { "concept": "人均下单量", "kind": "metric", "table_name": "dwd_pair_gtv_orders_di", "expr": "count(order_id) / count(distinct user_id)", "unit": "单/人", "summary": "占位：待罗盘测试库确认" },
+      { "concept": "响应率", "kind": "metric", "table_name": "dwd_pair_gtv_resp_di", "expr": "count(distinct resp_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+      { "concept": "履约率", "kind": "metric", "table_name": "dwd_pair_gtv_fulfill_di", "expr": "count(distinct fulfill_user_id) / count(distinct resp_user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
+      { "concept": "单均价", "kind": "metric", "table_name": "dwd_pair_gtv_aov_di", "expr": "sum(gmv) / count(order_id)", "unit": "元/单", "summary": "占位：待罗盘测试库确认" }
+    ]
+  },
+  "negative_documents": [
     {
-      "key": "decomposes_into",
-      "label": "分解为",
-      "domains": ["metric"],
-      "ranges": ["metric"],
-      "asymmetric": true,
-      "irreflexive": true,
-      "qualifiers": ["seq", "filter_expr", "caliber_ref"],
-      "description": "复合指标分解出的乘法因子；方向不可逆"
-    },
-    {
-      "key": "next_stage",
-      "label": "下一阶段",
-      "domains": ["process_stage"],
-      "ranges": ["process_stage"],
-      "asymmetric": true,
-      "irreflexive": true,
-      "transitive": true,
-      "description": "流程阶段的先后顺序"
-    },
-    {
-      "key": "measured_at_stage",
-      "label": "度量于阶段",
-      "domains": ["metric"],
-      "ranges": ["process_stage"]
-    },
-    {
-      "key": "sliced_by",
-      "label": "切分维度",
-      "domains": ["metric"],
-      "ranges": ["dimension"]
-    }
-  ],
-  "kind_words": [
-    { "word": "指标", "class": "metric" },
-    { "word": "维度", "class": "dimension" },
-    { "word": "业务过程", "class": "business_process" },
-    { "word": "流程阶段", "class": "process_stage" }
-  ],
-  "documents": [
-    {
-      "external_id": "gtv-decomposition",
+      "external_id": "neg-reverse-next-stage",
+      "expect": "asymmetry on next_stage",
       "entities": [
-        ["配对GTV", "指标", 1],
-        ["估价用户数", "指标", 1],
-        ["估转率", "指标", 1],
-        ["人均下单量", "指标", 1],
-        ["响应率", "指标", 1],
-        ["履约率", "指标", 1],
-        ["单均价", "指标", 1],
-        ["估价阶段", "流程阶段", 1],
-        ["履约阶段", "流程阶段", 1],
-        ["城市", "维度", 1]
+        ["订单.CONFIRMED", "流程阶段", 1],
+        ["订单.TBC", "流程阶段", 1]
       ],
       "statements": [
-        [null, "配对GTV", "decomposes_into", "估价用户数", null, { "seq": "1", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_uv" }, null, null],
-        [null, "配对GTV", "decomposes_into", "估转率", null, { "seq": "2", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_cvr" }, null, null],
-        [null, "配对GTV", "decomposes_into", "人均下单量", null, { "seq": "3", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_orders" }, null, null],
-        [null, "配对GTV", "decomposes_into", "响应率", null, { "seq": "4", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_resp" }, null, null],
-        [null, "配对GTV", "decomposes_into", "履约率", null, { "seq": "5", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_fulfill" }, null, null],
-        [null, "配对GTV", "decomposes_into", "单均价", null, { "seq": "6", "filter_expr": "status in (CONFIRMED)", "caliber_ref": "caliber_pair_gtv_aov" }, null, null],
-        [null, "配对GTV", "measured_at_stage", "估价阶段", null, null, null, null],
-        [null, "履约率", "measured_at_stage", "履约阶段", null, null, null, null],
-        [null, "配对GTV", "sliced_by", "城市", null, null, null, null]
+        [null, "订单.CONFIRMED", "next_stage", "订单.TBC", null, null, null, null]
       ]
     },
     {
-      "external_id": "gtv-process-chain",
+      "external_id": "neg-cycle-next-stage",
+      "expect": "cycle on next_stage",
       "entities": [
-        ["配对GTV履约过程", "业务过程", 1],
-        ["估价阶段", "流程阶段", 1],
-        ["响应阶段", "流程阶段", 1],
-        ["履约阶段", "流程阶段", 1]
+        ["配对.DRIVER_COMPLETED", "流程阶段", 1],
+        ["配对.TO_BE_MATCHED", "流程阶段", 1]
       ],
       "statements": [
-        [null, "估价阶段", "next_stage", "响应阶段", null, null, null, null],
-        [null, "响应阶段", "next_stage", "履约阶段", null, null, null, null]
+        [null, "配对.DRIVER_COMPLETED", "next_stage", "配对.TO_BE_MATCHED", null, null, null, null]
       ]
     },
     {
-      "external_id": "gtv-reverse-probe",
+      "external_id": "neg-cross-lane",
+      "expect": "functional on in_lane",
+      "entities": [
+        ["订单.TBC", "流程阶段", 1],
+        ["配对履约泳道", "泳道", 1]
+      ],
+      "statements": [
+        [null, "订单.TBC", "in_lane", "配对履约泳道", null, null, null, null]
+      ]
+    },
+    {
+      "external_id": "neg-reverse-decomposition",
+      "expect": "asymmetry on decomposes_into",
       "entities": [
         ["配对GTV", "指标", 1],
         ["估价用户数", "指标", 1]
@@ -119,19 +529,54 @@
       ]
     }
   ],
-  "mappings": [
-    { "concept": "估价用户数", "kind": "metric", "table_name": "dwd_pair_gtv_uv_di", "expr": "count(distinct user_id)", "unit": "人", "summary": "占位：待罗盘测试库确认" },
-    { "concept": "估转率", "kind": "metric", "table_name": "dwd_pair_gtv_cvr_di", "expr": "count(distinct order_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
-    { "concept": "人均下单量", "kind": "metric", "table_name": "dwd_pair_gtv_orders_di", "expr": "count(order_id) / count(distinct user_id)", "unit": "单/人", "summary": "占位：待罗盘测试库确认" },
-    { "concept": "响应率", "kind": "metric", "table_name": "dwd_pair_gtv_resp_di", "expr": "count(distinct resp_user_id) / count(distinct user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
-    { "concept": "履约率", "kind": "metric", "table_name": "dwd_pair_gtv_fulfill_di", "expr": "count(distinct fulfill_user_id) / count(distinct resp_user_id)", "unit": "比例", "summary": "占位：待罗盘测试库确认" },
-    { "concept": "单均价", "kind": "metric", "table_name": "dwd_pair_gtv_aov_di", "expr": "sum(gmv) / count(order_id)", "unit": "元/单", "summary": "占位：待罗盘测试库确认" }
+  "regression_phrases": [
+    "next_stage",
+    "in_lane",
+    "lane_of",
+    "from_stage",
+    "to_stage",
+    "triggered_by",
+    "acts_on",
+    "produces",
+    "decomposes_into",
+    "sliced_by",
+    "measured_at_stage"
   ],
-  "regression_phrases": ["decomposes_into", "next_stage"],
+  "regression_sample_per_phrase": 3,
   "expect": {
-    "decomposition_edges": 6,
+    "classes": 8,
+    "entities": {
+      "business_process": 1,
+      "lane": 4,
+      "process_stage": 20,
+      "transition": 23,
+      "role": 5,
+      "business_object": 5,
+      "metric": 7,
+      "dimension": 1
+    },
+    "edges": {
+      "lane_of": 4,
+      "in_lane": 20,
+      "next_stage": 21,
+      "from_stage": 23,
+      "to_stage": 23,
+      "triggered_by": 23,
+      "acts_on": 23,
+      "produces": 4,
+      "decomposes_into": 6,
+      "sliced_by": 1,
+      "measured_at_stage": 10
+    },
     "qualifiers_per_edge": 3,
-    "next_stage_edges": 2,
-    "asymmetry_violations": 1
+    "relation_phrases": 11,
+    "clean_violations": 0,
+    "asymmetry_violations": 2,
+    "min_cycle_violations": 1,
+    "functional_violations": 1,
+    "transitive_probes": [
+      ["估价.估价完成", "订单.COMPLETED"],
+      ["订单.CONFIRMED", "账单.SEND_BILL"]
+    ]
   }
 }
