@@ -47,7 +47,7 @@ Requires Docker, Rust 1.85+, Node 20+, pnpm.
 PDF text extraction also uses `pdftotext` when the Rust parser cannot read a file. Source installs need Poppler and its CJK CMap data (`poppler-utils poppler-data` on Debian); the Docker image includes both. Without them the PDF fallback test skips, and a PDF that draws text we cannot read reports a reader failure rather than claiming the file is a scan.
 
 ```bash
-docker compose up -d db                 # Postgres with pgvector
+docker compose up -d                    # OceanBase; creates the utopia database and account
 cargo run -p utopia-server              # runs migrations, :1516
 cd web && pnpm install && pnpm dev      # :5173, proxies /api to the backend
 ```
@@ -80,11 +80,10 @@ They guard what the compiler cannot see: table aliases inside SQL strings, how `
 If you touched SQL under `crates/utopia-store/`, set it and run again:
 
 ```bash
-# 1517 is the host-side port: docker-compose.yml deliberately avoids 5432
-# so a locally installed Postgres does not collide with the dev container.
-# Inside the compose network the app still talks to db:5432; 1517 is only
-# for code on the host reaching the container.
-export UTOPIA_DATABASE_URL=postgres://utopia:utopia@localhost:1517/utopia
+# 2881 is OceanBase's MySQL-compatible port, bound to loopback by
+# docker-compose.yml. Inside the compose network the app talks to db:2881;
+# 2881 on the host is for code running outside the compose network.
+export UTOPIA_DATABASE_URL=mysql://utopia:utopia@localhost:2881/utopia
 cargo test --workspace
 ```
 
@@ -98,7 +97,7 @@ workspace suite. Busy-lock coverage calls the private materialization body from
 These tests do not register an asynchronous production handler.
 
 ```bash
-export UTOPIA_DATABASE_URL=postgres://.../dedicated_delivery_tests
+export UTOPIA_DATABASE_URL=mysql://.../dedicated_delivery_tests
 export UTOPIA_TEST_REQUIRE_DB=1
 cargo test --locked -p utopia-store --test human_phrase_materialization_delivery -- --ignored --skip crash_child --test-threads=1 --nocapture
 cargo test --locked -p utopia-store --lib materialize::delivery_tests::busy_defers_without_retaining_connections -- --ignored --test-threads=1 --nocapture

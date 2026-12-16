@@ -1,4 +1,4 @@
-//! 混合检索：BM25（Tantivy）+ 向量（pgvector）→ RRF 融合。
+//! 混合检索：BM25（Tantivy）+ 向量（OceanBase VECTOR）→ RRF 融合。
 //! embedding 未配置或请求失败时静默降级为纯 BM25。
 //!
 //! **`as_of` 只在向量与取块这两处是完整的**（0019 开放问题②）。Tantivy 的索引

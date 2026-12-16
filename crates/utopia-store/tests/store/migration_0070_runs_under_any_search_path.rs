@@ -21,9 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 fn admin_url() -> Option<String> {
-    let url = utopia_store::test_db::url()?;
-    let (head, _) = url.rsplit_once('/')?;
-    Some(format!("{head}/postgres"))
+    utopia_store::test_db::url()
 }
 
 /// 按文件顺序跑 `after < version <= through` 的迁移，各自一个事务
@@ -103,7 +101,7 @@ async fn scratch(suffix: &str) -> anyhow::Result<Option<(String, MySqlPool)>> {
 async fn drop_scratch(name: &str) {
     if let Some(admin) = admin_url() {
         if let Ok(pool) = utopia_store::test_db::pool(&admin).await {
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
                 .execute(&pool)
                 .await;
             pool.close().await;

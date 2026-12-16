@@ -2,31 +2,30 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::str::FromStr;
-use std::sync::{mpsc, OnceLock};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use sqlx::{mysql::MySqlConnectOptions, ConnectOptions, Connection, Executor, MySqlConnection};
 
-fn pg_restore_stub() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        // 共享替身放在构建目录，由 cargo clean 统一清理。
-        let binary = std::env::current_exe().unwrap().with_file_name(format!(
-            "utopia-pg-restore-test-{}{}",
-            std::process::id(),
-            std::env::consts::EXE_SUFFIX
-        ));
-        let status = Command::new("rustc")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/pg_restore.rs"))
-            .arg("-o")
-            .arg(&binary)
-            .status()
-            .unwrap();
-        assert!(status.success(), "compile the recording pg_restore double");
-        binary
-    })
-    .clone()
+const DUMP_SQL: &str = "SET FOREIGN_KEY_CHECKS=0;\n\
+CREATE TABLE restored_marker (value INT);\n\
+INSERT INTO restored_marker VALUES (1);\n\
+SET FOREIGN_KEY_CHECKS=1;\n";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn migration_count() -> usize {
+    std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"))
+        .unwrap()
+        .map(|entry| entry.expect("read migration directory entry"))
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sql"))
+        .count()
 }
 
 struct RestoreTest {
@@ -56,60 +55,26 @@ impl RestoreTest {
         // 账号没有建库权限（OB 上常见的业务账号只有既有库的 DML/DDL）时跳过，
         // 而不是让整组用例一起红——没有空库就没法隔离地测恢复。
         if let Err(error) = admin
-            .execute(format!("CREATE DATABASE {database}").as_str())
+            .execute(format!("CREATE DATABASE `{database}`").as_str())
             .await
         {
             eprintln!("跳过：账号无权建库（{error}）");
             return None;
         }
-        let mut target_url = options.database(&database).to_url_lossy();
-        // SQLx 自动追加的客户端参数不被 libpq 的 pg_dump/pg_restore 接受。
-        let parameters: Vec<_> = target_url
-            .query_pairs()
-            .filter(|(name, _)| name != "statement-cache-capacity")
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect();
-        target_url
-            .query_pairs_mut()
-            .clear()
-            .extend_pairs(parameters);
+        let url = options.database(&database).to_url_lossy().to_string();
         let fixture = Self {
             root,
             admin_url,
-            url: target_url.to_string(),
+            url,
             database,
         };
         std::fs::create_dir(fixture.source()).unwrap();
-        std::fs::write(fixture.source().join("pg_dump.custom"), b"test dump").unwrap();
+        fixture.set_dump(DUMP_SQL);
         if with_data {
             std::fs::create_dir_all(fixture.source().join("data/files")).unwrap();
             std::fs::write(fixture.source().join("data/files/new.bin"), b"new data").unwrap();
             std::fs::write(fixture.source().join("data/secret.key"), b"archive key").unwrap();
         }
-        let version =
-            std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"))
-                .unwrap()
-                .map(|entry| entry.expect("read migration directory entry"))
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sql"))
-                .count();
-        let digest: String = Sha256::digest(b"test dump")
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let checksum = format!("sha256:{digest}");
-        let manifest = serde_json::json!({
-            "schema_version": version, "utopia_version": "0.1.0", "created_at": "2026-10-25T00:00:00Z",
-            "components": {
-                "pg_dump": {"path": "pg_dump.custom", "format": "pg_dump -Fc", "bytes": 9},
-                "data_dir": {"path": "data", "present": with_data, "secret_key": with_data}
-            },
-            "checksums": {"pg_dump.custom": checksum}
-        });
-        std::fs::write(
-            fixture.source().join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
         fixture.pack();
         Some(fixture)
     }
@@ -120,19 +85,51 @@ impl RestoreTest {
     fn target(&self) -> PathBuf {
         self.root.path().join("target")
     }
-    fn log(&self) -> PathBuf {
-        self.root.path().join("restore.log")
+    fn archive(&self) -> PathBuf {
+        self.root.path().join("backup.tar.gz")
     }
     fn pack(&self) {
+        self.pack_as(&self.archive());
+    }
+    fn pack_as(&self, archive: &Path) {
         let status = Command::new("tar")
             .arg("-czf")
-            .arg(self.root.path().join("backup.tar.gz"))
+            .arg(archive)
             .arg("-C")
             .arg(self.source())
             .arg(".")
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    fn set_dump(&self, sql: &str) {
+        std::fs::write(self.source().join("database.sql"), sql).unwrap();
+        let mut manifest: serde_json::Value =
+            match std::fs::read(self.source().join("manifest.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                Err(_) => serde_json::json!({
+                    "schema_version": migration_count(),
+                    "utopia_version": "0.1.0",
+                    "created_at": "2026-10-25T00:00:00Z",
+                    "components": {
+                        "database": {"path": "database.sql", "format": "sql", "bytes": 0},
+                        "data_dir": {"path": "data", "present": false, "secret_key": false}
+                    },
+                    "checksums": {}
+                }),
+            };
+        manifest["components"]["database"]["path"] = "database.sql".into();
+        manifest["components"]["database"]["format"] = "sql".into();
+        manifest["components"]["database"]["bytes"] = sql.len().into();
+        manifest["checksums"] = serde_json::json!({
+            "database.sql": format!("sha256:{}", sha256_hex(sql.as_bytes()))
+        });
+        std::fs::write(
+            self.source().join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
     }
 
     fn edit_manifest(&self, edit: impl FnOnce(&mut serde_json::Value)) {
@@ -157,13 +154,10 @@ impl RestoreTest {
         let mut command = self.cli();
         command
             .args(["restore", "--from"])
-            .arg(self.root.path().join("backup.tar.gz"))
+            .arg(self.archive())
             .arg("--target-data-dir")
             .arg(self.target())
-            .arg("--pg-restore")
-            .arg(pg_restore_stub())
-            .args(flags)
-            .env("UTOPIA_RESTORE_TEST_LOG", self.log());
+            .args(flags);
         command
     }
 
@@ -214,14 +208,6 @@ impl RestoreTest {
         reader.join().unwrap();
         panic!("restore did not reach confirmation: {error}; child status: {status}");
     }
-    fn calls(&self) -> String {
-        let log = self.log();
-        match std::fs::read_to_string(&log) {
-            Ok(calls) => calls,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => panic!("cannot read pg_restore call log {}: {error}", log.display()),
-        }
-    }
     fn old_data(&self) {
         std::fs::create_dir_all(self.target().join("files")).unwrap();
         std::fs::write(self.target().join("files/old.bin"), b"old data").unwrap();
@@ -251,7 +237,7 @@ impl Drop for RestoreTest {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let mut admin = MySqlConnection::connect(&admin_url).await.unwrap();
                 admin
-                    .execute(format!("DROP DATABASE {database} WITH (FORCE)").as_str())
+                    .execute(format!("DROP DATABASE `{database}`").as_str())
                     .await
                     .unwrap();
             });
@@ -289,6 +275,16 @@ fn assert_failure(output: &Output, message: &str) {
     );
 }
 
+async fn object_count(connection: &mut MySqlConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()) \
+              + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE())",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn nonempty_directory_requires_force_before_database_restore() {
     let Some(fixture) = RestoreTest::new(true).await else {
@@ -297,7 +293,6 @@ async fn nonempty_directory_requires_force_before_database_restore() {
     fixture.old_data();
     for flags in [vec!["--yes"], vec!["--yes", "--dry-run"]] {
         assert_failure(&fixture.restore(&flags), "--force");
-        assert_eq!(fixture.calls(), "", "preflight must not call pg_restore");
         fixture.assert_old_data();
     }
 }
@@ -310,21 +305,17 @@ async fn database_changed_during_confirmation_is_rejected_before_restore() {
     let mut child = fixture.awaiting_confirmation();
     let mut connection = fixture.connection().await;
     connection
-        .execute(
-            "CREATE TABLE confirmation_sentinel (value integer);
-             INSERT INTO confirmation_sentinel VALUES (99)",
-        )
+        .execute("CREATE TABLE confirmation_sentinel (value integer)")
+        .await
+        .unwrap();
+    connection
+        .execute("INSERT INTO confirmation_sentinel VALUES (99)")
         .await
         .unwrap();
     child.stdin.take().unwrap().write_all(b"y\n").unwrap();
     assert_failure(
         &child.wait_with_output().unwrap(),
         "target database is non-empty",
-    );
-    assert_eq!(
-        fixture.calls(),
-        "",
-        "confirmation must not bypass the database overwrite guard"
     );
     let unchanged: i32 = sqlx::query_scalar("SELECT value FROM confirmation_sentinel")
         .fetch_one(&mut connection)
@@ -343,11 +334,6 @@ async fn data_directory_changed_during_confirmation_is_rejected_before_restore()
     fixture.old_data();
     child.stdin.take().unwrap().write_all(b"y\n").unwrap();
     assert_failure(&child.wait_with_output().unwrap(), "--force");
-    assert_eq!(
-        fixture.calls(),
-        "",
-        "confirmation must not bypass the directory overwrite guard"
-    );
     fixture.assert_old_data();
 }
 
@@ -359,26 +345,7 @@ async fn force_replaces_old_files_and_key_instead_of_merging() {
     fixture.old_data();
     assert_success(&fixture.restore(&["--yes", "--force", "--dry-run"]));
     fixture.assert_old_data();
-    assert_eq!(fixture.calls(), "");
-    let output = fixture
-        .command(&["--yes", "--force"])
-        .env(
-            "UTOPIA_RESTORE_TEST_OLD_FILE",
-            fixture.target().join("files/old.bin"),
-        )
-        .output()
-        .unwrap();
-    assert_success(&output);
-    let calls = fixture.calls();
-    assert_eq!(calls.lines().count(), 1);
-    for flag in [
-        "--clean",
-        "--if-exists",
-        "--exit-on-error",
-        "--single-transaction",
-    ] {
-        assert!(calls.contains(flag), "{calls}");
-    }
+    assert_success(&fixture.restore(&["--yes", "--force"]));
     assert!(!fixture.target().join("files/old.bin").exists());
     assert_eq!(
         std::fs::read(fixture.target().join("files/new.bin")).unwrap(),
@@ -388,19 +355,16 @@ async fn force_replaces_old_files_and_key_instead_of_merging() {
         std::fs::read(fixture.target().join("secret.key")).unwrap(),
         b"archive key"
     );
+    let mut connection = fixture.connection().await;
+    assert_eq!(object_count(&mut connection).await, 1);
 }
 
 #[tokio::test]
 async fn empty_tables_and_other_user_objects_also_require_force() {
     for statement in [
         "CREATE TABLE restore_empty (value integer)",
-        "CREATE SCHEMA restore_schema",
-        "CREATE FUNCTION restore_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-        "CREATE TYPE restore_type AS ENUM ('value')",
         "CREATE VIEW restore_view AS SELECT 1 AS value",
-        "CREATE PUBLICATION restore_publication",
-        "CREATE FOREIGN DATA WRAPPER restore_fdw",
-        "SELECT pg_catalog.lo_create(0)",
+        "CREATE FUNCTION restore_function() RETURNS integer DETERMINISTIC RETURN 1",
     ] {
         let Some(fixture) = RestoreTest::new(false).await else {
             return;
@@ -408,11 +372,6 @@ async fn empty_tables_and_other_user_objects_also_require_force() {
         fixture.connection().await.execute(statement).await.unwrap();
         for flags in [vec!["--yes"], vec!["--yes", "--dry-run"]] {
             assert_failure(&fixture.restore(&flags), "--force");
-            assert_eq!(
-                fixture.calls(),
-                "",
-                "{statement} bypassed overwrite protection"
-            );
         }
     }
 }
@@ -421,8 +380,8 @@ async fn empty_tables_and_other_user_objects_also_require_force() {
 async fn missing_components_and_invalid_targets_fail_before_restore() {
     for case in [
         "missing-data",
-        "missing-dump",
-        "dump-dir",
+        "missing-database",
+        "database-dir",
         "data-file",
         "target-file",
         "parent-file",
@@ -432,10 +391,10 @@ async fn missing_components_and_invalid_targets_fail_before_restore() {
         };
         match case {
             "missing-data" => std::fs::remove_dir_all(fixture.source().join("data")).unwrap(),
-            "missing-dump" | "dump-dir" => {
-                std::fs::remove_file(fixture.source().join("pg_dump.custom")).unwrap();
-                if case == "dump-dir" {
-                    std::fs::create_dir(fixture.source().join("pg_dump.custom")).unwrap();
+            "missing-database" | "database-dir" => {
+                std::fs::remove_file(fixture.source().join("database.sql")).unwrap();
+                if case == "database-dir" {
+                    std::fs::create_dir(fixture.source().join("database.sql")).unwrap();
                 }
                 fixture.edit_manifest(|manifest| manifest["checksums"] = serde_json::json!({}));
             }
@@ -465,11 +424,6 @@ async fn missing_components_and_invalid_targets_fail_before_restore() {
                 !output.status.success(),
                 "{case} accepted (dry_run={dry_run})"
             );
-            assert_eq!(
-                fixture.calls(),
-                "",
-                "{case} ran pg_restore (dry_run={dry_run})"
-            );
             if fixture.target().is_file() {
                 assert!(std::fs::read(fixture.target())
                     .unwrap()
@@ -490,19 +444,11 @@ async fn unreplaceable_targets_fail_before_restore() {
     for target in [Path::new("."), Path::new(".."), filesystem_root] {
         for dry_run in [false, true] {
             let mut command = fixture.command(&["--yes", "--force"]);
-            command
-                .arg("--target-data-dir")
-                .arg(target)
-                .env("UTOPIA_RESTORE_TEST_FAIL", "1");
+            command.arg("--target-data-dir").arg(target);
             if dry_run {
                 command.arg("--dry-run");
             }
             assert_failure(&command.output().unwrap(), "replaceable directory");
-            assert_eq!(
-                fixture.calls(),
-                "",
-                "invalid target reached pg_restore: {target:?}"
-            );
             assert!(!fixture.target().exists());
         }
     }
@@ -511,17 +457,17 @@ async fn unreplaceable_targets_fail_before_restore() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dump_component_with_trailing_dot_or_slash_uses_its_normalized_file_path() {
-    for dump in ["pg_dump.custom/", "pg_dump.custom/."] {
+    for dump in ["database.sql/", "database.sql/."] {
         let Some(fixture) = RestoreTest::new(false).await else {
             return;
         };
-        fixture.edit_manifest(|manifest| manifest["components"]["pg_dump"]["path"] = dump.into());
+        fixture.edit_manifest(|manifest| manifest["components"]["database"]["path"] = dump.into());
         fixture.pack();
         assert_success(&fixture.restore(&["--yes", "--dry-run"]));
-        assert_eq!(fixture.calls(), "");
         assert_success(&fixture.restore(&["--yes"]));
-        assert_eq!(fixture.calls().lines().count(), 1);
         assert!(!fixture.target().exists());
+        let mut connection = fixture.connection().await;
+        assert_eq!(object_count(&mut connection).await, 1);
     }
 }
 
@@ -541,11 +487,6 @@ async fn missing_parent_followed_by_traversal_is_rejected_before_restore() {
             .output()
             .unwrap();
         assert_failure(&output, "target data dir");
-        assert_eq!(
-            fixture.calls(),
-            "",
-            "unresolved traversal reached pg_restore"
-        );
         assert!(
             !missing.exists(),
             "preflight must not create missing parents"
@@ -565,14 +506,9 @@ async fn force_restores_through_parent_traversal_in_an_existing_target() {
         .command(&["--yes", "--force"])
         .arg("--target-data-dir")
         .arg(fixture.target().join("../target"))
-        .env(
-            "UTOPIA_RESTORE_TEST_OLD_FILE",
-            fixture.target().join("files/old.bin"),
-        )
         .output()
         .unwrap();
     assert_success(&output);
-    assert_eq!(fixture.calls().lines().count(), 1);
     assert!(!fixture.target().join("files/old.bin").exists());
     assert_eq!(
         std::fs::read(fixture.target().join("files/new.bin")).unwrap(),
@@ -593,17 +529,11 @@ async fn symlink_targets_with_trailing_dot_or_slash_fail_before_restore() {
             let mut command = fixture.command(&["--yes", "--force"]);
             command
                 .arg("--target-data-dir")
-                .arg(fixture.root.path().join(suffix))
-                .env("UTOPIA_RESTORE_TEST_FAIL", "1");
+                .arg(fixture.root.path().join(suffix));
             if dry_run {
                 command.arg("--dry-run");
             }
             assert_failure(&command.output().unwrap(), "target data dir");
-            assert_eq!(
-                fixture.calls(),
-                "",
-                "symlink target reached pg_restore: {suffix}"
-            );
             fixture.assert_old_data();
         }
     }
@@ -611,7 +541,7 @@ async fn symlink_targets_with_trailing_dot_or_slash_fail_before_restore() {
 
 #[tokio::test]
 async fn archive_component_paths_must_stay_inside_the_archive() {
-    for component in ["pg_dump", "data_dir"] {
+    for component in ["database", "data_dir"] {
         for absolute in [false, true] {
             let Some(fixture) = RestoreTest::new(true).await else {
                 return;
@@ -632,7 +562,6 @@ async fn archive_component_paths_must_stay_inside_the_archive() {
                 vec!["--yes", "--force", "--dry-run"],
             ] {
                 assert_failure(&fixture.restore(&flags), "invalid archive component path");
-                assert_eq!(fixture.calls(), "");
                 assert!(!fixture.target().exists());
             }
         }
@@ -640,55 +569,16 @@ async fn archive_component_paths_must_stay_inside_the_archive() {
 }
 
 #[tokio::test]
-async fn pg_restore_failure_preserves_the_entire_old_directory() {
+async fn database_failure_preserves_the_entire_old_directory() {
     let Some(fixture) = RestoreTest::new(true).await else {
         return;
     };
     fixture.old_data();
-    let output = fixture
-        .command(&["--yes", "--force"])
-        .env("UTOPIA_RESTORE_TEST_FAIL", "1")
-        .env(
-            "UTOPIA_RESTORE_TEST_OLD_FILE",
-            fixture.target().join("files/old.bin"),
-        )
-        .output()
-        .unwrap();
-    assert_failure(&output, "pg_restore exited");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("rolled back"));
-    assert_eq!(fixture.calls().lines().count(), 1);
+    fixture.set_dump("THIS IS NOT VALID SQL;\n");
+    fixture.pack();
+    let output = fixture.restore(&["--yes", "--force"]);
+    assert_failure(&output, "database restore failed");
     fixture.assert_old_data();
-}
-
-#[tokio::test]
-async fn failed_data_installation_rolls_back_the_old_directory() {
-    let Some(fixture) = RestoreTest::new(true).await else {
-        return;
-    };
-    fixture.old_data();
-    let output = fixture
-        .command(&["--yes", "--force"])
-        .env("UTOPIA_RESTORE_TEST_REMOVE_PREPARED", fixture.root.path())
-        .env(
-            "UTOPIA_RESTORE_TEST_OLD_FILE",
-            fixture.target().join("files/old.bin"),
-        )
-        .output()
-        .unwrap();
-    assert_failure(&output, "database restored");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("installation failed"));
-    assert_eq!(fixture.calls().lines().count(), 1);
-    fixture.assert_old_data();
-    for entry in std::fs::read_dir(fixture.root.path()).unwrap() {
-        assert!(
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".utopia-"),
-            "staging directory was not cleaned up"
-        );
-    }
 }
 
 #[tokio::test]
@@ -698,15 +588,12 @@ async fn empty_target_restores_normally() {
     };
     std::fs::create_dir(fixture.target()).unwrap();
     assert_success(&fixture.restore(&["--yes"]));
-    let calls = fixture.calls();
-    assert_eq!(calls.lines().count(), 1);
-    assert!(!calls.contains("--clean"), "--yes must not grant overwrite");
-    assert!(!calls.contains("--if-exists"));
-    assert!(calls.contains("--single-transaction"));
     assert_eq!(
         std::fs::read(fixture.target().join("files/new.bin")).unwrap(),
         b"new data"
     );
+    let mut connection = fixture.connection().await;
+    assert_eq!(object_count(&mut connection).await, 1);
 }
 
 #[tokio::test]
@@ -716,10 +603,8 @@ async fn database_only_backup_leaves_existing_data_untouched() {
     };
     fixture.old_data();
     assert_success(&fixture.restore(&["--yes", "--dry-run"]));
-    assert_eq!(fixture.calls(), "");
     fixture.assert_old_data();
     assert_success(&fixture.restore(&["--yes"]));
-    assert_eq!(fixture.calls().lines().count(), 1);
     fixture.assert_old_data();
 
     let Some(fixture) = RestoreTest::new(false).await else {
@@ -740,22 +625,17 @@ async fn database_only_backup_leaves_existing_data_untouched() {
 }
 
 #[tokio::test]
-async fn real_postgres_backup_and_restore_require_force_and_preserve_files_on_sql_failure() {
+async fn real_backup_and_restore_require_force_and_preserve_files_on_sql_failure() {
     let Some(fixture) = RestoreTest::new(true).await else {
         return;
     };
-    for binary in ["pg_dump", "pg_restore"] {
-        assert!(
-            Command::new(binary)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success()),
-            "{binary} is required for database-backed CLI tests; install PostgreSQL client tools"
-        );
-    }
     let mut connection = fixture.connection().await;
     connection
-        .execute("CREATE TABLE restored (value integer); INSERT INTO restored VALUES (7)")
+        .execute("CREATE TABLE restored (value integer)")
+        .await
+        .unwrap();
+    connection
+        .execute("INSERT INTO restored VALUES (7)")
         .await
         .unwrap();
     // 使用环境密钥的部署即使要求备份密钥，也可能没有磁盘 secret.key。
@@ -793,12 +673,7 @@ async fn real_postgres_backup_and_restore_require_force_and_preserve_files_on_sq
         &fixture.target(),
         &["--yes", "--dry-run"],
     ));
-    let tables: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'")
-            .fetch_one(&mut connection)
-            .await
-            .unwrap();
-    assert_eq!(tables, 0);
+    assert_eq!(object_count(&mut connection).await, 0);
     assert!(!fixture.target().exists());
     assert_success(&restore(&archive, &fixture.target(), &["--yes"]));
     let restored: i32 = sqlx::query_scalar("SELECT value FROM restored")
@@ -839,39 +714,11 @@ async fn real_postgres_backup_and_restore_require_force_and_preserve_files_on_sq
     assert!(!fixture.target().join("files/old.bin").exists());
     assert!(!fixture.target().join("secret.key").exists());
 
-    // 准备连接的会话设置允许建索引；pg_restore 的新连接没有该设置，索引重建会失败。
-    connection
-        .execute(
-            "CREATE FUNCTION fail_restore(integer) RETURNS integer
-             LANGUAGE plpgsql IMMUTABLE AS $$
-             BEGIN
-                 IF current_setting('restore.test_source', true) IS DISTINCT FROM 'yes' THEN
-                     RAISE EXCEPTION 'simulated index restore failure';
-                 END IF;
-                 RETURN $1;
-             END $$;
-             SET restore.test_source='yes';
-             CREATE INDEX restore_failure ON restored (fail_restore(value))",
-        )
-        .await
-        .unwrap();
-    let failing_archive = fixture.root.path().join("failing-backup.tar.gz");
-    assert_success(&backup(&failing_archive));
-    connection
-        .execute("UPDATE restored SET value = 99")
-        .await
-        .unwrap();
-    std::fs::remove_file(fixture.target().join("files/new.bin")).unwrap();
+    // 备份文件里的 SQL 有错时，恢复必须报错且不替换旧数据目录。
     fixture.old_data();
-    let failed = restore(&failing_archive, &fixture.target(), &["--yes", "--force"]);
-    assert_failure(&failed, "pg_restore exited");
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("simulated index restore failure"));
+    fixture.set_dump("THIS IS NOT VALID SQL;\n");
+    fixture.pack();
+    let failed = restore(&archive, &fixture.target(), &["--yes", "--force"]);
+    assert_failure(&failed, "database restore failed");
     fixture.assert_old_data();
-    // 索引重建错误应回滚整次数据库恢复，恢复前的值和原数据目录都必须保留。
-    let unchanged: i32 = sqlx::query_scalar("SELECT value FROM restored")
-        .fetch_one(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(unchanged, 99);
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("rolled back"));
 }

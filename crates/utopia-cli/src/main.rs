@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use anyhow::Context;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, MySqlConnection};
+use sqlx::{Connection, MySqlConnection, Row};
 use tracing_subscriber::EnvFilter;
 use utopia_core::config::AppConfig;
 
@@ -29,7 +29,6 @@ struct BackupArgs {
     /// halves in one file is not an encrypted archive, it is no sealing at all.
     include_secret_key: bool,
     dry_run: bool,
-    pg_dump: Option<PathBuf>,
     tar: Option<PathBuf>,
     migration_url: Option<String>,
 }
@@ -38,7 +37,6 @@ struct BackupArgs {
 struct RestoreArgs {
     from: Option<PathBuf>,
     target_data_dir: Option<PathBuf>,
-    pg_restore: Option<PathBuf>,
     dry_run: bool,
     force: bool,
     yes: bool,
@@ -55,7 +53,7 @@ struct Manifest {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ManifestComponents {
-    pg_dump: ManifestComponent,
+    database: ManifestComponent,
     data_dir: ManifestDataDir,
 }
 
@@ -82,7 +80,7 @@ struct ManifestDataDir {
 /// not a side effect of a code change.
 // 是迁移文件的**个数**，不是最大的编号（守卫 `schema_version_policy_compares_against_current`
 // 按个数比）：编号有空缺时两者不同——0071 由一个开放 PR 占着，0072 先落，个数是 71
-const CURRENT_SCHEMA_VERSION: u32 = 123;
+const CURRENT_SCHEMA_VERSION: u32 = 134;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -96,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = parse(&args)?;
     match cmd {
-        Command2::Backup(a) => run_backup(a),
+        Command2::Backup(a) => run_backup(a).await,
         Command2::Restore(a) => run_restore(a).await,
     }
 }
@@ -127,7 +125,7 @@ fn print_help() {
              utopia <backup|restore> [flags]\n\
          \n\
          SUBCOMMANDS:\n  \
-             backup   Snapshot the Postgres database (and optionally the data dir) into a tarball.\n  \
+             backup   Snapshot the database (and optionally the data dir) into a tarball.\n  \
              restore  Restore from a tarball produced by `utopia backup`.\n"
     );
 }
@@ -150,7 +148,6 @@ fn parse_backup<'a, I: Iterator<Item = &'a String>>(iter: &mut I) -> anyhow::Res
             "--include-data-dir" => a.include_data_dir = true,
             "--include-secret-key" => a.include_secret_key = true,
             "--dry-run" => a.dry_run = true,
-            "--pg-dump" => a.pg_dump = Some(PathBuf::from(option_value(flag, iter)?)),
             "--tar" => a.tar = Some(PathBuf::from(option_value(flag, iter)?)),
             "--migration-url" => a.migration_url = Some(option_value(flag, iter)?.clone()),
             "--help" | "-h" => {
@@ -161,7 +158,6 @@ fn parse_backup<'a, I: Iterator<Item = &'a String>>(iter: &mut I) -> anyhow::Res
                          --output <path>            Final tarball path (default: ./utopia-backup-<utc>.tar.gz).\n      \
                          --include-data-dir         Add UTOPIA_DATA_DIR (files/ + index/) to the tarball.\n      \
                          --dry-run                  Plan only; print every step, write nothing.\n      \
-                         --pg-dump <path>           Override the pg_dump binary (default: PATH lookup).\n      \
                          --tar <path>               Override the tar binary (default: PATH lookup).\n      \
                          --migration-url <url>      Connect as the migration role for the dump.\n"
                 );
@@ -181,7 +177,6 @@ fn parse_restore<'a, I: Iterator<Item = &'a String>>(iter: &mut I) -> anyhow::Re
             "--target-data-dir" => {
                 a.target_data_dir = Some(PathBuf::from(option_value(flag, iter)?))
             }
-            "--pg-restore" => a.pg_restore = Some(PathBuf::from(option_value(flag, iter)?)),
             "--dry-run" => a.dry_run = true,
             "--force" => a.force = true,
             "--yes" => a.yes = true,
@@ -192,7 +187,6 @@ fn parse_restore<'a, I: Iterator<Item = &'a String>>(iter: &mut I) -> anyhow::Re
                      FLAGS:\n      \
                          --from <path>              Path to a tarball produced by `utopia backup`.\n      \
                          --target-data-dir <path>   Where to place the restored data dir.\n      \
-                         --pg-restore <path>        Override the pg_restore binary.\n      \
                          --dry-run                  Validate and print the plan; do not change targets.\n      \
                          --force                    Required for a non-empty target database or restored data dir.\n      \
                          --yes                      Skip confirmation only; does not imply --force.\n"
@@ -212,12 +206,8 @@ fn parse_restore<'a, I: Iterator<Item = &'a String>>(iter: &mut I) -> anyhow::Re
 // backup
 // ---------------------------------------------------------------------------
 
-fn run_backup(args: BackupArgs) -> anyhow::Result<()> {
+async fn run_backup(args: BackupArgs) -> anyhow::Result<()> {
     let cfg = AppConfig::load()?;
-    let pg_dump_bin = args
-        .pg_dump
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("pg_dump"));
     let tar_bin = args.tar.clone().unwrap_or_else(|| PathBuf::from("tar"));
 
     let conn = args
@@ -234,8 +224,7 @@ fn run_backup(args: BackupArgs) -> anyhow::Result<()> {
 
     // Plan: what we'd do, in order, with the actual resolved values.
     let plan = format!(
-        "[dry-run] pg_dump binary:       {}\n[dry-run] tar binary:           {}\n[dry-run] database host:        {}\n[dry-run] data dir:             {}\n[dry-run] output tarball:       {}\n[dry-run] include data dir:     {}\n",
-        pg_dump_bin.display(),
+        "[dry-run] tar binary:           {}\n[dry-run] database host:        {}\n[dry-run] data dir:             {}\n[dry-run] output tarball:       {}\n[dry-run] include data dir:     {}\n",
         tar_bin.display(),
         redact_url_host(&conn),
         data_dir.display(),
@@ -246,37 +235,26 @@ fn run_backup(args: BackupArgs) -> anyhow::Result<()> {
     if args.dry_run {
         print!("{plan}");
         // Resolve the preconditions anyway so a bad plan returns non-zero.
-        preflight_backup(
-            &pg_dump_bin,
-            &tar_bin,
-            &output,
-            &data_dir,
-            args.include_data_dir,
-        )?;
+        preflight_backup(&tar_bin, &output, &data_dir, args.include_data_dir)?;
         eprintln!("[dry-run] plan resolved cleanly; no files written.");
         return Ok(());
     }
 
-    preflight_backup(
-        &pg_dump_bin,
-        &tar_bin,
-        &output,
-        &data_dir,
-        args.include_data_dir,
-    )?;
+    preflight_backup(&tar_bin, &output, &data_dir, args.include_data_dir)?;
 
-    // Stage: dump Postgres to a temp file we control.
+    // Stage: dump the database to a self-contained SQL file we control.
     let stage = tempdir_in(std::env::current_dir()?.as_path())?;
-    let pg_dump_path = stage.join("pg_dump.custom");
-    tracing::info!(path = %pg_dump_path.display(), "running pg_dump -Fc");
-    run_pg_dump(&pg_dump_bin, &conn, &pg_dump_path)?;
+    let dump_path = stage.join("database.sql");
+    tracing::info!(path = %dump_path.display(), "dumping database to SQL");
+    let sql = dump_database(&conn).await?;
+    std::fs::write(&dump_path, sql)?;
 
     // Build tarball.
     tracing::info!(path = %output.display(), "writing tarball");
     build_tarball(
         &tar_bin,
         &output,
-        &pg_dump_path,
+        &dump_path,
         &data_dir,
         args.include_data_dir,
         args.include_secret_key,
@@ -289,18 +267,11 @@ fn run_backup(args: BackupArgs) -> anyhow::Result<()> {
 }
 
 fn preflight_backup(
-    pg_dump_bin: &Path,
     tar_bin: &Path,
     output: &Path,
     data_dir: &Path,
     include_data_dir: bool,
 ) -> anyhow::Result<()> {
-    if !binary_works(pg_dump_bin) {
-        anyhow::bail!(
-            "pg_dump not found or not executable: {}. Install postgresql-client or pass --pg-dump <path>.",
-            pg_dump_bin.display()
-        );
-    }
     if !binary_works(tar_bin) {
         anyhow::bail!(
             "tar not found or not executable: {}. Pass --tar <path>.",
@@ -333,29 +304,160 @@ fn binary_works(bin: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn run_pg_dump(bin: &Path, conn: &str, out: &Path) -> anyhow::Result<()> {
-    let status = Command::new(bin)
-        .arg("-Fc")
-        .arg("--dbname")
-        .arg(conn)
-        .arg("--file")
-        .arg(out)
-        .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
-        anyhow::bail!(
-            "pg_dump exited with status {}; check credentials and that the database is reachable",
-            status
-        );
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn sql_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn strip_definer(ddl: &str) -> String {
+    let Some(pos) = ddl.find("DEFINER=") else {
+        return ddl.to_string();
+    };
+    let rest = &ddl[pos + "DEFINER=".len()..];
+    let end = rest
+        .find(char::is_whitespace)
+        .map(|offset| pos + "DEFINER=".len() + offset)
+        .unwrap_or(ddl.len());
+    format!("{}{}", &ddl[..pos], &ddl[end..])
+}
+
+/// Dump the current schema as a self-contained SQL script: table/view/routine
+/// definitions, rows as INSERT statements, and triggers. No external client
+/// binary is involved.
+async fn dump_database(conn: &str) -> anyhow::Result<String> {
+    let mut connection = MySqlConnection::connect(conn)
+        .await
+        .context("cannot connect to database for backup")?;
+    let db_name: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&mut connection)
+        .await
+        .context("cannot resolve current database name")?;
+
+    let mut sql = String::new();
+    sql.push_str("SET FOREIGN_KEY_CHECKS=0;\n\n");
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+
+    for table in &tables {
+        let row = sqlx::query(&format!("SHOW CREATE TABLE {}", quote_ident(table)))
+            .fetch_one(&mut connection)
+            .await
+            .with_context(|| format!("cannot read definition of table `{table}`"))?;
+        let ddl: String = row.try_get(1)?;
+        sql.push_str(&ddl);
+        sql.push_str(";\n\n");
     }
-    Ok(())
+
+    for table in &tables {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+               AND COALESCE(EXTRA, '') NOT LIKE '%GENERATED%' \
+             ORDER BY ORDINAL_POSITION",
+        )
+        .bind(table)
+        .fetch_all(&mut connection)
+        .await?;
+        if columns.is_empty() {
+            continue;
+        }
+        let column_list = columns
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prefix = format!("INSERT INTO {} ({}) VALUES (", quote_ident(table), column_list);
+        let mut select_expr = format!("CONCAT({}", sql_string_literal(&prefix));
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                select_expr.push_str(", ',', ");
+            }
+            select_expr.push_str(&format!(
+                "IFNULL(QUOTE({}), 'NULL')",
+                quote_ident(column)
+            ));
+        }
+        select_expr.push_str(", ')')");
+        let query = format!("SELECT {} FROM {}", select_expr, quote_ident(table));
+        let inserts: Vec<String> = sqlx::query_scalar(&query)
+            .fetch_all(&mut connection)
+            .await
+            .with_context(|| format!("cannot export rows of table `{table}`"))?;
+        for insert in inserts {
+            sql.push_str(&insert);
+            sql.push_str(";\n");
+        }
+        if !sql.ends_with("\n\n") {
+            sql.push('\n');
+        }
+    }
+
+    let qualification = format!("`{db_name}`.");
+    let views: Vec<(String, String)> = sqlx::query_as(
+        "SELECT TABLE_NAME, COALESCE(VIEW_DEFINITION, '') FROM information_schema.VIEWS \
+         WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    for (name, definition) in views {
+        let definition = definition.replace(&qualification, "");
+        sql.push_str(&format!("CREATE VIEW {} AS {};\n\n", quote_ident(&name), definition));
+    }
+
+    let routines: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+         WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_NAME",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    for (name, kind) in routines {
+        let keyword = if kind.eq_ignore_ascii_case("PROCEDURE") {
+            "PROCEDURE"
+        } else {
+            "FUNCTION"
+        };
+        let row = sqlx::query(&format!("SHOW CREATE {keyword} {}", quote_ident(&name)))
+            .fetch_one(&mut connection)
+            .await
+            .with_context(|| format!("cannot read definition of {keyword} `{name}`"))?;
+        let ddl: String = row.try_get(2)?;
+        sql.push_str(&strip_definer(&ddl));
+        sql.push_str(";\n\n");
+    }
+
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS \
+         WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    for trigger in triggers {
+        let row = sqlx::query(&format!("SHOW CREATE TRIGGER {}", quote_ident(&trigger)))
+            .fetch_one(&mut connection)
+            .await
+            .with_context(|| format!("cannot read definition of trigger `{trigger}`"))?;
+        let ddl: String = row.try_get(2)?;
+        sql.push_str(&strip_definer(&ddl));
+        sql.push_str(";\n\n");
+    }
+
+    sql.push_str("SET FOREIGN_KEY_CHECKS=1;\n");
+    Ok(sql)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_tarball(
     tar_bin: &Path,
     output: &Path,
-    pg_dump_path: &Path,
+    dump_path: &Path,
     data_dir: &Path,
     include_data_dir: bool,
     include_secret_key: bool,
@@ -378,10 +480,10 @@ fn build_tarball(
         utopia_version: env!("CARGO_PKG_VERSION").to_string(),
         created_at: Utc::now().to_rfc3339(),
         components: ManifestComponents {
-            pg_dump: ManifestComponent {
-                path: "pg_dump.custom".to_string(),
-                format: "pg_dump -Fc".to_string(),
-                bytes: std::fs::metadata(pg_dump_path)
+            database: ManifestComponent {
+                path: "database.sql".to_string(),
+                format: "sql".to_string(),
+                bytes: std::fs::metadata(dump_path)
                     .map(|m| m.len())
                     .unwrap_or(0),
             },
@@ -392,13 +494,13 @@ fn build_tarball(
             },
         },
         checksums: HashMap::from([(
-            "pg_dump.custom".to_string(),
-            format!("sha256:{}", sha256_file(pg_dump_path)?),
+            "database.sql".to_string(),
+            format!("sha256:{}", sha256_file(dump_path)?),
         )]),
     };
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     // Move the dump into the stage.
-    std::fs::copy(pg_dump_path, stage.join("pg_dump.custom"))?;
+    std::fs::copy(dump_path, stage.join("database.sql"))?;
     if include_data_dir {
         copy_dir_recursive(data_dir, &stage.join("data"), include_secret_key)?;
         if !include_secret_key && data_dir.join(SECRET_KEY_FILE).exists() {
@@ -508,10 +610,6 @@ async fn run_restore(args: RestoreArgs) -> anyhow::Result<()> {
         anyhow::bail!("backup archive does not exist: {}", from.display());
     }
 
-    let pg_restore_bin = args
-        .pg_restore
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("pg_restore"));
     let tar_bin = PathBuf::from("tar");
     let target_db = cfg.migration_url().to_string();
     let target_data_dir = args
@@ -567,7 +665,6 @@ async fn run_restore(args: RestoreArgs) -> anyhow::Result<()> {
     );
 
     let target_data_dir = preflight_restore(
-        &pg_restore_bin,
         &target_db,
         &target_data_dir,
         stage.path(),
@@ -594,7 +691,6 @@ async fn run_restore(args: RestoreArgs) -> anyhow::Result<()> {
     }
 
     apply_restore(
-        &pg_restore_bin,
         &target_db,
         &target_data_dir,
         stage.path(),
@@ -626,7 +722,7 @@ fn extract_and_verify(
     if !manifest_path.exists() {
         anyhow::bail!("archive did not contain a manifest.json at the root — not a utopia backup?");
     }
-    // Verify each checksummed component. pg_dump.custom is the only one
+    // Verify each checksummed component. database.sql is the only one
     // today; data_dir is a directory tree so it's not hashed. Refusing on
     // mismatch is loud — restoring a half-corrupted archive would be a
     // silent failure mode nobody catches.
@@ -739,69 +835,88 @@ fn check_restore_data_target(target: &Path, force: bool) -> anyhow::Result<PathB
 }
 
 async fn preflight_restore(
-    pg_restore_bin: &Path,
     target_db: &str,
     target_data_dir: &Path,
     stage: &Path,
     manifest: &Manifest,
     force: bool,
 ) -> anyhow::Result<PathBuf> {
-    check_archive_component(stage, &manifest.components.pg_dump.path, false)?;
+    check_archive_component(stage, &manifest.components.database.path, false)?;
     let target_data_dir = if manifest.components.data_dir.present {
         check_archive_component(stage, &manifest.components.data_dir.path, true)?;
         check_restore_data_target(target_data_dir, force)?
     } else {
         target_data_dir.to_path_buf()
     };
-    if !binary_works(pg_restore_bin) {
-        anyhow::bail!(
-            "pg_restore not found or not executable: {}. Install postgresql-client or pass --pg-restore <path>.",
-            pg_restore_bin.display()
-        );
-    }
     let mut connection = MySqlConnection::connect(target_db)
         .await
         .context("cannot connect to target database for restore preflight")?;
-    // 空表、schema 等用户对象也算非空；命名空间依赖还能覆盖函数、类型等对象。
-    let nonempty: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_namespace n
-            WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-              AND (n.nspname <> 'public' OR EXISTS (
-                  SELECT 1 FROM pg_catalog.pg_depend d
-                  WHERE d.refclassid = 'pg_catalog.pg_namespace'::regclass
-                    AND d.refobjid = n.oid)))
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql')
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_largeobject_metadata)
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_foreign_data_wrapper)
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_foreign_server)
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_publication)
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger)
-         OR EXISTS (SELECT 1 FROM pg_catalog.pg_subscription
-                    WHERE subdbid = (SELECT oid FROM pg_catalog.pg_database
-                                     WHERE datname = pg_catalog.current_database()))",
+    // 空表、视图、存储例程等用户对象都算非空。
+    let objects: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()) \
+              + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE())",
     )
     .fetch_one(&mut connection)
     .await
     .context("cannot inspect target database for restore preflight")?;
-    if nonempty && !force {
+    if objects > 0 && !force {
         anyhow::bail!("target database is non-empty; pass --force to overwrite (--yes only skips confirmation)");
     }
     Ok(target_data_dir)
 }
 
+async fn drop_all_objects_sql(
+    connection: &mut MySqlConnection,
+) -> anyhow::Result<String> {
+    let mut sql = String::from("SET FOREIGN_KEY_CHECKS=0;\n");
+    let views: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    for view in views {
+        sql.push_str(&format!("DROP VIEW IF EXISTS {};\n", quote_ident(&view)));
+    }
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    for table in tables {
+        sql.push_str(&format!("DROP TABLE IF EXISTS {};\n", quote_ident(&table)));
+    }
+    let routines: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+         WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_NAME",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    for (name, kind) in routines {
+        let keyword = if kind.eq_ignore_ascii_case("PROCEDURE") {
+            "PROCEDURE"
+        } else {
+            "FUNCTION"
+        };
+        sql.push_str(&format!(
+            "DROP {keyword} IF EXISTS {};\n",
+            quote_ident(&name)
+        ));
+    }
+    Ok(sql)
+}
+
 async fn apply_restore(
-    pg_restore_bin: &Path,
     target_db: &str,
     target_data_dir: &Path,
     stage: &Path,
     manifest: &Manifest,
     force: bool,
 ) -> anyhow::Result<()> {
-    let dump_relative: PathBuf = Path::new(&manifest.components.pg_dump.path)
+    let dump_relative: PathBuf = Path::new(&manifest.components.database.path)
         .components()
         .collect();
-    let pg_dump_path = stage.join(dump_relative);
+    let dump_path = stage.join(dump_relative);
     // 先在目标文件系统准备新目录；复制或数据库恢复失败时，旧目录仍保留原位。
     let prepared = if manifest.components.data_dir.present {
         let parent = target_data_dir
@@ -820,9 +935,8 @@ async fn apply_restore(
     } else {
         None
     };
-    // 等待确认和准备文件期间目标可能变化，启动 pg_restore 前必须重新检查。
+    // 等待确认和准备文件期间目标可能变化，开始恢复数据库前必须重新检查。
     let checked_target = preflight_restore(
-        pg_restore_bin,
         target_db,
         target_data_dir,
         stage,
@@ -837,25 +951,25 @@ async fn apply_restore(
         );
     }
     tracing::info!(
-        archive_pg_dump = %pg_dump_path.display(),
+        archive_database = %dump_path.display(),
         force,
-        "running pg_restore"
+        "applying SQL backup"
     );
-    let mut command = Command::new(pg_restore_bin);
+    let dump_sql = std::fs::read_to_string(&dump_path)
+        .context("cannot read SQL backup from archive")?;
+    let mut connection = MySqlConnection::connect(target_db)
+        .await
+        .context("cannot connect to target database for restore")?;
     if force {
-        command.args(["--clean", "--if-exists"]);
+        let cleanup = drop_all_objects_sql(&mut connection).await?;
+        sqlx::raw_sql(&cleanup)
+            .execute(&mut connection)
+            .await
+            .context("cannot clear existing database objects before restore")?;
     }
-    let status = command
-        .args(["--exit-on-error", "--single-transaction"])
-        .arg("--dbname")
-        .arg(target_db)
-        .arg(&pg_dump_path)
-        .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
+    if let Err(error) = sqlx::raw_sql(&dump_sql).execute(&mut connection).await {
         anyhow::bail!(
-            "pg_restore exited with status {}; SQL restore errors are rolled back; verify the database before retrying",
-            status
+            "database restore failed: {error}; verify the database before retrying"
         );
     }
 
@@ -921,12 +1035,10 @@ mod tests {
             "/tmp/b.tar.gz".to_string(),
             "--include-data-dir".to_string(),
             "--dry-run".to_string(),
-            "--pg-dump".to_string(),
-            "/opt/pg/bin/pg_dump".to_string(),
             "--tar".to_string(),
             "/bin/tar".to_string(),
             "--migration-url".to_string(),
-            "postgres://u:***@h/db".to_string(),
+            "mysql://u:***@h/db".to_string(),
         ];
         let cmd = parse(&args).expect("parses");
         match cmd {
@@ -934,9 +1046,8 @@ mod tests {
                 assert_eq!(b.output, Some(PathBuf::from("/tmp/b.tar.gz")));
                 assert!(b.include_data_dir);
                 assert!(b.dry_run);
-                assert_eq!(b.pg_dump, Some(PathBuf::from("/opt/pg/bin/pg_dump")));
                 assert_eq!(b.tar, Some(PathBuf::from("/bin/tar")));
-                assert_eq!(b.migration_url.as_deref(), Some("postgres://u:***@h/db"));
+                assert_eq!(b.migration_url.as_deref(), Some("mysql://u:***@h/db"));
             }
             _ => panic!("wrong variant"),
         }
@@ -1017,8 +1128,8 @@ mod tests {
 
     #[test]
     fn redact_url_host_keeps_userinfo_at_host() {
-        let r = redact_url_host("postgres://utopia:secret@db:5432/utopia");
-        assert_eq!(r, "postgres://***@db:5432/utopia");
+        let r = redact_url_host("mysql://utopia:secret@db:2881/utopia");
+        assert_eq!(r, "mysql://***@db:2881/utopia");
     }
 
     #[test]
@@ -1047,15 +1158,15 @@ mod tests {
     #[test]
     fn manifest_round_trip() {
         let mut checksums = HashMap::new();
-        checksums.insert("pg_dump.custom".to_string(), "sha256:deadbeef".to_string());
+        checksums.insert("database.sql".to_string(), "sha256:deadbeef".to_string());
         let written = Manifest {
             schema_version: CURRENT_SCHEMA_VERSION,
             utopia_version: "0.1.0".to_string(),
             created_at: "2026-09-17T09:00:00Z".to_string(),
             components: ManifestComponents {
-                pg_dump: ManifestComponent {
-                    path: "pg_dump.custom".to_string(),
-                    format: "pg_dump -Fc".to_string(),
+                database: ManifestComponent {
+                    path: "database.sql".to_string(),
+                    format: "sql".to_string(),
                     bytes: 12345,
                 },
                 data_dir: ManifestDataDir {
@@ -1070,10 +1181,10 @@ mod tests {
         let read: Manifest = serde_json::from_str(&json).unwrap();
         assert_eq!(read.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(read.utopia_version, "0.1.0");
-        assert_eq!(read.components.pg_dump.bytes, 12345);
+        assert_eq!(read.components.database.bytes, 12345);
         assert!(read.components.data_dir.present);
         assert_eq!(
-            read.checksums.get("pg_dump.custom").map(String::as_str),
+            read.checksums.get("database.sql").map(String::as_str),
             Some("sha256:deadbeef")
         );
     }
@@ -1126,8 +1237,8 @@ mod tests {
     }
 
     /// `extract_and_verify` against an archive without a manifest.json:
-    /// should fail loudly with "not a utopia backup?" rather than running
-    /// pg_restore against an empty stage. Build a fake tarball in a temp
+    /// should fail loudly with "not a utopia backup?" rather than restoring
+    /// an empty stage. Build a fake tarball in a temp
     /// dir so the path is exercised end-to-end.
     #[test]
     fn extract_fails_when_archive_has_no_manifest() {
@@ -1159,21 +1270,21 @@ mod tests {
         );
     }
 
-    /// Checksum mismatch: stage contains a `pg_dump.custom` whose bytes
+    /// Checksum mismatch: stage contains a `database.sql` whose bytes
     /// don't match the manifest's sha256. `extract_and_verify` must refuse
-    /// rather than pass a corrupted archive on to pg_restore.
+    /// rather than pass a corrupted archive on to restore.
     #[test]
     fn extract_fails_on_checksum_mismatch() {
         let src = tempdir_for_test("mismatch_src");
-        // Real pg_dump bytes we can corrupt at will.
-        std::fs::write(src.join("pg_dump.custom"), b"original-bytes").unwrap();
+        // SQL dump bytes we can corrupt at will.
+        std::fs::write(src.join("database.sql"), b"original-bytes").unwrap();
         let archive = src.join("mismatch.tar.gz");
         let status = Command::new("tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(&src)
-            .arg("pg_dump.custom")
+            .arg("database.sql")
             .stdin(Stdio::null())
             .status()
             .expect("tar available");
@@ -1183,16 +1294,16 @@ mod tests {
             "utopia_version": "0.1.0",
             "created_at": "2026-09-17T00:00:00Z",
             "components": {
-                "pg_dump": {
-                    "path": "pg_dump.custom",
-                    "format": "pg_dump -Fc",
+                "database": {
+                    "path": "database.sql",
+                    "format": "sql",
                     "bytes": 14
                 },
                 "data_dir": { "path": "data", "present": false }
             },
             // SHA256 of "tampered" — neither the file nor the empty archive
             // matches this, so verification must fail.
-            "checksums": { "pg_dump.custom": "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+            "checksums": { "database.sql": "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
         })
         .to_string();
         std::fs::write(src.join("manifest.json"), manifest_json).unwrap();
@@ -1204,7 +1315,7 @@ mod tests {
             .arg("-C")
             .arg(&src)
             .arg("manifest.json")
-            .arg("pg_dump.custom")
+            .arg("database.sql")
             .stdin(Stdio::null())
             .status()
             .unwrap();
@@ -1246,7 +1357,7 @@ mod option_value_regressions {
 
     #[test]
     fn backup_value_options_do_not_fall_back_when_missing() {
-        for flag in ["--output", "--pg-dump", "--tar", "--migration-url"] {
+        for flag in ["--output", "--tar", "--migration-url"] {
             for suffix in [vec![], vec!["--dry-run"], vec![""]] {
                 let mut args = vec!["backup", flag];
                 args.extend(suffix);
@@ -1258,7 +1369,7 @@ mod option_value_regressions {
 
     #[test]
     fn restore_value_options_do_not_consume_other_flags() {
-        for flag in ["--from", "--target-data-dir", "--pg-restore"] {
+        for flag in ["--from", "--target-data-dir"] {
             for suffix in [vec![], vec!["--dry-run"], vec![""]] {
                 let mut args = vec!["restore", "--from", "archive.tar.gz", flag];
                 args.extend(suffix);

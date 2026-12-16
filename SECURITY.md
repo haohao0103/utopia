@@ -8,7 +8,7 @@ but the places the design has not reached yet.
 ## Before you put this on a public network
 
 **The default database password is `utopia`.** By default the port binds to loopback
-(`127.0.0.1:1517`), so nothing outside the host can connect. If you change `UTOPIA_DB_BIND`
+(`127.0.0.1:2881`), so nothing outside the host can connect. If you change `UTOPIA_DB_BIND`
 to expose it, change `UTOPIA_DB_PASSWORD` in `.env` first.
 
 **A data source is only as safe as its grants.** Registering one is a deployment-level
@@ -20,7 +20,7 @@ source.
 ## What is in place
 
 - **Credentials sealed at rest** — LLM API keys, Ask-the-Data connection strings, source
-  tokens and push keys are AES-256-GCM encrypted before they reach Postgres. The key never
+  tokens and push keys are AES-256-GCM encrypted before they reach OceanBase. The key never
   enters the database: `UTOPIA_SECRET_KEY`, or `secret.key` generated in the data directory
   on first start. Back the key up together with the data directory — without it those values
   cannot be read. Rows written by earlier versions are sealed on the next start.
@@ -29,7 +29,7 @@ source.
 - **`Secure` on session cookies behind TLS** — decided from `X-Forwarded-Proto`, so local
   HTTP development still works. Force it with `UTOPIA_COOKIE_SECURE=true` if your proxy
   omits the header.
-- **Database port bound to loopback** — `127.0.0.1:1517`; the app reaches the database over
+- **Database port bound to loopback** — `127.0.0.1:2881`; the app reaches the database over
   the compose network.
 - **Optional least-privilege runtime role** — set `UTOPIA_APP_DB_PASSWORD` and
   `UTOPIA_MIGRATION_URL`, and the app connects as a role that can only read and write

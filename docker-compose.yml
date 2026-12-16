@@ -1,43 +1,50 @@
 services:
   db:
-    # 拉不动 Docker Hub 时可用 UTOPIA_DB_IMAGE 覆盖为任何带 pgvector 的 PG16+ 镜像
-    image: ${UTOPIA_DB_IMAGE:-pgvector/pgvector:pg16}
-    # Parallel queries on larger bases can exhaust Docker's default 64 MiB /dev/shm.
-    # This raises the limit; memory is allocated only as it is used.
-    shm_size: 1g
+    # 拉不动 Docker Hub 时可用 UTOPIA_DB_IMAGE 覆盖为任何 OceanBase CE 4.3.5+ 镜像
+    image: ${UTOPIA_DB_IMAGE:-oceanbase/oceanbase-ce:latest}
+    # 轻量模式，适合本地开发与单机部署；首次启动需要 2-5 分钟。
     environment:
-      POSTGRES_USER: utopia
-      POSTGRES_PASSWORD: ${UTOPIA_DB_PASSWORD:-utopia}
-      POSTGRES_DB: utopia
-      # 应用运行时用的受限角色口令。设了才建角色，不设则应用仍以 owner 身份跑。
-      #
-      # **这一条故意保留 `${VAR:-}` 写法**，与下面 app 服务里那三条只写键名的
-      # 不同。区别不在风格，在于收它的人：那三条交给 Rust，空串会盖掉默认值；
-      # 这一条交给 `docker/init-app-role.sh`，它用 `[ -z ]` 判断，空串与未设
-      # 本来就是同一件事。改成只写键名不会坏，但也换不来什么，而写在这里
-      # 是为了让下一个想"顺手统一"的人先读到这段。
+      MODE: SLIM
+      # root@test 的口令；db-init 用它建业务库与账号。
+      OB_TENANT_PASSWORD: ${UTOPIA_DB_PASSWORD:-utopia}
+      # 应用运行时用的受限角色口令。设了才建账号，不设则应用仍以 owner 身份跑。
+      # 这一条交给 docker/init-app-role.sh，空串与未设等价。
       UTOPIA_APP_DB_PASSWORD: ${UTOPIA_APP_DB_PASSWORD:-}
     ports:
-      # 宿主机侧避开 5432：开发机上常有本地装的 PG 占着那个端口，撞上就是
-      # 起不来。而且撞端口的人恰恰用不了自己那个 PG——它多半没有 pgvector。
-      # 容器内仍是 5432（PG 标准，app 走 compose 网络连的就是它）。
-      #
       # 只绑回环：这个映射纯粹是给本地开发用的（cargo run 时从宿主机连），
       # 绑 0.0.0.0 等于把一个默认口令的数据库挂到公网。
-      - "${UTOPIA_DB_BIND:-127.0.0.1:1517}:5432"
+      - "${UTOPIA_DB_BIND:-127.0.0.1:2881}:2881"
     volumes:
-      - dbdata:/var/lib/postgresql/data
-      # 首次初始化时建受限角色；数据目录已存在的部署不会执行，需手动建一次
-      # （见 README 的升级说明）。权限由迁移 0031 授予，不在这里给。
-      - ./docker/init-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
+      # OceanBase 数据与 OBD 集群配置分开持久化。
+      - dbdata:/root/ob
+      - dbcluster:/root/.obd/cluster
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U utopia -d utopia"]
+      test: ["CMD-SHELL", "obclient -h127.0.0.1 -P2881 -uroot@test -p$$OB_TENANT_PASSWORD -e 'SELECT 1' >/dev/null 2>&1"]
       interval: 5s
-      timeout: 3s
-      retries: 10
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # 等 db 就绪后建业务库、owner 账号与可选的受限账号，跑完即退出。
+  db-init:
+    image: ${UTOPIA_DB_IMAGE:-oceanbase/oceanbase-ce:latest}
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/init-app-role.sh"]
+    environment:
+      UTOPIA_DB_HOST: db
+      UTOPIA_DB_PORT: 2881
+      UTOPIA_DB_NAME: utopia
+      OB_TENANT_PASSWORD: ${UTOPIA_DB_PASSWORD:-utopia}
+      UTOPIA_DB_PASSWORD: ${UTOPIA_DB_PASSWORD:-utopia}
+      UTOPIA_APP_DB_PASSWORD: ${UTOPIA_APP_DB_PASSWORD:-}
+    volumes:
+      - ./docker/init-app-role.sh:/init-app-role.sh:ro
+    restart: "no"
 
   # 完整部署：docker compose --profile app up -d
-  # 本地开发只起 db，应用用 cargo run 跑
+  # 本地开发只起 db 与 db-init，应用用 cargo run 跑
   #
   # 这里只写 image 不写 build：两者并存时，本地没有镜像的 up 会去"构建"而不是
   # "拉取"，预构建镜像就白发了。要从源码起，叠加 docker-compose.build.yml。
@@ -52,7 +59,7 @@ services:
       # 默认以 owner 身份运行。要启用受限角色（业务表随便读写、台账只增不改），
       # 在 .env 里同时给出这两条——见 .env.example。分开写而不做条件拼接，
       # 是因为那种嵌套替换没人读得懂，出错了也查不出来。
-      UTOPIA_DATABASE_URL: ${UTOPIA_DATABASE_URL:-postgres://utopia:${UTOPIA_DB_PASSWORD:-utopia}@db:5432/utopia}
+      UTOPIA_DATABASE_URL: ${UTOPIA_DATABASE_URL:-mysql://utopia:${UTOPIA_DB_PASSWORD:-utopia}@db:2881/utopia}
       # 下面三条**只写键名不写值**：这样变量没设时容器里就没有这个变量，而
       # `${VAR:-}` 传进去的是空串。两者对应用不是一回事——空串会盖掉默认值，
       # 而「盖掉默认值」正是 rc5 起不来的原因（#343）：迁移连接串拿到空串，
@@ -69,7 +76,7 @@ services:
       UTOPIA_DATA_DIR: /app/data
       # 连接池上限。缺省 32，与 worker 并发的缺省对齐；池子小于并发时症状是
       # 请求变慢而不是报错说池子不够，所以调并发时别忘了它。
-      # 上调前先确认 Postgres 的 max_connections（默认 100）容得下。
+      # 上调前先确认 OceanBase 租户的 max_connections 容得下。
       UTOPIA_DB_MAX_CONNECTIONS: ${UTOPIA_DB_MAX_CONNECTIONS:-32}
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
@@ -81,8 +88,11 @@ services:
     ports:
       - "1516:1516"
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
 
 volumes:
   dbdata:
+  dbcluster:

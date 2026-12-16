@@ -1,4 +1,5 @@
 //! 写回测试只操作自己的任务行，不启动会认领全库任务的 worker。
+//! 所有连接串走 OceanBase/MySQL 协议。
 
 use super::{persist_outcome, persist_with_retry, Job, JobOutcome, DEFER_WINDOW_SECS};
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -286,7 +287,7 @@ async fn deferred_window_uses_completion_time_and_current_database_payload() -> 
 #[tokio::test]
 async fn a_closed_pool_does_not_keep_writeback_retry_alive() -> anyhow::Result<()> {
     // 已关闭的惰性池不会建立连接，此测试不依赖数据库。
-    let pool = MySqlPool::connect_lazy("postgres://test:test@127.0.0.1:1/test")?;
+    let pool = MySqlPool::connect_lazy("mysql://test:test@127.0.0.1:1/test")?;
     pool.close().await;
     let job = Job {
         id: 0,

@@ -44,23 +44,21 @@ jobs:
 
   # 连库测试在这里跑。从前它们放在下面的 migrations job：那边有库、这边没有，
   # 于是同一批测试二进制被编了两遍——`cargo test --workspace` 编一遍然后全部跳过，
-  # migrations 再编一遍才真的跑。给这个 job 也起一个 Postgres，一次编译全部跑完，
+  # migrations 再编一遍才真的跑。给这个 job 也起一个 OceanBase，一次编译全部跑完，
   # migrations job 只留迁移本身的检查。连库测试由此进了 backend 汇总，才真正成为合并门槛
   test:
-    # 钉在 24.04：ubuntu-latest 换到 26.04 后 apt 里没有 postgresql-client-16，
-    # 装测试工具这一步直接失败，dev 与所有 PR 一起红（2026-10-29）
+    # 钉在 24.04 保证 Poppler 等测试工具链稳定
     runs-on: ubuntu-24.04
     services:
-      postgres:
-        image: pgvector/pgvector:pg16
+      oceanbase:
+        image: oceanbase/oceanbase-ce:latest
         env:
-          POSTGRES_USER: utopia
-          POSTGRES_PASSWORD: utopia
-          POSTGRES_DB: utopia
-        ports: ["5432:5432"]
+          MODE: SLIM
+          OB_TENANT_PASSWORD: utopia
+        ports: ["2881:2881"]
         options: >-
-          --health-cmd pg_isready --health-interval 5s
-          --health-timeout 5s --health-retries 10
+          --health-cmd "obclient -h127.0.0.1 -P2881 -uroot@test -putopia -e 'SELECT 1'"
+          --health-interval 10s --health-timeout 5s --health-retries 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,18 +66,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - name: Install PDF and PostgreSQL test tools
+      - name: Install PDF test tools
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils poppler-data
+      - name: 初始化 OB 测试库
         run: |
-          sudo apt-get update && sudo apt-get install -y poppler-utils poppler-data postgresql-client-16
-          echo '/usr/lib/postgresql/16/bin' >> "$GITHUB_PATH"
+          docker run --rm --network host --entrypoint obclient oceanbase/oceanbase-ce:latest \
+            -h127.0.0.1 -P2881 -uroot@test -putopia \
+            -e "CREATE DATABASE IF NOT EXISTS utopia DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs; CREATE USER IF NOT EXISTS 'utopia'@'%' IDENTIFIED BY 'utopia'; GRANT ALL PRIVILEGES ON utopia.* TO 'utopia'@'%';"
       # 库要先迁移好：store 的一百多个集成测试和 server 的多数 fixture 不自己跑迁移，
-      # 对着空库并发起几百个测试会成片撞 relation "organizations" does not exist（#869）。
+      # 对着空库并发起几百个测试会成片撞表不存在（#869）。
       # 不用 sqlx-cli——装它要一分多钟，而这个 job 在关键路径上；这个 example 复用
       # 测试本来就要编的 utopia-store，几乎不花额外时间
       - name: 迁移测试库
         run: cargo run -p utopia-store --example migrate
         env:
-          UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
+          UTOPIA_DATABASE_URL: mysql://utopia:utopia@localhost:2881/utopia
       - name: Test
         run: cargo test --workspace
         # 装了 Poppler 就必须真的用它测：没有它时 PDF 回退的那个测试会跳过，
@@ -87,7 +88,7 @@ jobs:
         # （UTOPIA_TEST_REQUIRE_DB），连库测试没跑成要红，不能跳过显示绿色
         env:
           UTOPIA_TEST_REQUIRE_PDFTOTEXT: "1"
-          UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
+          UTOPIA_DATABASE_URL: mysql://utopia:utopia@localhost:2881/utopia
           UTOPIA_TEST_REQUIRE_DB: "1"
 
   build:
@@ -122,16 +123,15 @@ jobs:
   migrations:
     runs-on: ubuntu-latest
     services:
-      postgres:
-        image: pgvector/pgvector:pg16
+      oceanbase:
+        image: oceanbase/oceanbase-ce:latest
         env:
-          POSTGRES_USER: utopia
-          POSTGRES_PASSWORD: utopia
-          POSTGRES_DB: utopia
-        ports: ["5432:5432"]
+          MODE: SLIM
+          OB_TENANT_PASSWORD: utopia
+        ports: ["2881:2881"]
         options: >-
-          --health-cmd pg_isready --health-interval 5s
-          --health-timeout 5s --health-retries 10
+          --health-cmd "obclient -h127.0.0.1 -P2881 -uroot@test -putopia -e 'SELECT 1'"
+          --health-interval 10s --health-timeout 5s --health-retries 60
     steps:
       - uses: actions/checkout@v4
       # 撞号在文件层面不是冲突，git 合得干干净净——只能显式查
@@ -148,13 +148,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
+      - name: 初始化 OB 测试库
+        run: |
+          docker run --rm --network host --entrypoint obclient oceanbase/oceanbase-ce:latest \
+            -h127.0.0.1 -P2881 -uroot@test -putopia \
+            -e "CREATE DATABASE IF NOT EXISTS utopia DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs; CREATE USER IF NOT EXISTS 'utopia'@'%' IDENTIFIED BY 'utopia'; GRANT ALL PRIVILEGES ON utopia.* TO 'utopia'@'%';"
       - name: 装 sqlx-cli
-        run: cargo install sqlx-cli --no-default-features --features rustls,postgres --locked
+        run: cargo install sqlx-cli --no-default-features --features rustls,mysql --locked
       - name: 全新库上跑一遍
-        run: sqlx migrate run --database-url postgres://utopia:utopia@localhost:5432/utopia
+        run: sqlx migrate run --database-url mysql://utopia:utopia@localhost:2881/utopia
       # 第二遍必须也过：迁移改号后要能在已经跑过旧号的库上安全重放
       - name: 再跑一遍
-        run: sqlx migrate run --database-url postgres://utopia:utopia@localhost:5432/utopia
+        run: sqlx migrate run --database-url mysql://utopia:utopia@localhost:2881/utopia
       # 连库测试不在这里：它们随 backend job 的 `cargo test --workspace` 一起跑，
       # 那边同样有库、同样设了 UTOPIA_TEST_REQUIRE_DB。曾经放在这里是因为只有这个 job
       # 有库，代价是同一批测试二进制编两遍；这个 job 现在只管迁移本身能不能跑、能不能重放

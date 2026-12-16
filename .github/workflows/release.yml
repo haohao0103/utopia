@@ -81,15 +81,18 @@ jobs:
         run: |
           set -euo pipefail
           docker network create smoke
-          docker run -d --name pg --network smoke \
-            -e POSTGRES_USER=utopia -e POSTGRES_PASSWORD=utopia -e POSTGRES_DB=utopia \
-            pgvector/pgvector:pg16
+          docker run -d --name ob --network smoke \
+            -e MODE=SLIM -e OB_TENANT_PASSWORD=utopia \
+            oceanbase/oceanbase-ce:latest
           # 轮询条件一律写进 if：set -e 下 `cmd && break` 在 cmd 失败时会终止整个
-          # 脚本，把"还没就绪"变成"构建失败"。
-          for _ in $(seq 1 40); do
-            if docker exec pg pg_isready -U utopia -d utopia >/dev/null 2>&1; then break; fi
+          # 脚本，把"还没就绪"变成"构建失败"。OceanBase 首次启动通常需要 2-5 分钟。
+          for _ in $(seq 1 180); do
+            if docker exec ob obclient -h127.0.0.1 -P2881 -uroot@test -putopia \
+               -e 'SELECT 1' >/dev/null 2>&1; then break; fi
             sleep 2
           done
+          docker exec ob obclient -h127.0.0.1 -P2881 -uroot@test -putopia \
+            -e "CREATE DATABASE IF NOT EXISTS utopia DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs; CREATE USER IF NOT EXISTS 'utopia'@'%' IDENTIFIED BY 'utopia'; GRANT ALL PRIVILEGES ON utopia.* TO 'utopia'@'%';"
           # 故意不给 UTOPIA_JWT_SECRET：让这一跑覆盖自动生成那条路径。
           # 下面的注册请求会签发并携带 token，密钥没生成好就过不了。
           #
@@ -98,7 +101,7 @@ jobs:
           # docker run、从不传它，于是 #343 全绿发布、用户照 README 起就退出
           # （"relative URL without a base"）。空串必须等同于未设，在这里钉住。
           docker run -d --name app --network smoke -p 1516:1516 \
-            -e UTOPIA_DATABASE_URL=postgres://utopia:utopia@pg:5432/utopia \
+            -e UTOPIA_DATABASE_URL=mysql://utopia:utopia@ob:2881/utopia \
             -e UTOPIA_MIGRATION_URL= \
             utopia:smoke
 

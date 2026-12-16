@@ -1,4 +1,4 @@
-//! 任务队列：Postgres `FOR UPDATE SKIP LOCKED` 消费。
+//! 任务队列：OceanBase `LIMIT n FOR UPDATE SKIP LOCKED` 消费。
 //! worker 与 API 同进程（tokio task），失败按 30s * attempts² 退避重试——
 //! 除非处理器把它标成了 `utopia_core::Terminal`，那种一次就到此为止（见 [`retry_delay`]）。
 //! 并发消费：调度循环按"运行中 < 目标数"续派，任务在独立 task 执行；

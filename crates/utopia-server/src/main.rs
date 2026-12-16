@@ -91,7 +91,7 @@ fn explain_db_error(e: anyhow::Error) -> anyhow::Error {
             "The database rejected the password. In a docker compose deployment the password \
              is set only when the data volume is first initialised, so changing UTOPIA_DB_PASSWORD \
              later only changes what the app sends. Either set it in the database too — \
-             docker compose exec db psql -U utopia -c \"ALTER USER utopia PASSWORD '<new password>'\" \
+             docker compose exec db obclient -h127.0.0.1 -P2881 -uroot@test -p<current password> -e \"ALTER USER 'root'@'%' IDENTIFIED BY '<new password>'\" \
              — or start over with `docker compose --profile app down -v` (this deletes all data).",
         )
     } else {

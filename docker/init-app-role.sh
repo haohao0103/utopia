@@ -1,30 +1,37 @@
 #!/bin/bash
-# 创建应用运行时使用的受限角色。仅在数据目录为空的首次初始化时执行
-# （Postgres 官方镜像的 docker-entrypoint-initdb.d 约定），既有部署不受影响。
+# 初始化 OceanBase 里的业务库、owner 账号与可选的受限账号。
+# 由 docker-compose 的 db-init 服务在 db 健康后执行一次；既有部署不会自动重跑。
 #
-# 权限不在这里给——由迁移 0031 授予，那样每次升级都能把新表补进来。
-# 这里只负责角色本身存在，且拥有一个可登录的口令。
-#
-# **这个文件可能被 source，不是被执行。** Postgres 的 entrypoint 对没有执行位的
-# `*.sh` 用 `. "$f"` 读进它自己的 shell（Linux/macOS 上 clone 下来的文件就没有执行位；
-# Windows 的 Docker Desktop 把 bind mount 全显示成可执行，所以本机看不出来）。
-# 被 source 的脚本里一句 `exit 0` 退的是 entrypoint——数据库容器在 initdb 之后、
-# 真正起 postgres 之前以 0 退出，app 跟着报 "dependency db failed to start"（#456）。
-# 所以这里不写 exit，也不动 shell 选项（`set -u` 同样会改到 entrypoint）。
-set -e
+# 权限不在这里给受限账号——由迁移授予，那样每次升级都能把新表补进来。
+# 这里只负责账号本身存在，且拥有一个可登录的口令。
+set -euo pipefail
 
-if [ -z "${UTOPIA_APP_DB_PASSWORD:-}" ]; then
-    echo "未设置 UTOPIA_APP_DB_PASSWORD，跳过受限角色创建；应用将以 owner 身份运行。" >&2
+DB_HOST="${UTOPIA_DB_HOST:-db}"
+DB_PORT="${UTOPIA_DB_PORT:-2881}"
+DB_NAME="${UTOPIA_DB_NAME:-utopia}"
+ROOT_PASSWORD="${OB_TENANT_PASSWORD:-utopia}"
+OWNER_PASSWORD="${UTOPIA_DB_PASSWORD:-$ROOT_PASSWORD}"
+
+sql_escape() {
+    printf '%s' "$1" | sed "s/'/''/g"
+}
+
+ob() {
+    obclient -h"$DB_HOST" -P"$DB_PORT" -uroot@test -p"$ROOT_PASSWORD" -e "$1"
+}
+
+owner_pw="$(sql_escape "$OWNER_PASSWORD")"
+ob "CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;"
+ob "CREATE USER IF NOT EXISTS 'utopia'@'%' IDENTIFIED BY '${owner_pw}';"
+ob "ALTER USER 'utopia'@'%' IDENTIFIED BY '${owner_pw}';"
+ob "GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO 'utopia'@'%';"
+
+if [ -n "${UTOPIA_APP_DB_PASSWORD:-}" ]; then
+    app_pw="$(sql_escape "$UTOPIA_APP_DB_PASSWORD")"
+    ob "CREATE USER IF NOT EXISTS 'utopia_app'@'%' IDENTIFIED BY '${app_pw}';"
+    ob "ALTER USER 'utopia_app'@'%' IDENTIFIED BY '${app_pw}';"
+    ob "GRANT USAGE ON \`${DB_NAME}\`.* TO 'utopia_app'@'%';"
+    echo "已创建受限账号 utopia_app"
 else
-    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
-DO \$\$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'utopia_app') THEN
-        CREATE ROLE utopia_app LOGIN PASSWORD '${UTOPIA_APP_DB_PASSWORD}';
-        RAISE NOTICE '已创建受限角色 utopia_app';
-    END IF;
-END
-\$\$;
-GRANT CONNECT ON DATABASE "$POSTGRES_DB" TO utopia_app;
-SQL
+    echo "未设置 UTOPIA_APP_DB_PASSWORD，跳过受限账号创建；应用将以 owner 身份运行。" >&2
 fi

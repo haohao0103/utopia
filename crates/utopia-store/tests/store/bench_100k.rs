@@ -7,7 +7,7 @@
 //! ## Running
 //!
 //! ```text
-//! UTOPIA_DATABASE_URL=postgres://utopia:utopia@127.0.0.1:1517/utopia \
+//! UTOPIA_DATABASE_URL=mysql://utopia:utopia@127.0.0.1:2881/utopia \
 //!     UTOPIA_BENCH=1 \
 //!     cargo test -p utopia-store --test bench_100k -- --nocapture
 //! ```
@@ -264,7 +264,7 @@ fn write_report(path: &std::path::Path, lines: &[String]) -> anyhow::Result<()> 
 async fn bench_entity_detail_against_real_tables() -> anyhow::Result<()> {
     if std::env::var_os("UTOPIA_BENCH").is_none() {
         eprintln!(
-            "跳过：未设 UTOPIA_BENCH（设 UTOPIA_BENCH=1 启用；bench 装载 ~2.5M 行到本地 Postgres）"
+            "跳过：未设 UTOPIA_BENCH（设 UTOPIA_BENCH=1 启用；bench 装载 ~2.5M 行到本地 OceanBase）"
         );
         return Ok(());
     }

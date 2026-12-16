@@ -63,13 +63,13 @@ The walkthrough is the shortest way to see the whole path: sample data, ingestio
 
 ## Features
 
-One Rust binary and one Postgres. Full-text search is embedded in the binary, vectors go in pgvector, and the job queue is a table: nothing else to run.
+One Rust binary and one OceanBase. Full-text search is embedded in the binary, vectors live in OceanBase `VECTOR` columns, and the job queue is a table: nothing else to run.
 
 | | |
 |---|---|
 | **A complete application** | A system console, a graph browser and an ontology workbench in one web UI. A product, not a library: install it and it works. |
 | **Knowledge ingest** | Upload PDF, DOCX, PPTX, XLSX, XLS, ODS, CSV, TSV, Markdown, HTML or plain text, with legacy encodings detected on the way in. Scans and images are read by a MinerU service or a Volcengine Ark vision model, recordings by a transcription model that labels speakers. Web pages, RSS, GitHub, Jira, Notion, WebDAV and S3-compatible buckets sync on a schedule; everything else comes in through the API. |
-| **Search and chat** | Full-text on Tantivy, vectors on pgvector, fused with RRF. Answers stream with inline citations that open the passage they came from. Any OpenAI-compatible endpoint works (DeepSeek, Qwen, GLM, Ollama, vLLM), so the whole system can run air-gapped. |
+| **Search and chat** | Full-text on Tantivy, vectors on OceanBase, fused with RRF. Answers stream with inline citations that open the passage they came from. Any OpenAI-compatible endpoint works (DeepSeek, Qwen, GLM, Ollama, vLLM), so the whole system can run air-gapped. |
 | **Agent harness and agentic RAG** | The whole system can be driven through conversation. The built-in agent searches documents, walks the graph (an entity's facts as of any date, or what changed in a period) and queries a mounted database. The same read-only tools are exposed over MCP. |
 | **Agents over MCP** | An MCP server for every knowledge base, so Claude Desktop, Cursor, Workbuddy and other agent frameworks can connect, with fine-grained permissions. |
 | **Ontology and cold start** | A new knowledge base has no vocabulary of its own; it starts from the packs you pick at creation. Five ship inside the binary: schema.org, W3C Org, PROV-O, FOAF and IOF Core ([ask for your industry](https://github.com/deeplethe/utopia/issues/new?labels=enhancement&title=Ontology%20pack%20request)). Terms outside the packs are counted as they appear; confirm the common ones and they join the ontology. |
@@ -99,7 +99,7 @@ docker compose --profile app up -d
 
 Open http://localhost:1516 and register. The first account automatically becomes the administrator, and a public knowledge base readable by everyone is created at the same time. Before extracting business documents, configure the model endpoints (chat and embedding) under Administration → Models.
 
-The database password (`UTOPIA_DB_PASSWORD` in `.env`, default `utopia`) is applied when the data volume is first initialised. To change it on a running deployment, change it in the database as well — `docker compose exec db psql -U utopia -c "ALTER USER utopia PASSWORD '<new password>'"` — or start over with `docker compose --profile app down -v`, which deletes all data.
+The database password (`UTOPIA_DB_PASSWORD` in `.env`, default `utopia`) is applied when the data volume is first initialised. To change it on a running deployment, change it in the database as well — `docker compose exec db obclient -h127.0.0.1 -P2881 -uroot@test -putopia -e "ALTER USER 'utopia'@'%' IDENTIFIED BY '<new password>'"` — or start over with `docker compose --profile app down -v`, which deletes all data.
 
 Or build from source:
 
@@ -110,8 +110,8 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app u
 ### Local development
 
 ```bash
-# 1. Postgres with pgvector
-docker compose up -d db
+# 1. OceanBase (starts db and creates the utopia database and account)
+docker compose up -d
 
 # 2. Backend on :1516, runs migrations on startup
 cargo run -p utopia-server

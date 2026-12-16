@@ -5,20 +5,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DB_CONTAINER="${E2E_DB_CONTAINER:-landscapebi-db-1}"
+DB_CONTAINER="${E2E_DB_CONTAINER:-utopia-db-1}"
 DB_NAME="utopia_e2e"
+OB_ROOT_PASSWORD="${OB_TENANT_PASSWORD:-utopia}"
 PORT="${E2E_PORT:-8317}"
 DATA_DIR="$(mktemp -d)"
 
 echo "--- 重建隔离数据库 $DB_NAME"
-docker exec "$DB_CONTAINER" psql -U utopia -d postgres \
-  -c "DROP DATABASE IF EXISTS $DB_NAME;" -c "CREATE DATABASE $DB_NAME;" >/dev/null
+docker exec "$DB_CONTAINER" obclient -h127.0.0.1 -P2881 -uroot@test -p"$OB_ROOT_PASSWORD" \
+  -e "DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;" >/dev/null
 
 echo "--- 构建 utopia-server"
 cargo build -p utopia-server
 
 echo "--- 启动 server (127.0.0.1:$PORT, db=$DB_NAME)"
-UTOPIA_DATABASE_URL="postgres://utopia:utopia@localhost:1517/$DB_NAME" \
+UTOPIA_DATABASE_URL="mysql://utopia:utopia@localhost:2881/$DB_NAME" \
 UTOPIA_BIND_ADDR="127.0.0.1:$PORT" \
 UTOPIA_DATA_DIR="$DATA_DIR" \
   ./target/debug/utopia-server &

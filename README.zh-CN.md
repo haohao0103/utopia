@@ -63,13 +63,13 @@ Utopia 能解决什么问题，按人带着来的那个问题来说。除注明�
 
 ## 功能
 
-系统由 Rust 二进制和 Postgres 服务组成。我们通过 pgvector 和队列表设计减轻了技术栈和服务依赖的负担。
+系统由 Rust 二进制和 OceanBase 服务组成。我们通过 OceanBase 向量列和队列表设计减轻了技术栈和服务依赖的负担。
 
 | 能力 | 亮点 |
 | --- | --- |
 | **完整应用** | 系统控制台 · 图谱浏览器 · 在线本体工作台 · 开箱即用 |
 | **文档接入** | 支持多种文档（pdf、md、html、ppt、word、excel）· 扫描件和图片由 MinerU 或火山方舟视觉模型识别，录音由会标注说话人的转写模型读取 · 网页、RSS、GitHub、Jira、Notion、WebDAV、S3 兼容存储定时同步 |
-| **混合检索** | Tantivy · pgvector 向量 · RRF 融合 · chunk 溯源 |
+| **混合检索** | Tantivy · OceanBase 向量 · RRF 融合 · chunk 溯源 |
 | **双时态图谱** | 知识时态+溯源时态 · 支持任意时刻图谱 · 知识变更链 · 边节点化 |
 | **AgentHarness · AgenticRAG** | 应用本身具备 harness 能力，可通过对话调用系统完整功能 · 内置智能体包含多种工具，支持多轮工具调用与对话 |
 | **MCP 接入** | 提供 MCP server，允许 Claude Desktop、Cursor、Workbuddy 等 agent 框架接入，支持细粒度权限控制 |
@@ -100,7 +100,7 @@ docker compose --profile app up -d
 
 打开 http://localhost:1516 注册 —— 第一个账户自动成为管理员，同时系统会创建所有人可读的公共知识库。抽取业务文档前，请先在「管理 → 模型」里配置模型端点（chat 与 embedding）。
 
-数据库口令（`.env` 里的 `UTOPIA_DB_PASSWORD`，默认 `utopia`）在数据卷首次初始化时写入。已经跑起来的部署要改口令，得同时改库里那份——`docker compose exec db psql -U utopia -c "ALTER USER utopia PASSWORD '<新口令>'"`——或者 `docker compose --profile app down -v` 从头来过（会删掉全部数据）。
+数据库口令（`.env` 里的 `UTOPIA_DB_PASSWORD`，默认 `utopia`）在数据卷首次初始化时写入。已经跑起来的部署要改口令，得同时改库里那份——`docker compose exec db obclient -h127.0.0.1 -P2881 -uroot@test -putopia -e "ALTER USER 'utopia'@'%' IDENTIFIED BY '<新口令>'"`——或者 `docker compose --profile app down -v` 从头来过（会删掉全部数据）。
 
 或者从源码构建：
 
@@ -111,8 +111,8 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app u
 ### 本地开发
 
 ```bash
-# 1. 启动数据库（pgvector 版 Postgres）
-docker compose up -d db
+# 1. 启动数据库（OceanBase，首次启动会建好 utopia 库与账号）
+docker compose up -d
 
 # 2. 启动后端（自动跑迁移，默认 :1516）
 cargo run -p utopia-server

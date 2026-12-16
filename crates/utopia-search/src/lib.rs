@@ -1,5 +1,5 @@
 //! utopia-search: 内嵌 Tantivy 全文索引（jieba 中文分词）+ RRF 融合。
-//! 单索引多 KB：kb_id 作过滤字段；chunk 正文在 Postgres，索引里只存 id 映射。
+//! 单索引多 KB：kb_id 作过滤字段；chunk 正文在 OceanBase，索引里只存 id 映射。
 
 mod docs;
 pub use docs::{DocsIndex, DocsSection};

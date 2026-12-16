@@ -287,7 +287,7 @@ fn digit_runs(name: &str) -> Vec<String> {
     runs
 }
 
-/// 拉丁词字符。范围逐一列出：UTF-8 locale 下 Postgres 的 `\w` 与 `[[:alnum:]]` 把汉字也算作字母。
+/// 拉丁词字符。范围逐一列出：UTF-8 locale 下正则的 `\w` 与 `[[:alnum:]]` 把汉字也算作字母。
 const LATIN_WORD: &[(char, char)] = &[
     ('0', '9'),
     ('A', 'Z'),
@@ -338,7 +338,7 @@ fn word_class() -> String {
         .collect()
 }
 
-/// 同一条规则，写成给 `name` 用的 Postgres 正则。
+/// 同一条规则，写成给 `name` 用的正则（供 OB `REGEXP_LIKE` 使用）。
 pub fn word_edges_pattern(name: &str) -> String {
     let (Some(first), Some(last)) = (name.chars().next(), name.chars().last()) else {
         return String::new();
@@ -463,7 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_sql_rule_agrees_with_the_rust_rule() -> anyhow::Result<()> {
-        let Some(url) = crate::test_db::mysql_url() else {
+        let Some(url) = crate::test_db::url() else {
             return Ok(());
         };
         let pool = crate::test_db::pool(&url).await?;

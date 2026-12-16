@@ -11,11 +11,9 @@
 use sqlx::{Acquire, MySqlPool};
 use uuid::Uuid;
 
-/// 维护库的地址：`…/utopia` → `…/postgres`
+/// 维护连接：直接用测试库地址（CREATE/DROP DATABASE 不依赖当前库）
 fn admin_url() -> Option<String> {
-    let url = utopia_store::test_db::url()?;
-    let (head, _) = url.rsplit_once('/')?;
-    Some(format!("{head}/postgres"))
+    utopia_store::test_db::url()
 }
 
 /// 按文件顺序跑 `from..=through` 的迁移，各自一个事务（与 sqlx::migrate 同一形状）
@@ -59,7 +57,7 @@ async fn scratch(suffix: &str) -> Option<(String, MySqlPool)> {
 async fn drop_scratch(name: &str) {
     let Some(admin) = admin_url() else { return };
     if let Ok(pool) = utopia_store::test_db::pool(&admin).await {
-        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
             .execute(&pool)
             .await;
         pool.close().await;
