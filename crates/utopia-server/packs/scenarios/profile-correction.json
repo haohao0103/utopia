@@ -1,0 +1,1036 @@
+{
+  "id": "profile-correction",
+  "name": {
+    "zh": "画像人群纠错",
+    "en": "Profile crowd correction"
+  },
+  "summary": {
+    "zh": "面向画像人群运营的纠错本体：人群、标签、维度、受控词项、业务意图、条款、纠错判定与待复核人群。Agent 负责语义比对与受控写回，规则引擎负责影响传播与纠错链物化，所有派生结论保留完整证明链。",
+    "en": "A correction ontology for profile-based audience operations: crowd, tag, dimension, controlled term, business intent, clause, correction finding and crowd needing review. Agents do semantic comparison and governed write-back; the rule engine propagates impact and materializes correction chains with full proofs."
+  },
+  "classes": [
+    {
+      "key": "crowd",
+      "label": {
+        "zh": "人群",
+        "en": "Crowd"
+      },
+      "description": {
+        "zh": "画像平台上圈选出来的一群业务对象，带有业务意图、圈选条件、量级和口径状态。",
+        "en": "A set of business subjects selected on the profile platform, carrying a business intent, selection criteria, size and caliber status."
+      }
+    },
+    {
+      "key": "tag",
+      "label": {
+        "zh": "标签",
+        "en": "Tag"
+      },
+      "description": {
+        "zh": "刻画业务主体的可复用画像标签，具有口径定义、更新周期和生命周期状态。",
+        "en": "A reusable profile tag portraying business subjects, with a statistical definition, update cycle and lifecycle status."
+      }
+    },
+    {
+      "key": "dimension",
+      "label": {
+        "zh": "维度",
+        "en": "Dimension"
+      },
+      "description": {
+        "zh": "画像受控词表的分类容器，例如车型、活跃度、司机认证状态。每个维度下只允许受控词项中的合法取值。",
+        "en": "A controlled-vocabulary category such as vehicle type, activity level or driver certification status. Only controlled terms are legal values."
+      }
+    },
+    {
+      "key": "controlled_term",
+      "label": {
+        "zh": "受控词项",
+        "en": "Controlled term"
+      },
+      "description": {
+        "zh": "某个维度下经治理的合法取值，例如「大型车」「近 30 天有完单」。Agent 把自然语言条件归一到受控词项，不在本体模式里膨胀自由文本取值。",
+        "en": "A governed legal value under a dimension, such as large vehicle or completed an order in the last 30 days. Agents normalize natural-language conditions to these terms instead of growing free-text values in the ontology."
+      }
+    },
+    {
+      "key": "intent",
+      "label": {
+        "zh": "业务意图",
+        "en": "Business intent"
+      },
+      "description": {
+        "zh": "运营想圈选对象的独立业务对象。自然语言描述与 Agent 解析出的结构化条件表达式分别存放，表达式本身是属性值，不进入本体模式。",
+        "en": "An independent business object for what an operator means to select. Its natural-language description and agent-parsed structured condition expression are stored separately; the expression is an attribute value, not part of the ontology schema."
+      }
+    },
+    {
+      "key": "clause",
+      "label": {
+        "zh": "条款",
+        "en": "Clause"
+      },
+      "description": {
+        "zh": "画像运营必须遵守的业务或口径条款，带有自然语言原文、结构化要求与生效状态。条款是否被满足由 Agent 做语义比对，结论以受控纠错判定写回。",
+        "en": "A business or caliber clause profile operations must obey, with original text, structured requirement and validity status. Whether a clause is satisfied is compared semantically by an agent and written back as a governed correction finding."
+      }
+    },
+    {
+      "key": "correction_finding",
+      "label": {
+        "zh": "纠错判定",
+        "en": "Correction finding"
+      },
+      "description": {
+        "zh": "Agent 或人工在语义比对后受控写回的纠错结论：某人群在哪类偏差上违反了哪条条款、依据是什么、当前处置结论是什么。它是稳定骨架的一部分，而条款内容留在属性里。",
+        "en": "A governed correction conclusion written back by an agent or human after semantic comparison: which kind of discrepancy, which clause it violates, the evidence and the current disposition. It is stable schema while clause content stays in attributes."
+      }
+    },
+    {
+      "key": "crowd_needs_review",
+      "label": {
+        "zh": "待复核人群",
+        "en": "Crowd needing review"
+      },
+      "description": {
+        "zh": "由业务规则归类的人群子类：口径失效的人群被规则归到这里，供复核队列圈出。归类是派生的（is_a），不改人群断言的类；上游恢复后归类随前提退场。",
+        "en": "The rule-concluded crowd subclass: crowds with a stale caliber are typed here for the review queue. The typing is derived (is_a) and never replaces the asserted class; it retires with its premises when the upstream is restored."
+      },
+      "parents": [
+        "crowd"
+      ]
+    }
+  ],
+  "attributes": [
+    {
+      "key": "crowd_name",
+      "host": "crowd",
+      "label": {
+        "zh": "人群名称",
+        "en": "Crowd name"
+      },
+      "description": {
+        "zh": "人群在平台上的名称，体现业务意图。",
+        "en": "The crowd's name on the platform, which carries the business intent."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "business_intent",
+      "host": "crowd",
+      "label": {
+        "zh": "业务意图原文",
+        "en": "Business intent text"
+      },
+      "description": {
+        "zh": "运营想圈选对象的自然语言描述，和人群名称可能不一致。",
+        "en": "The operator's natural-language description of what to select; may disagree with the crowd name."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "crowd_status",
+      "host": "crowd",
+      "label": {
+        "zh": "人群状态",
+        "en": "Crowd status"
+      },
+      "description": {
+        "zh": "人群的生命周期状态，取值：草稿、已上线、已停用。",
+        "en": "The crowd's lifecycle status: draft, online or retired."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "crowd_size",
+      "host": "crowd",
+      "label": {
+        "zh": "人群量级",
+        "en": "Crowd size"
+      },
+      "description": {
+        "zh": "人群当前命中的对象数量，单位是人。",
+        "en": "How many objects a crowd currently matches, in persons."
+      },
+      "datatype": "number",
+      "unit": "人",
+      "functional": false
+    },
+    {
+      "key": "crowd_caliber_status",
+      "host": "crowd",
+      "label": {
+        "zh": "人群口径状态",
+        "en": "Crowd caliber status"
+      },
+      "description": {
+        "zh": "人群口径是否仍然有效，取值：正常、口径失效。Agent 在语义比对后受控写回；规则据此把口径失效的人群归到待复核。撤回后派生归类随前提退场。",
+        "en": "Whether the crowd's caliber is still valid: normal or stale. An agent writes this back under governance after semantic comparison; rules type stale crowds as needing review. Derived typing retires when the reading is retracted."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "owner_team",
+      "host": "crowd",
+      "label": {
+        "zh": "负责团队",
+        "en": "Owner team"
+      },
+      "description": {
+        "zh": "负责该人群的运营团队名称。",
+        "en": "The operations team responsible for the crowd."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_name",
+      "host": "tag",
+      "label": {
+        "zh": "标签名称",
+        "en": "Tag name"
+      },
+      "description": {
+        "zh": "标签在平台上的名称。",
+        "en": "The tag's name on the platform."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_definition",
+      "host": "tag",
+      "label": {
+        "zh": "口径定义",
+        "en": "Definition"
+      },
+      "description": {
+        "zh": "标签的统计口径，一句话说明怎么算。",
+        "en": "The tag's statistical definition in one sentence."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_status",
+      "host": "tag",
+      "label": {
+        "zh": "标签状态",
+        "en": "Tag status"
+      },
+      "description": {
+        "zh": "标签的状态，取值：已上线、已停用、开发中。",
+        "en": "The tag's status: online, retired or in development."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "update_cycle",
+      "host": "tag",
+      "label": {
+        "zh": "更新周期",
+        "en": "Update cycle"
+      },
+      "description": {
+        "zh": "标签多久重新计算一次，例如 T+1 更新、每小时更新。",
+        "en": "How often the tag is recomputed, such as daily or hourly."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "tag_impact_flag",
+      "host": "tag",
+      "label": {
+        "zh": "停用影响标记",
+        "en": "Retirement impact flag"
+      },
+      "description": {
+        "zh": "由业务规则推出的标签影响标记：状态为已停用时标为影响中。不是文档原文；下游圈选告警规则经连接边在标签一侧读取它。停用被更正后标记随前提退场。",
+        "en": "The rule-concluded impact flag on a tag: marked impacting while the status reads retired. Not document text; downstream selection-alert rules read it on the tag side across the join edge. It retires with its premises when the retirement is corrected."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "dimension_name",
+      "host": "dimension",
+      "label": {
+        "zh": "维度名称",
+        "en": "Dimension name"
+      },
+      "description": {
+        "zh": "受控词表维度的名称，例如车型、活跃度。",
+        "en": "The controlled-vocabulary category name, such as vehicle type or activity level."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "dimension_definition",
+      "host": "dimension",
+      "label": {
+        "zh": "维度说明",
+        "en": "Dimension description"
+      },
+      "description": {
+        "zh": "维度约束的业务含义以及允许的取值集合由哪些受控词项组成。",
+        "en": "The business meaning of the dimension and which controlled terms form its legal value set."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "term_name",
+      "host": "controlled_term",
+      "label": {
+        "zh": "词项名称",
+        "en": "Term name"
+      },
+      "description": {
+        "zh": "受控词项的名称，例如大型车、近 30 天有完单。",
+        "en": "The controlled term's name, such as large vehicle or completed an order in the last 30 days."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "term_definition",
+      "host": "controlled_term",
+      "label": {
+        "zh": "词项口径",
+        "en": "Term definition"
+      },
+      "description": {
+        "zh": "受控词项被允许使用的判定口径。",
+        "en": "The governed definition under which the controlled term may be used."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "term_status",
+      "host": "controlled_term",
+      "label": {
+        "zh": "词项状态",
+        "en": "Term status"
+      },
+      "description": {
+        "zh": "受控词项的生命周期状态，取值：已上线、已停用。",
+        "en": "The controlled term's lifecycle status: online or retired."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "term_impact_flag",
+      "host": "controlled_term",
+      "label": {
+        "zh": "词项失效标记",
+        "en": "Term invalidation flag"
+      },
+      "description": {
+        "zh": "由业务规则推出的受控词项影响标记：状态为已停用时标为失效。下游意图依赖规则经连接边读取它；恢复上线后标记随前提退场。",
+        "en": "The rule-concluded impact flag on a controlled term: marked invalid while the status reads retired. Downstream intent-dependency rules read it across the join edge; it retires when the term is restored."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "intent_name",
+      "host": "intent",
+      "label": {
+        "zh": "意图名称",
+        "en": "Intent name"
+      },
+      "description": {
+        "zh": "业务意图的简短名称。",
+        "en": "A short name for the business intent."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "intent_text",
+      "host": "intent",
+      "label": {
+        "zh": "意图原文",
+        "en": "Intent text"
+      },
+      "description": {
+        "zh": "运营写下的自然语言意图，例如圈选所有已认证的大车司机。",
+        "en": "The operator's natural-language intent, such as selecting all certified large-vehicle drivers."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "condition_expr",
+      "host": "intent",
+      "label": {
+        "zh": "结构化条件表达式",
+        "en": "Structured condition expression"
+      },
+      "description": {
+        "zh": "Agent 把意图原文解析成的结构化条件表达式，以 JSON 文本存放在属性值里；它随业务内容变化，不进入本体模式。",
+        "en": "The structured condition expression an agent parses from the intent text, stored as JSON text in an attribute value. It varies with business content and stays out of the ontology schema."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "intent_status",
+      "host": "intent",
+      "label": {
+        "zh": "意图状态",
+        "en": "Intent status"
+      },
+      "description": {
+        "zh": "业务意图的状态，取值：已上线、已停用。",
+        "en": "The business intent's status: online or retired."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "clause_name",
+      "host": "clause",
+      "label": {
+        "zh": "条款名称",
+        "en": "Clause name"
+      },
+      "description": {
+        "zh": "业务条款的简短名称。",
+        "en": "A short name for the business clause."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "clause_text",
+      "host": "clause",
+      "label": {
+        "zh": "条款原文",
+        "en": "Clause text"
+      },
+      "description": {
+        "zh": "条款的自然语言原文，由 Agent 阅读并与业务意图做语义比对。",
+        "en": "The original natural-language clause an agent reads and compares semantically with business intents."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "clause_requirement",
+      "host": "clause",
+      "label": {
+        "zh": "结构化条款要求",
+        "en": "Structured clause requirement"
+      },
+      "description": {
+        "zh": "条款要求的结构化表达，以 JSON 文本存放在属性值里，供 Agent 比对时引用；不作为本体模式。",
+        "en": "The structured expression of a clause requirement, stored as JSON text for agents to reference during comparison; not part of the ontology schema."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "clause_status",
+      "host": "clause",
+      "label": {
+        "zh": "条款状态",
+        "en": "Clause status"
+      },
+      "description": {
+        "zh": "条款是否生效，取值：生效中、已废止。",
+        "en": "Whether the clause is in force: active or revoked."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_title",
+      "host": "correction_finding",
+      "label": {
+        "zh": "判定标题",
+        "en": "Finding title"
+      },
+      "description": {
+        "zh": "纠错判定的一句话摘要。",
+        "en": "A one-line summary of the correction finding."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_kind",
+      "host": "correction_finding",
+      "label": {
+        "zh": "偏差类型",
+        "en": "Finding kind"
+      },
+      "description": {
+        "zh": "纠错判定的类型，取值：口径偏差、意图偏差、词项失效、标签停用。",
+        "en": "The kind of discrepancy: caliber mismatch, intent mismatch, retired term or retired tag."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_verdict",
+      "host": "correction_finding",
+      "label": {
+        "zh": "判定结论",
+        "en": "Finding verdict"
+      },
+      "description": {
+        "zh": "纠错判定的处置状态，取值：待纠错、已确认、已驳回。由 Agent 或人工受控写回；改为已确认或已驳回后，下游复核告警随前提退场。",
+        "en": "The disposition of a finding: open, confirmed or rejected. Written back under governance by an agent or human; downstream review alerts retire once it is confirmed or rejected."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_reason",
+      "host": "correction_finding",
+      "label": {
+        "zh": "判定理由",
+        "en": "Finding reason"
+      },
+      "description": {
+        "zh": "条款要求与意图表达式之间的差异说明，由 Agent 或人工写回。",
+        "en": "Why the clause requirement and intent expression differ, written back by an agent or human."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_evidence",
+      "host": "correction_finding",
+      "label": {
+        "zh": "判定依据原文",
+        "en": "Finding evidence"
+      },
+      "description": {
+        "zh": "支持该纠错判定的原文片段，便于复核时回看。",
+        "en": "The passage supporting the correction finding, for review traceability."
+      },
+      "datatype": "text",
+      "functional": true
+    },
+    {
+      "key": "finding_review_flag",
+      "host": "correction_finding",
+      "label": {
+        "zh": "复核影响标记",
+        "en": "Review impact flag"
+      },
+      "description": {
+        "zh": "由业务规则推出的判定影响标记：判定结论为待纠错时标为影响中。下游人群纠错告警规则经连接边读取它；判定关闭后标记随前提退场。",
+        "en": "The rule-concluded impact flag on a finding: marked impacting while the verdict is open. Downstream crowd correction alerts read it across the join edge; it retires when the finding is closed."
+      },
+      "datatype": "text",
+      "functional": true
+    }
+  ],
+  "relations": [
+    {
+      "key": "selects",
+      "label": {
+        "zh": "圈选",
+        "en": "Selects"
+      },
+      "description": {
+        "zh": "主语人群的圈选条件引用了宾语标签。方向：人群 → 标签。",
+        "en": "The subject crowd's selection criteria reference the object tag. Direction: crowd → tag."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "tag"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "has_intent",
+      "label": {
+        "zh": "表达意图",
+        "en": "Has intent"
+      },
+      "description": {
+        "zh": "主语人群对应宾语业务意图。方向：人群 → 业务意图。",
+        "en": "The subject crowd realizes the object business intent. Direction: crowd → intent."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "intent"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "based_on_dimension",
+      "label": {
+        "zh": "基于维度",
+        "en": "Based on dimension"
+      },
+      "description": {
+        "zh": "主语标签的口径基于宾语受控维度。方向：标签 → 维度。",
+        "en": "The subject tag's definition is based on the object controlled dimension. Direction: tag → dimension."
+      },
+      "domains": [
+        "tag"
+      ],
+      "ranges": [
+        "dimension"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "represents_term",
+      "label": {
+        "zh": "代表词项",
+        "en": "Represents term"
+      },
+      "description": {
+        "zh": "主语标签的取值口径所代表的宾语受控词项。方向：标签 → 受控词项。用于与业务意图经 uses_term 解析出的受控词项做语义一致性比对，发现「意图圈大车但标签取小车」这类偏差。",
+        "en": "The object controlled term that the subject tag's value semantics represents. Direction: tag → controlled term. Used to compare against the term an intent resolves to via uses_term and detect mismatches such as intending large vehicles while using a small-vehicle tag."
+      },
+      "domains": [
+        "tag"
+      ],
+      "ranges": [
+        "controlled_term"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "belongs_to",
+      "label": {
+        "zh": "属于维度",
+        "en": "Belongs to dimension"
+      },
+      "description": {
+        "zh": "主语受控词项属于宾语维度。方向：受控词项 → 维度。",
+        "en": "The subject controlled term belongs to the object dimension. Direction: controlled term → dimension."
+      },
+      "domains": [
+        "controlled_term"
+      ],
+      "ranges": [
+        "dimension"
+      ],
+      "temporal": "eternal"
+    },
+    {
+      "key": "uses_term",
+      "label": {
+        "zh": "引用词项",
+        "en": "Uses term"
+      },
+      "description": {
+        "zh": "主语业务意图的结构化表达式引用了宾语受控词项。方向：业务意图 → 受控词项。",
+        "en": "The subject business intent's structured expression references the object controlled term. Direction: intent → controlled term."
+      },
+      "domains": [
+        "intent"
+      ],
+      "ranges": [
+        "controlled_term"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "constrains_dimension",
+      "label": {
+        "zh": "约束维度",
+        "en": "Constrains dimension"
+      },
+      "description": {
+        "zh": "主语条款对宾语维度的取值或口径提出要求。方向：条款 → 维度。",
+        "en": "The subject clause constrains the values or caliber of the object dimension. Direction: clause → dimension."
+      },
+      "domains": [
+        "clause"
+      ],
+      "ranges": [
+        "dimension"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "has_finding",
+      "label": {
+        "zh": "存在判定",
+        "en": "Has finding"
+      },
+      "description": {
+        "zh": "主语人群被 Agent 或人工写回了一条纠错判定。方向：人群 → 纠错判定。",
+        "en": "The subject crowd has a correction finding written back by an agent or human. Direction: crowd → correction finding."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "correction_finding"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "against_clause",
+      "label": {
+        "zh": "违反条款",
+        "en": "Against clause"
+      },
+      "description": {
+        "zh": "主语纠错判定指向宾语条款。方向：纠错判定 → 条款。",
+        "en": "The subject correction finding points at the object clause. Direction: correction finding → clause."
+      },
+      "domains": [
+        "correction_finding"
+      ],
+      "ranges": [
+        "clause"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "crowd_retired_selection",
+      "label": {
+        "zh": "失效圈选",
+        "en": "Stale selection"
+      },
+      "description": {
+        "zh": "由业务规则链推出的告警边：人群圈选的标签停用影响标记=影响中（上游规则的结论）时，推出「人群 失效圈选 标签」。停用被更正后随前提一起退场。方向：人群 → 标签。",
+        "en": "The rule-chained alert edge: when a tag a crowd selects has its impact flag reading impacting (an upstream rule's conclusion), conclude crowd stale_selection tag. Retires with its premises when the retirement is corrected. Direction: crowd → tag."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "tag"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "intent_stale_term",
+      "label": {
+        "zh": "失效词项依赖",
+        "en": "Stale term dependency"
+      },
+      "description": {
+        "zh": "由业务规则链推出的告警边：业务意图引用的受控词项失效标记=失效（上游规则的结论）时，推出「意图 失效词项依赖 词项」。词项恢复上线后随前提一起退场。方向：业务意图 → 受控词项。",
+        "en": "The rule-chained alert edge: when a controlled term an intent uses has its invalidation flag reading invalid (an upstream rule's conclusion), conclude intent stale_term_dependency term. Retires with its premises when the term is restored. Direction: intent → controlled term."
+      },
+      "domains": [
+        "intent"
+      ],
+      "ranges": [
+        "controlled_term"
+      ],
+      "temporal": "state"
+    },
+    {
+      "key": "crowd_correction_alert",
+      "label": {
+        "zh": "纠错告警",
+        "en": "Correction alert"
+      },
+      "description": {
+        "zh": "由业务规则链推出的告警边：人群关联的纠错判定复核影响标记=影响中（上游规则的结论）时，推出「人群 纠错告警 判定」。判定关闭后随前提一起退场。方向：人群 → 纠错判定。",
+        "en": "The rule-chained alert edge: when a correction finding a crowd has shows review impact flag reading impacting (an upstream rule's conclusion), conclude crowd correction_alert finding. Retires with its premises when the finding is closed. Direction: crowd → correction finding."
+      },
+      "domains": [
+        "crowd"
+      ],
+      "ranges": [
+        "correction_finding"
+      ],
+      "temporal": "state"
+    }
+  ],
+  "rules": [
+    {
+      "name": {
+        "zh": "标签停用 → 影响标记",
+        "en": "Retired tag → impact flag"
+      },
+      "description": {
+        "zh": "标签状态为已停用时，推出标签的停用影响标记 = 影响中。属性结论进下一轮推导的输入池，下游圈选告警规则经连接边在标签一侧读取它。停用被更正后标记随前提退场。",
+        "en": "When a tag's status reads retired, conclude the tag's impact flag = impacting. The attribute conclusion feeds the next inference round and the downstream selection-alert rule reads it on the tag side across the join edge. It retires when the retirement is corrected."
+      },
+      "subject": "tag",
+      "conclusion": "attribute",
+      "conclude_attribute": "tag_impact_flag",
+      "conclude_value": {
+        "zh": "影响中",
+        "en": "impacting"
+      },
+      "conditions": [
+        {
+          "attribute": "tag_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "已停用"
+            ],
+            "en": [
+              "retired"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "影响中的标签 → 失效圈选",
+        "en": "Impacting tag → stale selection"
+      },
+      "description": {
+        "zh": "人群经「圈选」边连到的标签停用影响标记为影响中时，推出「人群 失效圈选 标签」。标记是上一条规则推出的属性结论，经连接边在 Y 侧读取。前提：圈选边与那条标记；停用被更正后整条链退场。",
+        "en": "When a tag reached from a crowd by a selects edge has its impact flag reading impacting, conclude crowd stale_selection tag. The flag is the previous rule's attribute conclusion, read on the Y side across the join edge. Premises: the selection edge and that flag; the chain retires when the retirement is corrected."
+      },
+      "subject": "crowd",
+      "conclusion": "relation",
+      "conclude_relation": "crowd_retired_selection",
+      "join": "selects",
+      "conditions": [
+        {
+          "attribute": "tag_impact_flag",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "影响中"
+            ],
+            "en": [
+              "impacting"
+            ]
+          },
+          "side": "y"
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "口径失效 → 待复核",
+        "en": "Stale caliber → needs review"
+      },
+      "description": {
+        "zh": "人群的口径状态为口径失效时，把人群归类为待复核。归类结论是派生的（is_a），口径恢复后随前提退场。",
+        "en": "When a crowd's caliber status reads stale, conclude the crowd is_a NeedsReview. The typing conclusion is derived and retires with its premises when the caliber is restored."
+      },
+      "subject": "crowd",
+      "conclusion": "typing",
+      "conclude_class": "crowd_needs_review",
+      "conditions": [
+        {
+          "attribute": "crowd_caliber_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "口径失效"
+            ],
+            "en": [
+              "stale"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "词项停用 → 失效标记",
+        "en": "Retired term → invalidation flag"
+      },
+      "description": {
+        "zh": "受控词项状态为已停用时，推出词项失效标记 = 失效。下游业务意图依赖规则经连接边在词项一侧读取它。词项恢复上线后标记随前提退场。",
+        "en": "When a controlled term's status reads retired, conclude its invalidation flag = invalid. The downstream intent-dependency rule reads it on the term side across the join edge. It retires when the term is restored."
+      },
+      "subject": "controlled_term",
+      "conclusion": "attribute",
+      "conclude_attribute": "term_impact_flag",
+      "conclude_value": {
+        "zh": "失效",
+        "en": "invalid"
+      },
+      "conditions": [
+        {
+          "attribute": "term_status",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "已停用"
+            ],
+            "en": [
+              "retired"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "意图引用失效词项 → 失效词项依赖",
+        "en": "Intent uses invalid term → stale term dependency"
+      },
+      "description": {
+        "zh": "业务意图经「引用词项」边连到的受控词项失效标记为失效时，推出「意图 失效词项依赖 词项」。前提：引用边与那条失效标记；词项恢复上线后整条链退场。",
+        "en": "When a controlled term reached from an intent by a uses_term edge has its invalidation flag reading invalid, conclude intent stale_term_dependency term. Premises: the uses edge and that flag; the chain retires when the term is restored."
+      },
+      "subject": "intent",
+      "conclusion": "relation",
+      "conclude_relation": "intent_stale_term",
+      "join": "uses_term",
+      "conditions": [
+        {
+          "attribute": "term_impact_flag",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "失效"
+            ],
+            "en": [
+              "invalid"
+            ]
+          },
+          "side": "y"
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "纠错判定待纠错 → 复核影响标记",
+        "en": "Open finding → review impact flag"
+      },
+      "description": {
+        "zh": "纠错判定结论为待纠错时，推出复核影响标记 = 影响中。判定是 Agent 或人工受控写回的；下游人群纠错告警规则经连接边读取这个派生标记。判定关闭后标记随前提退场。",
+        "en": "When a correction finding's verdict reads open, conclude its review impact flag = impacting. The verdict is a governed write-back; the downstream crowd correction-alert rule reads this derived flag across the join edge. It retires when the finding is closed."
+      },
+      "subject": "correction_finding",
+      "conclusion": "attribute",
+      "conclude_attribute": "finding_review_flag",
+      "conclude_value": {
+        "zh": "影响中",
+        "en": "impacting"
+      },
+      "conditions": [
+        {
+          "attribute": "finding_verdict",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "待纠错"
+            ],
+            "en": [
+              "open"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "zh": "人群关联待纠错判定 → 纠错告警",
+        "en": "Crowd has open finding → correction alert"
+      },
+      "description": {
+        "zh": "人群经「存在判定」边连到的纠错判定复核影响标记为影响中时，推出「人群 纠错告警 判定」。判定关闭后整条链退场。",
+        "en": "When a correction finding reached from a crowd by a has_finding edge has its review impact flag reading impacting, conclude crowd correction_alert finding. The chain retires when the finding is closed."
+      },
+      "subject": "crowd",
+      "conclusion": "relation",
+      "conclude_relation": "crowd_correction_alert",
+      "join": "has_finding",
+      "conditions": [
+        {
+          "attribute": "finding_review_flag",
+          "op": "in",
+          "operand": {
+            "zh": [
+              "影响中"
+            ],
+            "en": [
+              "impacting"
+            ]
+          },
+          "side": "y"
+        }
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "question": {
+        "zh": "某个人群的业务意图是什么，被 Agent 解析成了哪些结构化条件？",
+        "en": "What is a crowd's business intent, and what structured conditions did an agent parse from it?"
+      }
+    },
+    {
+      "question": {
+        "zh": "业务意图引用了哪些受控词项，人群圈选的标签又代表哪个受控词项？",
+        "en": "Which controlled terms does a business intent use, and which controlled term does the selected tag represent?"
+      }
+    },
+    {
+      "question": {
+        "zh": "是否存在「人群业务意图圈大车，但实际使用小车标签」这类意图与标签语义不匹配？差在哪个词项？",
+        "en": "Is there a mismatch such as a crowd intending large vehicles while using a small-vehicle tag, and which terms differ?"
+      }
+    },
+    {
+      "question": {
+        "zh": "Agent 比对条款、业务意图与圈选标签后，得出了哪些纠错判定，理由和依据原文是什么？",
+        "en": "What correction findings did an agent derive from comparing clauses, intents and selected tags, and what are the reasons and evidence?"
+      }
+    },
+    {
+      "question": {
+        "zh": "哪些人群存在待纠错判定，分别违反了哪条条款？",
+        "en": "Which crowds have open correction findings, and which clauses do they violate?"
+      }
+    },
+    {
+      "question": {
+        "zh": "某个人群为什么被归为待复核？",
+        "en": "Why is a crowd typed as needing review?"
+      }
+    },
+    {
+      "question": {
+        "zh": "标签停用后，哪些人群的圈选失效，依据的是什么规则链？",
+        "en": "After a tag is retired, which crowd selections are stale, and on which rule chain does that rest?"
+      }
+    },
+    {
+      "question": {
+        "zh": "某个纠错判定从待纠错到复核影响标记，再到人群纠错告警的证明链是什么？",
+        "en": "What is the proof chain from an open finding to its review impact flag and then to a crowd correction alert?"
+      }
+    },
+    {
+      "question": {
+        "zh": "把纠错判定改为已确认或已驳回后，人群纠错告警是否退场？",
+        "en": "After a correction finding is confirmed or rejected, does the crowd correction alert retire?"
+      }
+    },
+    {
+      "question": {
+        "zh": "受控词项恢复上线后，意图失效词项依赖是否退场？",
+        "en": "After a controlled term is restored, does the intent stale-term dependency retire?"
+      }
+    },
+    {
+      "question": {
+        "zh": "哪些结论是 Agent 受控写回的，哪些是规则引擎推出的？",
+        "en": "Which conclusions are governed agent write-backs, and which are rule-engine derivations?"
+      }
+    }
+  ]
+}
