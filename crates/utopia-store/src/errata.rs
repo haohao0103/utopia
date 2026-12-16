@@ -14,7 +14,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -50,51 +50,67 @@ pub struct Candidate {
 /// 没有类的一端不报——「不知道是什么」不是「在类之外」
 const CANDIDATES_SQL: &str = r#"
 WITH RECURSIVE up AS (
-    SELECT id AS child, id AS anc FROM entity_types WHERE kb_id = $1
+    SELECT id AS child, id AS anc FROM entity_types WHERE kb_id = ?
     UNION
     SELECT up.child, p.parent_id FROM up JOIN entity_type_parents p ON p.child_id = up.anc
 ),
-closure AS (SELECT child, array_agg(anc) AS ancs FROM up GROUP BY child),
+-- OB 不给 binary(16) 做数组聚合（1235），祖先闭包存成 UUID 字符串的 JSON 数组，
+-- 下面用 JSON_CONTAINS 反查
+closure AS (SELECT child, JSON_ARRAYAGG(BIN_TO_UUID(anc)) AS ancs FROM up GROUP BY child),
+-- OB 的 GROUP_CONCAT 不许 SEPARATOR 与 ORDER BY 同用，ORDER BY 得写在前面
 doc AS (
-    SELECT lower(string_agg(text, ' ' ORDER BY seq)) AS text
-      FROM chunks WHERE document_id = $2 AND superseded_at IS NULL
+    SELECT lower(GROUP_CONCAT(text ORDER BY seq SEPARATOR ' ')) AS text
+      FROM chunks WHERE document_id = ? AND superseded_at IS NULL
 ),
 sources AS (
     SELECT src.fact_id, src.statement_id FROM typed_fact_sources src
-      JOIN fact_evidence fe ON fe.fact_id = src.statement_id AND fe.document_id = $2
+      JOIN fact_evidence fe ON fe.fact_id = src.statement_id AND fe.document_id = ?
     UNION
     SELECT i.fact_id, i.statement_id FROM implied_fact_sources i
-      JOIN fact_evidence fe ON fe.fact_id = i.statement_id AND fe.document_id = $2
+      JOIN fact_evidence fe ON fe.fact_id = i.statement_id AND fe.document_id = ?
      WHERE i.statement_id IS NOT NULL
 ),
-typed AS (SELECT DISTINCT ON (fact_id) fact_id, statement_id FROM sources ORDER BY fact_id, statement_id)
+-- `DISTINCT ON (fact_id) … ORDER BY fact_id, statement_id` 的等价：每个 fact 取
+-- statement_id 最小的那条
+typed AS (
+    SELECT fact_id, statement_id FROM (
+        SELECT fact_id, statement_id,
+               ROW_NUMBER() OVER (PARTITION BY fact_id ORDER BY statement_id) AS rn
+          FROM sources
+    ) s WHERE s.rn = 1
+)
 SELECT * FROM (
 SELECT t.id AS fact_id, ty.statement_id, t.predicate_id, t.subject_id, t.recorded_at,
        s.canonical_name AS subject, st.key AS subject_class,
        r.key AS property, r.label AS property_label,
        t.object_id,
-       COALESCE(o.canonical_name, t.object_value #>> '{value}', t.object_value::text, '') AS object,
+       COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                (CAST(t.object_value AS CHAR) COLLATE utf8mb4_0900_as_cs), '') AS object,
        ot.key AS object_class,
        CASE
          WHEN s.type_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM relation_type_domains d WHERE d.relation_type_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM relation_type_domains d
-                           WHERE d.relation_type_id = r.id AND d.entity_type_id = ANY(sc.ancs))
+                           WHERE d.relation_type_id = r.id
+                             AND JSON_CONTAINS(sc.ancs, JSON_QUOTE(BIN_TO_UUID(d.entity_type_id))))
            THEN 'domain'
          WHEN o.type_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM relation_type_ranges g WHERE g.relation_type_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM relation_type_ranges g
-                           WHERE g.relation_type_id = r.id AND g.entity_type_id = ANY(oc.ancs))
+                           WHERE g.relation_type_id = r.id
+                             AND JSON_CONTAINS(oc.ancs, JSON_QUOTE(BIN_TO_UUID(g.entity_type_id))))
            THEN 'range'
          WHEN r.datatype = 'date' AND t.object_id IS NULL
-          AND NOT COALESCE((t.object_value #>> '{value}') ~ '^\d{4}(-\d{2}(-\d{2})?)?', false)
+          AND NOT COALESCE(REGEXP_LIKE((CAST(JSON_UNQUOTE(JSON_EXTRACT(t.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                       -- sqlx 的占位符字符正好是正则量词字符，量词得写成 {0,1}
+                                       '^[0-9]{4}(-[0-9]{2}(-[0-9]{2}){0,1}){0,1}'), false)
            THEN 'no_date'
-         WHEN position(lower(s.canonical_name) IN doc.text) = 0
-           OR (o.id IS NOT NULL AND position(lower(o.canonical_name) IN doc.text) = 0)
+         WHEN INSTR(doc.text, lower(s.canonical_name)) = 0
+           OR (o.id IS NOT NULL AND INSTR(doc.text, lower(o.canonical_name)) = 0)
            THEN 'name_absent'
        END AS flag,
        (SELECT fe.quote FROM fact_evidence fe
-         WHERE fe.fact_id = t.id AND fe.document_id = $2 AND fe.quote IS NOT NULL
+         WHERE fe.fact_id = t.id AND fe.document_id = ? AND fe.quote IS NOT NULL
          ORDER BY fe.chunk_id LIMIT 1) AS quote
   FROM typed ty
   JOIN facts t ON t.id = ty.fact_id
@@ -106,7 +122,7 @@ SELECT t.id AS fact_id, ty.statement_id, t.predicate_id, t.subject_id, t.recorde
   LEFT JOIN entity_types ot ON ot.id = o.type_id
   LEFT JOIN closure oc ON oc.child = o.type_id
   CROSS JOIN doc
- WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+ WHERE t.kb_id = ? AND t.layer = 'typed' AND t.invalidated_at IS NULL
    AND NOT EXISTS (SELECT 1 FROM errata_actions ea WHERE ea.fact_id = t.id)
 ) c
 ORDER BY (c.flag IS NULL), c.recorded_at, c.fact_id
@@ -114,22 +130,26 @@ ORDER BY (c.flag IS NULL), c.recorded_at, c.fact_id
 
 /// 这份文档产生的、活着的、还没看过的类型化事实，结构报了的在前
 pub async fn candidates(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
 ) -> AppResult<Vec<Candidate>> {
     Ok(sqlx::query_as(CANDIDATES_SQL)
         .bind(kb_id)
         .bind(document_id)
+        .bind(document_id)
+        .bind(document_id)
+        .bind(document_id)
+        .bind(kb_id)
         .fetch_all(pool)
         .await?)
 }
 
 /// 文档当前版本的正文，按分块顺序接起来
-pub async fn document_text(pool: &PgPool, document_id: Uuid) -> AppResult<String> {
+pub async fn document_text(pool: &MySqlPool, document_id: Uuid) -> AppResult<String> {
     let text: Option<String> = sqlx::query_scalar(
-        "SELECT string_agg(text, ' ' ORDER BY seq) FROM chunks
-          WHERE document_id = $1 AND superseded_at IS NULL",
+        "SELECT GROUP_CONCAT(text ORDER BY seq SEPARATOR ' ') FROM chunks
+          WHERE document_id = ? AND superseded_at IS NULL",
     )
     .bind(document_id)
     .fetch_one(pool)
@@ -140,10 +160,10 @@ pub async fn document_text(pool: &PgPool, document_id: Uuid) -> AppResult<String
 /// 该看的文档：还有活着的类型化行没看过的，以及抽完了却一次都没看过的（它可能一条类型化行
 /// 都没有——对齐没绑上——这时 agent 能做的只有加，而加正是第一次真跑里最值的那一半）。
 /// 最早摄入的在前
-pub async fn documents_due(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<Uuid>> {
+pub async fn documents_due(pool: &MySqlPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT d.id FROM documents d
-          WHERE d.kb_id = $1 AND d.deleted_at IS NULL
+          WHERE d.kb_id = ? AND d.deleted_at IS NULL
             AND (EXISTS (
               SELECT 1 FROM fact_evidence fe
                 JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
@@ -156,7 +176,7 @@ pub async fn documents_due(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<
               OR (d.graph_status = 'done'
                   AND NOT EXISTS (SELECT 1 FROM errata_runs r WHERE r.document_id = d.id)))
           ORDER BY d.created_at, d.id
-          LIMIT $2",
+          LIMIT ?",
     )
     .bind(kb_id)
     .bind(limit)
@@ -165,9 +185,9 @@ pub async fn documents_due(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<
 }
 
 /// 这份文档看过几次
-pub async fn runs_of(pool: &PgPool, document_id: Uuid) -> AppResult<i64> {
+pub async fn runs_of(pool: &MySqlPool, document_id: Uuid) -> AppResult<i64> {
     Ok(
-        sqlx::query_scalar("SELECT count(*) FROM errata_runs WHERE document_id = $1")
+        sqlx::query_scalar("SELECT count(*) FROM errata_runs WHERE document_id = ?")
             .bind(document_id)
             .fetch_one(pool)
             .await?,
@@ -176,7 +196,7 @@ pub async fn runs_of(pool: &PgPool, document_id: Uuid) -> AppResult<i64> {
 
 /// 一次复审开账
 pub async fn start_run(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
     flagged: i32,
@@ -184,7 +204,7 @@ pub async fn start_run(
 ) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO errata_runs (id, kb_id, document_id, flagged, sampled) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO errata_runs (id, kb_id, document_id, flagged, sampled) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -198,20 +218,17 @@ pub async fn start_run(
 
 /// 结账：问了几次、端点报了多少用量（没报就空着）
 pub async fn finish_run(
-    pool: &PgPool,
+    pool: &MySqlPool,
     run_id: Uuid,
     requests: i32,
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE errata_runs SET requests = $2, prompt_tokens = $3, completion_tokens = $4,
-                finished_at = now() WHERE id = $1",
+        "UPDATE errata_runs SET requests = ?, prompt_tokens = ?, completion_tokens = ?,
+                finished_at = now(6) WHERE id = ?",
     )
-    .bind(run_id)
-    .bind(requests)
-    .bind(prompt_tokens)
-    .bind(completion_tokens)
+    .bind(requests).bind(prompt_tokens).bind(completion_tokens).bind(run_id)
     .execute(pool)
     .await?;
     Ok(())
@@ -317,12 +334,12 @@ impl Target {
 
 /// 属性键在这个库里对应的行：id、是关系还是属性
 async fn property_by_key(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     key: &str,
 ) -> AppResult<Option<(Uuid, String)>> {
     Ok(
-        sqlx::query_as("SELECT id, kind FROM relation_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as("SELECT id, kind FROM relation_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(key.trim())
             .fetch_optional(pool)
@@ -333,10 +350,10 @@ async fn property_by_key(
 /// 属性值按声明的 datatype 和单位读，读法与物化侧一致：数字落成可比的数，日期落成
 /// 规则 3 的写法。勘误的 add/revise 原来把原文字符串直接存进值里，number 属性上
 /// `"86000"` 与物化出的 `86000.0` 成了两行，规则比较也读不到数。读不动的保持原样
-async fn normalize_value(pool: &PgPool, predicate_id: Uuid, value: Option<Value>) -> Option<Value> {
+async fn normalize_value(pool: &MySqlPool, predicate_id: Uuid, value: Option<Value>) -> Option<Value> {
     let Some(mut v) = value else { return None };
     let (datatype, unit): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT datatype, unit FROM relation_types WHERE id = $1")
+        sqlx::query_as("SELECT datatype, unit FROM relation_types WHERE id = ?")
             .bind(predicate_id)
             .fetch_optional(pool)
             .await
@@ -359,7 +376,7 @@ async fn normalize_value(pool: &PgPool, predicate_id: Uuid, value: Option<Value>
 /// 带名字事实的实体——文档说了一个新东西，勘误加事实不该因为抽取没把它当实体而作罢。不在文档
 /// 里的名字不建：那是 agent 编的
 async fn thing_named(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     name: &str,
     document_text: &str,
@@ -380,7 +397,7 @@ async fn thing_named(
 
 /// 宾语的文本按属性的种类解：关系要一样东西（见 `thing_named`），属性落成值
 async fn object_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind: &str,
     text: &str,
@@ -401,7 +418,7 @@ async fn object_of(
 
 /// 记一笔并（能的话）执行。keep 只记；撤、改、加先验引文，再过闸门，过了才动图。
 /// 没过验证的也记（refused）：这条事实算看过了，agent 的说法留着给人看，但不再问
-pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppResult<Recorded> {
+pub async fn record(pool: &MySqlPool, kb_id: Uuid, input: ActionInput<'_>) -> AppResult<Recorded> {
     let id = Uuid::now_v7();
     let action = input.proposed.action();
     let c = input.candidate;
@@ -444,14 +461,14 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
                     let kind = match kind {
                         Some(k) => k,
                         None => {
-                            sqlx::query_scalar("SELECT kind FROM relation_types WHERE id = $1")
+                            sqlx::query_scalar("SELECT kind FROM relation_types WHERE id = ?")
                                 .bind(predicate_id)
                                 .fetch_one(pool)
                                 .await?
                         }
                     };
                     let old: (Option<Uuid>, Option<Value>) =
-                        sqlx::query_as("SELECT object_id, object_value FROM facts WHERE id = $1")
+                        sqlx::query_as("SELECT object_id, object_value FROM facts WHERE id = ?")
                             .bind(c.fact_id)
                             .fetch_one(pool)
                             .await?;
@@ -587,7 +604,7 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
         "INSERT INTO errata_actions
              (id, kb_id, run_id, document_id, fact_id, statement_id, predicate_id, flag,
               action, reason, quote, proposed, status, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -619,9 +636,8 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
             )
             .await?;
             if new_fact_id.is_some() {
-                sqlx::query("UPDATE errata_actions SET new_fact_id = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(new_fact_id)
+                sqlx::query("UPDATE errata_actions SET new_fact_id = ? WHERE id = ?")
+                    .bind(new_fact_id).bind(id)
                     .execute(pool)
                     .await?;
             }
@@ -639,7 +655,7 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, input: ActionInput<'_>) -> AppRe
 /// 加是写一行，锚在文档的日期上。新行的证据是引文所在的分块。
 /// 已经不在的行（别处先撤了）不算错——要的结果已经在了
 async fn apply(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     action: &str,
     fact_id: Option<Uuid>,
@@ -652,7 +668,7 @@ async fn apply(
         let fact = fact_id.ok_or_else(|| AppError::Validation("no fact to retract".into()))?;
         validity_row = sqlx::query_as(
             "SELECT valid_from, valid_from_precision, valid_from_grade, valid_to, valid_to_precision,
-                    end_after_period, attested_from FROM facts WHERE id = $1",
+                    end_after_period, attested_from FROM facts WHERE id = ?",
         )
         .bind(fact)
         .fetch_optional(pool)
@@ -669,7 +685,7 @@ async fn apply(
         return Ok(None);
     }
     let doc_time: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT doc_time FROM documents WHERE id = $1")
+        sqlx::query_scalar("SELECT doc_time FROM documents WHERE id = ?")
             .bind(document_id)
             .fetch_optional(pool)
             .await?
@@ -703,30 +719,26 @@ async fn apply(
     .await?;
     // 证据：引文所在的分块；引文跨块时退到文档的第一块
     let placed = sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         SELECT $1, c.id, $3, c.document_id, c.doc_version FROM chunks c
-          WHERE c.document_id = $2 AND c.superseded_at IS NULL
-            AND position(lower($3) IN lower(c.text)) > 0
+        "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
+         SELECT ?, c.id, ?, c.document_id, c.doc_version FROM chunks c
+          WHERE c.document_id = ? AND c.superseded_at IS NULL
+            AND position(lower(?) IN lower(c.text)) > 0
           ORDER BY c.seq LIMIT 1
-         ON CONFLICT DO NOTHING",
+         ",
     )
-    .bind(new)
-    .bind(document_id)
-    .bind(quote.unwrap_or(""))
+    .bind(new).bind((quote.unwrap_or("")).clone()).bind(document_id).bind((quote.unwrap_or("")).clone())
     .execute(&mut *conn)
     .await?
     .rows_affected();
     if placed == 0 {
         sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-             SELECT $1, c.id, $3, c.document_id, c.doc_version FROM chunks c
-              WHERE c.document_id = $2 AND c.superseded_at IS NULL
+            "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
+             SELECT ?, c.id, ?, c.document_id, c.doc_version FROM chunks c
+              WHERE c.document_id = ? AND c.superseded_at IS NULL
               ORDER BY c.seq LIMIT 1
-             ON CONFLICT DO NOTHING",
+             ",
         )
-        .bind(new)
-        .bind(document_id)
-        .bind(quote.unwrap_or(""))
+        .bind(new).bind(quote.unwrap_or("")).bind(document_id)
         .execute(&mut *conn)
         .await?;
     }
@@ -736,10 +748,10 @@ async fn apply(
 /// 改是撤旧写新，新行接旧行的时间。旧行两端相等（一刻的事件，或 #966 之前写下的状态），
 /// 新行的属性又声明成状态时，接过来的那段任何时刻都不成立，`Validity::under` 不写它：
 /// 验证时就拒，执行时先查再撤——不会撤了旧行才发现新行写不进
-async fn empty_state_revision(pool: &PgPool, fact_id: Uuid, predicate_id: Uuid) -> AppResult<bool> {
+async fn empty_state_revision(pool: &MySqlPool, fact_id: Uuid, predicate_id: Uuid) -> AppResult<bool> {
     let point: Option<bool> = sqlx::query_scalar(
-        "SELECT valid_from IS NOT NULL AND valid_to IS NOT DISTINCT FROM valid_from
-           FROM facts WHERE id = $1",
+        "SELECT valid_from IS NOT NULL AND (valid_to <=> valid_from)
+           FROM facts WHERE id = ?",
     )
     .bind(fact_id)
     .fetch_optional(pool)
@@ -776,14 +788,14 @@ pub struct HeldItem {
     pub created_at: DateTime<Utc>,
 }
 
-pub async fn held(pool: &PgPool, kb_id: Uuid, limit: i64, offset: i64) -> AppResult<Vec<HeldItem>> {
+pub async fn held(pool: &MySqlPool, kb_id: Uuid, limit: i64, offset: i64) -> AppResult<Vec<HeldItem>> {
     Ok(sqlx::query_as(
         "SELECT ea.id, ea.document_id, d.filename AS document, ea.action, ea.flag, ea.fact_id,
                 ea.proposed, ea.reason, ea.quote, ea.detail, ea.created_at
            FROM errata_actions ea JOIN documents d ON d.id = ea.document_id
-          WHERE ea.kb_id = $1 AND ea.status = 'held'
+          WHERE ea.kb_id = ? AND ea.status = 'held'
           ORDER BY ea.created_at, ea.id
-          LIMIT $2 OFFSET $3",
+          LIMIT ? OFFSET ?",
     )
     .bind(kb_id)
     .bind(limit)
@@ -793,9 +805,9 @@ pub async fn held(pool: &PgPool, kb_id: Uuid, limit: i64, offset: i64) -> AppRes
 }
 
 /// 等人的几笔，最老的从什么时候起等
-pub async fn waiting(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, Option<DateTime<Utc>>)> {
+pub async fn waiting(pool: &MySqlPool, kb_id: Uuid) -> AppResult<(i64, Option<DateTime<Utc>>)> {
     Ok(sqlx::query_as(
-        "SELECT count(*), min(created_at) FROM errata_actions WHERE kb_id = $1 AND status = 'held'",
+        "SELECT count(*), min(created_at) FROM errata_actions WHERE kb_id = ? AND status = 'held'",
     )
     .bind(kb_id)
     .fetch_one(pool)
@@ -813,7 +825,7 @@ struct HeldRow {
 
 /// 人答留给人的一笔：批了就执行，否了就记 rejected。不是 held 的（已经答过、别的库的）回 false
 pub async fn decide_held(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     action_id: Uuid,
     approve: bool,
@@ -821,7 +833,7 @@ pub async fn decide_held(
 ) -> AppResult<bool> {
     let row: Option<HeldRow> = sqlx::query_as(
         "SELECT action, fact_id, document_id, proposed, quote FROM errata_actions
-          WHERE id = $1 AND kb_id = $2 AND status = 'held'",
+          WHERE id = ? AND kb_id = ? AND status = 'held'",
     )
     .bind(action_id)
     .bind(kb_id)
@@ -855,14 +867,10 @@ pub async fn decide_held(
         .await?;
     }
     sqlx::query(
-        "UPDATE errata_actions SET status = $3, new_fact_id = $4, decided_by = $5, decided_at = now()
-          WHERE id = $1 AND kb_id = $2 AND status = 'held'",
+        "UPDATE errata_actions SET status = ?, new_fact_id = ?, decided_by = ?, decided_at = now(6)
+          WHERE id = ? AND kb_id = ? AND status = 'held'",
     )
-    .bind(action_id)
-    .bind(kb_id)
-    .bind(if approve { "applied" } else { "rejected" })
-    .bind(new_fact_id)
-    .bind(actor)
+    .bind(if approve { "applied" } else { "rejected" }).bind(new_fact_id).bind(actor).bind(action_id).bind(kb_id)
     .execute(pool)
     .await?;
     Ok(true)

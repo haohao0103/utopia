@@ -6,7 +6,7 @@ use super::materialize_in_tx;
 use crate::phrase_bindings;
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -16,7 +16,7 @@ struct Fx {
     sig: phrase_bindings::PhraseSignature,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, company, property, statement) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -25,27 +25,27 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'period')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'period')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'period')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'period')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'period')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'period')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,'启明半导体')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,'启明半导体')")
         .bind(company)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind,datatype,unit) VALUES($1,$2,'revenue','营业收入','state','attribute','number','亿元')",
+        "INSERT INTO relation_types(id,kb_id,`key`,label,temporal,kind,datatype,unit) VALUES(?,?,'revenue','营业收入','state','attribute','number','亿元')",
     )
     .bind(property)
     .bind(kb)
@@ -55,13 +55,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     let year: DateTime<Utc> = "2023-01-01T00:00:00Z".parse()?;
     sqlx::query(
         "INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase,valid_from,valid_from_precision,valid_to,valid_to_precision)
-         VALUES($1,$2,$3,$4,'open','营业收入',$5,'year',$5,'year')",
+         VALUES(?,?,?,?,'open','营业收入',?,'year',?,'year')",
     )
-    .bind(statement)
-    .bind(kb)
-    .bind(company)
-    .bind(json!({ "value": "58亿元" }))
-    .bind(year)
+    .bind(statement).bind(kb).bind(company).bind(json!({ "value": "58亿元" })).bind((year).clone()).bind((year).clone())
     .execute(pool)
     .await?;
     let sig = phrase_bindings::signatures(pool, kb).await?.remove(0);
@@ -73,7 +69,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn bind(pool: &PgPool, f: &Fx, marks: Option<&str>) -> anyhow::Result<()> {
+async fn bind(pool: &MySqlPool, f: &Fx, marks: Option<&str>) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     phrase_bindings::decide_on(
         &mut tx,
@@ -107,10 +103,10 @@ type Row = (
     bool,
 );
 
-async fn typed(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Row>> {
+async fn typed(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT object_value, valid_from, valid_from_precision, valid_to, valid_to_precision, end_after_period
-           FROM facts WHERE kb_id=$1 AND layer='typed' AND invalidated_at IS NULL",
+           FROM facts WHERE kb_id=? AND layer='typed' AND invalidated_at IS NULL",
     )
     .bind(kb)
     .fetch_all(pool)
@@ -122,8 +118,8 @@ async fn a_single_date_that_marks_neither_end_names_its_period() -> anyhow::Resu
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let start: DateTime<Utc> = "2023-01-01T00:00:00Z".parse()?;
@@ -148,7 +144,7 @@ async fn a_single_date_that_marks_neither_end_names_its_period() -> anyhow::Resu
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(&pool)
         .await?;

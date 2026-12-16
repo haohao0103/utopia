@@ -20,14 +20,17 @@
 --
 -- 两层都是 M2M，各有各的主人。挂载不再能凭空发生：只能在授权过的集合里挑。
 CREATE TABLE data_source_grants (
-    data_source_id UUID NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
-    workspace_id   UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    granted_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    data_source_id BINARY(16) NOT NULL,
+    workspace_id BINARY(16) NOT NULL,
+    granted_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     -- 授权的人。**裸外键**，与 entity_merges.merged_by 那几处一致：
     -- 用户是软删除的，生产代码里没有 DELETE FROM users，所以归因保得住
-    granted_by     UUID REFERENCES users(id),
-    PRIMARY KEY (data_source_id, workspace_id)
-);
+    granted_by BINARY(16),
+    CONSTRAINT data_source_grants_pkey PRIMARY KEY (data_source_id, workspace_id),
+    CONSTRAINT data_source_grants_data_source_id_fkey FOREIGN KEY (data_source_id) REFERENCES data_sources (id) ON DELETE CASCADE,
+    CONSTRAINT data_source_grants_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE,
+    CONSTRAINT data_source_grants_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES users (id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 「这个工作区能用哪些源」是热路径（每次开数据映射页都问一次）；
 -- 主键已覆盖反向的「这个源给了谁」
@@ -37,8 +40,8 @@ CREATE INDEX data_source_grants_workspace_idx ON data_source_grants (workspace_i
 --
 -- **补的是既成事实，不是补一个宽松默认**：只授权给「确实已经挂载过它」的
 -- 那些工作区。没挂过的一个都不给——那正是这条迁移要关掉的门。
-INSERT INTO data_source_grants (data_source_id, workspace_id)
-SELECT DISTINCT kds.data_source_id, kb.workspace_id
-  FROM kb_data_sources kds
-  JOIN knowledge_bases kb ON kb.id = kds.kb_id
-ON CONFLICT DO NOTHING;
+-- [OB-TODO] INSERT INTO data_source_grants (data_source_id, workspace_id)
+-- [OB-TODO] SELECT DISTINCT kds.data_source_id, kb.workspace_id
+-- [OB-TODO]   FROM kb_data_sources kds
+-- [OB-TODO]   JOIN knowledge_bases kb ON kb.id = kds.kb_id
+-- [OB-TODO] ON CONFLICT DO NOTHING

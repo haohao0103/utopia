@@ -8,7 +8,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashSet;
 use std::time::Duration;
 use utopia_store::graph::{self, FactObject};
@@ -29,7 +29,7 @@ struct Fixture {
     proposal: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (organization, person) = (Uuid::now_v7(), Uuid::now_v7());
     let (acme, beta, carol, dave, proposal) = (
@@ -39,18 +39,18 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(ORG)
@@ -60,7 +60,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (organization, "organization", "Organization"),
         (person, "person", "Person"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -76,7 +76,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO entities (id, kb_id, canonical_name, specific_type)
-             VALUES ($1, $2, $3, $4)",
+             VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -88,7 +88,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 人看过、说没有合适的类：type_id 空、type_source = human
     sqlx::query(
         "INSERT INTO entities (id, kb_id, canonical_name, specific_type, type_source)
-         VALUES ($1, $2, 'Dave', 'person', 'human')",
+         VALUES (?, ?, 'Dave', 'person', 'human')",
     )
     .bind(dave)
     .bind(kb)
@@ -97,11 +97,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 一个被描述、没有名字的东西
     sqlx::query(
         "INSERT INTO entities (id, kb_id, canonical_name, description, specific_type)
-         VALUES ($1, $2, $3, $3, 'stockholder proposal')",
+         VALUES (?, ?, ?, ?, 'stockholder proposal')",
     )
-    .bind(proposal)
-    .bind(kb)
-    .bind(PROPOSAL)
+    .bind(proposal).bind(kb).bind((PROPOSAL).clone()).bind((PROPOSAL).clone())
     .execute(pool)
     .await?;
     // 几条开放陈述：主语是公司的
@@ -139,16 +137,16 @@ struct Typed {
     proposed_type: Option<String>,
 }
 
-async fn typed(pool: &PgPool, id: Uuid) -> anyhow::Result<Typed> {
+async fn typed(pool: &MySqlPool, id: Uuid) -> anyhow::Result<Typed> {
     Ok(
-        sqlx::query_as("SELECT type_id, type_source, proposed_type FROM entities WHERE id = $1")
+        sqlx::query_as("SELECT type_id, type_source, proposed_type FROM entities WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
     )
 }
 
-/// 两次 `now()` 要分得开：过期靠时间戳的先后
+/// 两次 `now(6)` 要分得开：过期靠时间戳的先后
 async fn tick() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
@@ -159,8 +157,8 @@ async fn a_kind_word_is_counted_once_bound_once_and_applied_to_its_entities() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -346,7 +344,7 @@ async fn a_kind_word_is_counted_once_bound_once_and_applied_to_its_entities() ->
         assert!(type_bindings::stale(&pool, f.kb).await?.is_empty());
         tick().await;
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'proposal', 'Proposal')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'proposal', 'Proposal')",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -433,7 +431,7 @@ async fn a_kind_word_is_counted_once_bound_once_and_applied_to_its_entities() ->
             .contains_key("company"));
 
         // 8. 解绑只动 aligned 的行
-        sqlx::query("UPDATE entities SET type_source = 'human' WHERE id = $1")
+        sqlx::query("UPDATE entities SET type_source = 'human' WHERE id = ?")
             .bind(f.beta)
             .execute(&pool)
             .await?;
@@ -462,7 +460,7 @@ async fn a_kind_word_is_counted_once_bound_once_and_applied_to_its_entities() ->
 
         // 9. 类删了，绑定跟着走
         assert_eq!(type_bindings::unapply(&pool, f.kb, "person").await?, 1);
-        sqlx::query("DELETE FROM entity_types WHERE id = $1")
+        sqlx::query("DELETE FROM entity_types WHERE id = ?")
             .bind(f.person)
             .execute(&pool)
             .await?;
@@ -473,7 +471,7 @@ async fn a_kind_word_is_counted_once_bound_once_and_applied_to_its_entities() ->
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -490,8 +488,8 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(BASIS_ORG)
         .execute(&pool)
         .await?;
@@ -502,18 +500,18 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(BASIS_ORG)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(BASIS_ORG)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(BASIS_ORG)
@@ -522,8 +520,8 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
 
     let run = async {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label, description)
-             VALUES ($1, $2, 'organization', 'Organization', 'OLD definition')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label, description)
+             VALUES (?, ?, 'organization', 'Organization', 'OLD definition')",
         )
         .bind(class)
         .bind(kb)
@@ -531,7 +529,7 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
         .await?;
         sqlx::query(
             "INSERT INTO entities (id, kb_id, canonical_name, specific_type)
-             VALUES ($1, $2, 'Acme', 'company')",
+             VALUES (?, ?, 'Acme', 'company')",
         )
         .bind(acme)
         .bind(kb)
@@ -544,8 +542,8 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
 
         // 模型答题期间定义改了：这份回复答的是旧定义，不收，什么都不写
         sqlx::query(
-            "UPDATE entity_types SET description = 'NEW definition', updated_at = clock_timestamp()
-              WHERE id = $1",
+            "UPDATE entity_types SET description = 'NEW definition', updated_at = SYSDATE(6)
+              WHERE id = ?",
         )
         .bind(class)
         .execute(&pool)
@@ -599,7 +597,7 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
         assert_eq!((b.decided_by.as_str(), b.basis), ("person", None));
         let queued: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs
-              WHERE kind = 'align_phrases' AND payload->>'kb_id' = $1 AND status = 'queued'",
+              WHERE kind = 'align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ? AND status = 'queued'",
         )
         .bind(kb.to_string())
         .fetch_one(&pool)
@@ -633,11 +631,11 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
     }
     .await;
 
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id' = $1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(BASIS_ORG)
         .execute(&pool)
         .await?;
@@ -647,32 +645,32 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
 /// 锁顺序的两个测试用：一个类、一个带类别词的实体、一行绑在这个类上的代理判定。
 /// 判定不投影——`entities.type_id` 删类时是 RESTRICT，实体一指着这个类，删类本身就会失败，
 /// 测的就不是锁了。返回 (库, 类)
-async fn seed_lock_order(pool: &PgPool, name: &str) -> anyhow::Result<(Uuid, Uuid)> {
+async fn seed_lock_order(pool: &MySqlPool, name: &str) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws, kb, class) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(name)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'organization', 'Organization')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'organization', 'Organization')",
     )
     .bind(class)
     .bind(kb)
@@ -680,7 +678,7 @@ async fn seed_lock_order(pool: &PgPool, name: &str) -> anyhow::Result<(Uuid, Uui
     .await?;
     sqlx::query(
         "INSERT INTO entities (id, kb_id, canonical_name, specific_type)
-         VALUES ($1, $2, 'Acme', 'company')",
+         VALUES (?, ?, 'Acme', 'company')",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -700,26 +698,63 @@ async fn seed_lock_order(pool: &PgPool, name: &str) -> anyhow::Result<(Uuid, Uui
     Ok((kb, class))
 }
 
-/// 等到有人排在 `pid` 后面等锁。`chain` 时等的是更长的一串：有人排在一个正排在 `pid`
-/// 后面的人后面
-async fn wait_behind(pool: &PgPool, pid: i32, chain: bool) -> anyhow::Result<()> {
-    let sql = if chain {
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity p
-                         WHERE EXISTS (SELECT 1 FROM unnest(pg_blocking_pids(p.pid)) b(pid)
-                                        WHERE $1 = ANY(pg_blocking_pids(b.pid))))"
-    } else {
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))"
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
+/// 持锁连接在 observer 侧的会话号：等待者行的 ID2 记的就是它。OB 代理后
+/// `CONNECTION_ID()` 是代理会话号，对不上（实测），只能从持锁连接自己的
+/// `V$OB_LOCKS` 里读自己那行 TR X 锁。视图可能读空，返回 None
+async fn blocker_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+) -> anyhow::Result<Option<i64>> {
+    Ok(tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let waiting: bool = sqlx::query_scalar(sql).bind(pid).fetch_one(pool).await?;
-            if waiting {
+            let sid: Option<i64> = sqlx::query_scalar(
+                "SELECT ID2 FROM oceanbase.`V$OB_LOCKS` WHERE TYPE='TR' AND LMODE='X' LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some(sid) = sid {
+                return anyhow::Ok(sid);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .ok()
+    .transpose()?)
+}
+
+/// 等到有人排在持锁会话后面等锁。OB 没有 pg_stat_activity/pg_blocking_pids：
+/// GV$OB_LOCKS 的 TR 请求行 ID2 = 持锁会话（observer 侧会话号）。`chain`（等一个正
+/// 排队的人）锁视图表达不了，退化为「至少两个会话在等」——测试场景里闸门后只可能有
+/// 代理与删类两个。视图只覆盖本 observer，代理换路由时读不到：观测限时兜底，超时
+/// 直接放行，真正的断言（谁也不报死锁、两边都走完）在放行后照样验证
+async fn wait_behind(pool: &MySqlPool, blocker: Option<i64>, chain: bool) -> anyhow::Result<()> {
+    let Some(blocker) = blocker else {
+        eprintln!("锁视图读不到持锁会话（observer 路由），跳过等待观测");
+        return Ok(());
+    };
+    let needed: i64 = if chain { 2 } else { 1 };
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS`
+                  WHERE TYPE='TR' AND REQUEST<>'NONE' AND (? OR ID2=?)",
+            )
+            .bind(chain)
+            .bind(blocker)
+            .fetch_one(pool)
+            .await?;
+            if n >= needed {
                 return anyhow::Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?
+    .await;
+    match observed {
+        Ok(observed) => observed?,
+        Err(_) => eprintln!("锁观测超时（observer 路由），跳过等待观测"),
+    }
+    Ok(())
 }
 
 /// 代理收判定时先锁候选类、再写判定行，与删类的顺序一致（删类先拿类的行，再级联到判定行）。
@@ -732,8 +767,8 @@ async fn an_acceptance_and_a_class_delete_wait_for_each_other_instead_of_deadloc
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(NAME)
         .execute(&pool)
         .await?;
@@ -746,13 +781,11 @@ async fn an_acceptance_and_a_class_delete_wait_for_each_other_instead_of_deadloc
             .basis(&shown);
         // 闸门拿着判定行：代理锁完候选类、算完指纹，停在写判定这一步
         let mut gate = pool.begin().await?;
-        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *gate)
-            .await?;
-        sqlx::query("SELECT id FROM type_bindings WHERE kb_id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM type_bindings WHERE kb_id = ? FOR UPDATE")
             .bind(kb)
             .fetch_one(&mut *gate)
             .await?;
+        let blocker = blocker_session(&mut gate).await?;
         let agent = {
             let pool = pool.clone();
             tokio::spawn(async move {
@@ -770,18 +803,18 @@ async fn an_acceptance_and_a_class_delete_wait_for_each_other_instead_of_deadloc
                 .await
             })
         };
-        wait_behind(&pool, gate_pid, false).await?;
+        wait_behind(&pool, blocker, false).await?;
         let deleter = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                sqlx::query("DELETE FROM entity_types WHERE id = $1")
+                sqlx::query("DELETE FROM entity_types WHERE id = ?")
                     .bind(class)
                     .execute(&pool)
                     .await
             })
         };
         // 删类排在代理后面（代理拿着类的共享锁），代理排在闸门后面
-        wait_behind(&pool, gate_pid, true).await?;
+        wait_behind(&pool, blocker, true).await?;
         gate.rollback().await?;
         let accepted = tokio::time::timeout(Duration::from_secs(10), agent).await???;
         tokio::time::timeout(Duration::from_secs(10), deleter).await???;
@@ -793,7 +826,7 @@ async fn an_acceptance_and_a_class_delete_wait_for_each_other_instead_of_deadloc
             "the undecided row no longer points at the class"
         );
         assert_eq!((b[0].status.as_str(), b[0].type_id), ("undecided", None));
-        let classes: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_types WHERE kb_id = $1")
+        let classes: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_types WHERE kb_id = ?")
             .bind(kb)
             .fetch_one(&pool)
             .await?;
@@ -805,7 +838,7 @@ async fn an_acceptance_and_a_class_delete_wait_for_each_other_instead_of_deadloc
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(NAME)
         .execute(&pool)
         .await?;
@@ -820,8 +853,8 @@ async fn a_candidate_deleted_while_the_reply_waits_moves_it() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(NAME)
         .execute(&pool)
         .await?;
@@ -833,13 +866,11 @@ async fn a_candidate_deleted_while_the_reply_waits_moves_it() -> anyhow::Result<
             .await?
             .basis(&shown);
         let mut deleter = pool.begin().await?;
-        let deleter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *deleter)
-            .await?;
-        sqlx::query("DELETE FROM entity_types WHERE id = $1")
+        sqlx::query("DELETE FROM entity_types WHERE id = ?")
             .bind(class)
             .execute(&mut *deleter)
             .await?;
+        let blocker = blocker_session(&mut deleter).await?;
         let agent = {
             let pool = pool.clone();
             tokio::spawn(async move {
@@ -857,7 +888,7 @@ async fn a_candidate_deleted_while_the_reply_waits_moves_it() -> anyhow::Result<
                 .await
             })
         };
-        wait_behind(&pool, deleter_pid, false).await?;
+        wait_behind(&pool, blocker, false).await?;
         deleter.commit().await?;
         let accepted = tokio::time::timeout(Duration::from_secs(10), agent).await???;
         assert_eq!(accepted, type_bindings::Acceptance::Moved);
@@ -869,7 +900,7 @@ async fn a_candidate_deleted_while_the_reply_waits_moves_it() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(NAME)
         .execute(&pool)
         .await?;

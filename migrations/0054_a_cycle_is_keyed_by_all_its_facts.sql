@@ -14,16 +14,15 @@
 -- 很早记下的环行可能没有 path（path 列是后加的）。首尾两条在 0052 之后是唯一的，
 -- 补成它们，免得几行空 path 在新索引上撞在一起
 UPDATE axiom_violations
-   SET path = ARRAY[left_fact, right_fact]
- WHERE kind = 'cycle' AND cardinality(path) = 0;
+   SET path = JSON_ARRAY(left_fact, right_fact)
+ WHERE kind = 'cycle' AND JSON_LENGTH(path) = 0;
 
-ALTER TABLE axiom_violations
-    DROP CONSTRAINT axiom_violations_kb_id_kind_left_fact_right_fact_key;
+ALTER TABLE axiom_violations DROP INDEX axiom_violations_kb_id_kind_left_fact_right_fact_key;
 
-CREATE UNIQUE INDEX axiom_violations_pair_key
-    ON axiom_violations (kb_id, kind, left_fact, right_fact)
-    WHERE kind <> 'cycle';
+ALTER TABLE axiom_violations ADD COLUMN live_axiom_violations_pair_key TINYINT AS (IF(kind <> 'cycle', 1, NULL)) STORED;
 
-CREATE UNIQUE INDEX axiom_violations_cycle_key
-    ON axiom_violations (kb_id, path)
-    WHERE kind = 'cycle';
+CREATE UNIQUE INDEX axiom_violations_pair_key ON axiom_violations (kb_id, kind, left_fact, right_fact, live_axiom_violations_pair_key);
+
+ALTER TABLE axiom_violations ADD COLUMN live_axiom_violations_cycle_key TINYINT AS (IF(kind = 'cycle', 1, NULL)) STORED;
+
+CREATE UNIQUE INDEX axiom_violations_cycle_key ON axiom_violations (kb_id, (CAST(path AS CHAR(512))), live_axiom_violations_cycle_key);

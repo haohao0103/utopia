@@ -16,14 +16,14 @@
 //! 测试默认并发。行锁本来就挡得住读脏，但一个测试改、另一个删（事务内）的交错
 //! 没有必要存在——串起来什么都不用赌（#248 报告者提的）。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 
 #[tokio::test]
 async fn the_backstop_can_be_raised() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     every_value_rust_accepts_the_database_accepts_too(&pool).await?;
     the_two_defaults_say_the_same_number(&pool).await
 }
@@ -31,7 +31,7 @@ async fn the_backstop_can_be_raised() -> anyhow::Result<()> {
 /// Rust 放行的值，数据库必须也放行。
 ///
 /// 逐个试边界而不是只试一个：漂移可能出在任何一档上，而这几次查询很便宜。
-async fn every_value_rust_accepts_the_database_accepts_too(pool: &PgPool) -> anyhow::Result<()> {
+async fn every_value_rust_accepts_the_database_accepts_too(pool: &MySqlPool) -> anyhow::Result<()> {
     let before = utopia_store::access::worker_concurrency(pool).await?;
 
     let run = async {
@@ -66,7 +66,7 @@ async fn every_value_rust_accepts_the_database_accepts_too(pool: &PgPool) -> any
 ///
 /// 两处分开写（一处 SQL、一处 Rust），改一处不会带上另一处。不一致的后果很隐蔽：
 /// 有行的库跑一个数、空表的库跑另一个数，而两者都不报错。
-async fn the_two_defaults_say_the_same_number(pool: &PgPool) -> anyhow::Result<()> {
+async fn the_two_defaults_say_the_same_number(pool: &MySqlPool) -> anyhow::Result<()> {
     // 列的缺省：直接问 information_schema，不猜
     let column_default: Option<String> = sqlx::query_scalar(
         "SELECT column_default FROM information_schema.columns

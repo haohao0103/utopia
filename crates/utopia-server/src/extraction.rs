@@ -9,7 +9,7 @@
 
 use crate::llm_util;
 use crate::state::AppState;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use std::time::Duration;
 use utopia_core::models::Proposer;
@@ -201,7 +201,7 @@ pub async fn extract_document(
 /// separately in one response cannot collapse before their fact refs are bound.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_uncached(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     type_id: Option<Uuid>,
     name: &str,
@@ -248,7 +248,7 @@ async fn resolve_uncached(
 }
 
 async fn create_namesake_reviews(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     others: &[Uuid],
@@ -272,7 +272,7 @@ async fn create_namesake_reviews(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_handle(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     type_id: Option<Uuid>,
     name: &str,
@@ -483,21 +483,21 @@ mod tests {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(());
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
         let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'handle-runtime-test')")
+        sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'handle-runtime-test')")
             .bind(org)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'handle-runtime-test')",
+            "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'handle-runtime-test')",
         )
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'handle-runtime-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'handle-runtime-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -505,7 +505,7 @@ mod tests {
         .await?;
         let person = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
         )
         .bind(person)
         .bind(kb)
@@ -559,14 +559,14 @@ mod tests {
             let (finance, platform) = (Uuid::now_v7(), Uuid::now_v7());
             let works_at = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'works_at', 'works at')",
+                "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'works_at', 'works at')",
             )
             .bind(works_at)
             .bind(kb)
             .execute(&pool)
             .await?;
             for (id, name) in [(finance, "Finance"), (platform, "Platform Engineering")] {
-                sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+                sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, ?)")
                     .bind(id)
                     .bind(kb)
                     .bind(name)
@@ -589,7 +589,7 @@ mod tests {
             let pairs: Vec<(Uuid, Uuid)> = sqlx::query_as(
                 // 只看边：实体身上还有名字事实（0041），那些没有宾语实体
                 "SELECT subject_id, object_id FROM facts
-                  WHERE kb_id = $1 AND object_id IS NOT NULL ORDER BY subject_id",
+                  WHERE kb_id = ? AND object_id IS NOT NULL ORDER BY subject_id",
             )
             .bind(kb)
             .fetch_all(&pool)
@@ -600,9 +600,9 @@ mod tests {
             assert!(!pairs.contains(&(b, finance)));
             utopia_store::resolution::refresh_disambiguators(&pool, kb, "Zhang Wei").await?;
             let labels: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-                "SELECT id, disambiguator FROM entities WHERE id = ANY($1) ORDER BY id",
+                "SELECT id, disambiguator FROM entities WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) ORDER BY id",
             )
-            .bind(vec![a, b])
+            .bind(utopia_store::json_array(&vec![a, b]))
             .fetch_all(&pool)
             .await?;
             assert!(labels.contains(&(a, Some("Finance".to_string()))));
@@ -671,7 +671,7 @@ mod tests {
             .await?;
             let c_objects: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT object_id FROM facts
-                  WHERE kb_id = $1 AND subject_id = $2 AND object_id IS NOT NULL ORDER BY object_id",
+                  WHERE kb_id = ? AND subject_id = ? AND object_id IS NOT NULL ORDER BY object_id",
             )
             .bind(kb)
             .bind(c)
@@ -700,7 +700,7 @@ mod tests {
         }
         .await;
 
-        let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(org)
             .execute(&pool)
             .await;
@@ -717,21 +717,21 @@ mod tests {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(());
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
         let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'profile-tie-test')")
+        sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'profile-tie-test')")
             .bind(org)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'profile-tie-test')",
+            "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'profile-tie-test')",
         )
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'profile-tie-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'profile-tie-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -739,7 +739,7 @@ mod tests {
         .await?;
         let person = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
         )
         .bind(person)
         .bind(kb)
@@ -753,17 +753,18 @@ mod tests {
                 sqlx::query(
                     "INSERT INTO entities
                         (id, kb_id, type_id, canonical_name, profile_embedding, profile_n)
-                     VALUES ($1, $2, $3, 'Zhang Wei', '[1,0,0]'::vector, 1)",
+                     VALUES (?, ?, ?, 'Zhang Wei', ?, 1)",
                 )
                 .bind(id)
                 .bind(kb)
                 .bind(person)
+                .bind(utopia_store::test_db::unit_vector(0))
                 .execute(&pool)
                 .await?;
             }
 
             // 与两人画像都一致的上下文：打出的余弦相同 → 分不开
-            let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+            let ctx: Vec<f32> = utopia_store::test_db::unit_vec(0);
             let mut response_claims = HashMap::new();
             let mut document_claims = HashMap::new();
             let mut bare_cache = HashMap::new();
@@ -815,7 +816,7 @@ mod tests {
         }
         .await;
 
-        let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(org)
             .execute(&pool)
             .await;

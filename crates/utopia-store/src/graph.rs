@@ -1,13 +1,14 @@
 //! 图谱仓储：本体、实体消解（P2 第一刀：同 KB 同类型同名合一）、事实账本、图查询。
 
-use sqlx::PgPool;
+use chrono::{DateTime, Utc};
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use utopia_core::models::{
     ChunkFactView, EntityFact, EntityHistoryEvent, EntityType, EvidenceView, FactQualifier,
     FactReviewItem, GraphChange, GraphEdge, GraphNode, RelationType, StatementQualifier,
 };
-use utopia_core::{AppError, AppResult};
+use utopia_core::{AppError, AppResult, Vector};
 use uuid::Uuid;
 
 /// 同断言已有事实的行投影：(id, valid_from, valid_to)。
@@ -35,7 +36,7 @@ type FactSpanRow = (
 
 /// 库里全部类。执行器取泛型：类别词对齐要在调模型之前的同一个快照事务里读它（#795）。
 pub async fn entity_types<'e>(
-    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    pool: impl sqlx::Executor<'e, Database = sqlx::MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<EntityType>> {
     Ok(
@@ -44,11 +45,12 @@ pub async fn entity_types<'e>(
         // 第一个请求才报 no column found
         sqlx::query_as(
             "SELECT t.*,
-                    ARRAY(SELECT p.parent_id FROM entity_type_parents p
-                          WHERE p.child_id = t.id) AS parents,
+                    COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(p.parent_id))
+                                FROM entity_type_parents p
+                               WHERE p.child_id = t.id), JSON_ARRAY()) AS parents,
                     (SELECT p.parent_id FROM entity_type_parents p
                       WHERE p.child_id = t.id AND p.is_primary) AS primary_parent
-             FROM entity_types t WHERE t.kb_id = $1 ORDER BY t.created_at",
+             FROM entity_types t WHERE t.kb_id = ? ORDER BY t.created_at",
         )
         .bind(kb_id)
         .fetch_all(pool)
@@ -56,18 +58,21 @@ pub async fn entity_types<'e>(
     )
 }
 
-pub async fn relation_types(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<RelationType>> {
+pub async fn relation_types(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<RelationType>> {
     // 不用 SELECT *：domain/range 在关联表里，`*` 取不到，
     // 而且 sqlx 要到运行时才会说 "no column found" —— 编译器看不见 SQL 字符串
     Ok(sqlx::query_as(
         "SELECT r.*,
-                ARRAY(SELECT d.entity_type_id FROM relation_type_domains d
-                      WHERE d.relation_type_id = r.id) AS domains,
-                ARRAY(SELECT g.entity_type_id FROM relation_type_ranges g
-                      WHERE g.relation_type_id = r.id) AS ranges,
-                ARRAY(SELECT q.qualifier_type_id FROM relation_type_qualifiers q
-                      WHERE q.relation_type_id = r.id) AS qualifiers
-         FROM relation_types r WHERE r.kb_id = $1 ORDER BY r.created_at",
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(d.entity_type_id))
+                            FROM relation_type_domains d
+                           WHERE d.relation_type_id = r.id), JSON_ARRAY()) AS domains,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(g.entity_type_id))
+                            FROM relation_type_ranges g
+                           WHERE g.relation_type_id = r.id), JSON_ARRAY()) AS ranges,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(q.qualifier_type_id))
+                            FROM relation_type_qualifiers q
+                           WHERE q.relation_type_id = r.id), JSON_ARRAY()) AS qualifiers
+         FROM relation_types r WHERE r.kb_id = ? ORDER BY r.created_at",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -123,13 +128,13 @@ fn qualifier_values_agree(a: &serde_json::Value, b: &serde_json::Value) -> bool 
 }
 
 pub async fn upsert_fact_qualifier(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     qualifier_type_id: Uuid,
     value: &serde_json::Value,
 ) -> AppResult<QualifierWrite> {
     let existing: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT value FROM fact_qualifiers WHERE fact_id = $1 AND qualifier_type_id = $2",
+        "SELECT value FROM fact_qualifiers WHERE fact_id = ? AND qualifier_type_id = ?",
     )
     .bind(fact_id)
     .bind(qualifier_type_id)
@@ -140,8 +145,8 @@ pub async fn upsert_fact_qualifier(
         Some(_) => Ok(QualifierWrite::Conflict),
         None => {
             sqlx::query(
-                "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, value)
-                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                "INSERT IGNORE INTO fact_qualifiers (fact_id, qualifier_type_id, value)
+                 VALUES (?, ?, ?) ",
             )
             .bind(fact_id)
             .bind(qualifier_type_id)
@@ -167,7 +172,7 @@ struct QualifierRow {
 
 /// 一批事实各自带的属性，按事实 id 取回。读边的两条路（面板、画布）加载完行后都过这里
 pub async fn fact_qualifiers_for(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, Vec<FactQualifier>>> {
     let mut out: HashMap<Uuid, Vec<FactQualifier>> = HashMap::new();
@@ -180,10 +185,10 @@ pub async fn fact_qualifiers_for(
              FROM fact_qualifiers q
              JOIN relation_types r ON r.id = q.qualifier_type_id
              LEFT JOIN entities e ON e.id = q.entity_id
-             WHERE q.fact_id = ANY($1)
+             WHERE q.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
              ORDER BY q.fact_id, r.key",
     )
-    .bind(fact_ids)
+    .bind(crate::json_array(&fact_ids))
     .fetch_all(pool)
     .await?;
     for r in rows {
@@ -202,7 +207,7 @@ pub async fn fact_qualifiers_for(
 /// 往一条开放陈述上写一个按角色词记的属性，记在说它的那一块上（0070 决定 1）。
 /// 同一块再说一次不写新行；另一块说的另记一行，旧行不动。值与实体必须恰好给一个
 pub async fn add_statement_qualifier(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     chunk_id: Uuid,
     role: &str,
@@ -223,8 +228,8 @@ pub async fn add_statement_qualifier(
         ));
     }
     sqlx::query(
-        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (fact_id, role, chunk_id) DO NOTHING",
+        "INSERT IGNORE INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+         VALUES (?, ?, ?, ?, ?) ",
     )
     .bind(fact_id)
     .bind(role)
@@ -239,7 +244,7 @@ pub async fn add_statement_qualifier(
 /// 一批开放陈述各自的角色词属性，按事实 id 取回；实体那一格连上显示名。
 /// 只取 `as_of` 时刻说话的行（0070 决定 2、3）；同一个值记在几块上返回一次，带上那几块
 pub async fn statement_qualifiers_for(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_ids: &[Uuid],
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<HashMap<Uuid, Vec<StatementQualifier>>> {
@@ -254,30 +259,34 @@ pub async fn statement_qualifiers_for(
         value: Option<serde_json::Value>,
         entity_id: Option<Uuid>,
         entity_name: Option<String>,
+        /// `array_agg` 吃不下 binary(16)（OB 1235），先 `BIN_TO_UUID` 成 VARCHAR 再聚。
+        /// 聚合出来的是 **JSON 列**（不是文本），所以得按 JSON 解：`String` 会报
+        /// 「Rust type String (as SQL type VARCHAR) is not compatible with SQL type JSON」
+        #[sqlx(json)]
         chunk_ids: Vec<Uuid>,
     }
-    let as_of_param = as_of.map(|_| 2);
     let sql = format!(
         "WITH rw_f AS (SELECT rw_ee.fact_id, {ends} FROM {evidence}
-                        WHERE rw_ee.fact_id = ANY($1) GROUP BY rw_ee.fact_id)
+                        WHERE rw_ee.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                        GROUP BY rw_ee.fact_id)
          SELECT q.fact_id, q.role, q.value, q.entity_id, e.canonical_name AS entity_name,
-                array_agg(q.chunk_id ORDER BY q.chunk_id) AS chunk_ids
+                JSON_ARRAYAGG(BIN_TO_UUID(q.chunk_id)) AS chunk_ids
          FROM statement_qualifiers q
          LEFT JOIN rw_f ON rw_f.fact_id = q.fact_id
          JOIN chunks rw_c ON rw_c.id = q.chunk_id
          JOIN documents rw_d ON rw_d.id = rw_c.document_id
          LEFT JOIN entities e ON e.id = q.entity_id
-         WHERE q.fact_id = ANY($1) AND {speaks}
+         WHERE q.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+           AND {speaks}
          GROUP BY q.fact_id, q.role, q.value, q.entity_id, e.canonical_name
-         ORDER BY q.fact_id, q.role, chunk_ids",
-        ends = crate::record_axis::role_word_fact_ends(as_of_param),
+         ORDER BY q.fact_id, q.role",
+        ends = crate::record_axis::role_word_fact_ends(as_of),
         evidence = crate::record_axis::ROLE_WORD_EVIDENCE,
-        speaks = crate::record_axis::role_word_speaks_given("rw_c", "rw_d", "rw_f", as_of_param),
+        speaks = crate::record_axis::role_word_speaks_given("rw_c", "rw_d", "rw_f", as_of),
     );
-    let mut query = sqlx::query_as::<_, Row>(&sql).bind(fact_ids);
-    if let Some(at) = as_of {
-        query = query.bind(at);
-    }
+    let query = sqlx::query_as::<_, Row>(&sql)
+        .bind(crate::json_array(fact_ids))
+        .bind(crate::json_array(fact_ids));
     for r in query.fetch_all(pool).await? {
         out.entry(r.fact_id).or_default().push(StatementQualifier {
             role: r.role,
@@ -292,7 +301,7 @@ pub async fn statement_qualifiers_for(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     subject_id: Uuid,
     // None = 本体里没有对应的关系。原意不丢——它在证据的 proposed_predicate 里，
@@ -442,13 +451,13 @@ impl Temporal {
 /// 谓词的时间语义。没有谓词（0010）按状态——三者里唯一不丢信息的那个，与导入本体时
 /// 的判断一致
 pub async fn predicate_temporal<'e>(
-    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    pool: impl sqlx::Executor<'e, Database = sqlx::MySql>,
     predicate_id: Option<Uuid>,
 ) -> AppResult<Temporal> {
     let Some(id) = predicate_id else {
         return Ok(Temporal::State);
     };
-    let t: Option<String> = sqlx::query_scalar("SELECT temporal FROM relation_types WHERE id = $1")
+    let t: Option<String> = sqlx::query_scalar("SELECT temporal FROM relation_types WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -584,7 +593,7 @@ pub fn empty_state_span() -> AppError {
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_fact_inner(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     subject_id: Uuid,
     // None = 本体里没有对应的关系。原意不丢——它在证据的 proposed_predicate 里，
@@ -610,7 +619,7 @@ async fn insert_fact_inner(
 /// The same insertion semantics on a caller-owned connection/transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_fact_on(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut sqlx::MySqlConnection,
     kb_id: Uuid,
     subject_id: Uuid,
     // None = 本体里没有对应的关系。原意不丢——它在证据的 proposed_predicate 里，
@@ -634,12 +643,15 @@ pub(crate) async fn insert_fact_on(
     let same_sql = match object {
         FactObject::Entity(_) => {
             "SELECT id, valid_from, valid_to, valid_to_precision FROM facts
-             WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND object_id = $4
+             WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND object_id = ?
                AND invalidated_at IS NULL"
         }
         FactObject::Value(_) => {
+            // 绑定值必须 `CAST(? AS JSON)`：OB 把 JSON 列与字符串比较按**文本**比，列里存的
+            // 是规范化过的 `{"value": "desk"}`（冒号后带空格），绑定的是 `{"value":"desk"}`，
+            // 于是「同断言」永远查不中，每次观察都另立一行。两边都转成 JSON 才是值比较
             "SELECT id, valid_from, valid_to, valid_to_precision FROM facts
-             WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND object_value = $4
+             WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND object_value = CAST(? AS JSON)
                AND object_id IS NULL AND invalidated_at IS NULL"
         }
     };
@@ -900,16 +912,16 @@ pub(crate) async fn insert_fact_on(
                                 valid_from, valid_from_precision,
                                 valid_to, valid_to_precision, confidence,
                                 attested_from, attested_to, valid_from_grade, end_after_period)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now()),
-                     CASE WHEN $9::text = 'unknown' THEN COALESCE($11, now()) END, $12, $13)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, now(6)),
+                     CASE WHEN ? = 'unknown' THEN COALESCE(?, now(6)) END, ?, ?)"
         }
         FactObject::Value(_) => {
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value,
                                 valid_from, valid_from_precision,
                                 valid_to, valid_to_precision, confidence,
                                 attested_from, attested_to, valid_from_grade, end_after_period)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now()),
-                     CASE WHEN $9::text = 'unknown' THEN COALESCE($11, now()) END, $12, $13)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, now(6)),
+                     CASE WHEN ? = 'unknown' THEN COALESCE(?, now(6)) END, ?, ?)"
         }
     };
     let mut ins = sqlx::query(insert_sql)
@@ -927,6 +939,9 @@ pub(crate) async fn insert_fact_on(
         .bind(validity.to_precision)
         .bind(confidence)
         .bind(validity.attested_at)
+        // $9 / $11 在 PG 里各复用一次，位置占位符要按位置各绑一次
+        .bind(validity.to_precision)
+        .bind(validity.attested_at)
         .bind(validity.from_grade)
         .bind(validity.end_after_period)
         .execute(&mut *conn)
@@ -934,23 +949,22 @@ pub(crate) async fn insert_fact_on(
 
     // 时间精化：裸行（无时无终的同断言）被本次带时间的观察取代——作废+链上，证据随行
     if let Some(old_id) = refine_target {
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(old_id)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("UPDATE facts SET supersedes = $2 WHERE id = $1")
-            .bind(id)
-            .bind(old_id)
+        sqlx::query("UPDATE facts SET supersedes = ? WHERE id = ?")
+            .bind(old_id).bind(id)
             .execute(&mut *conn)
             .await?;
         sqlx::query(
             // 表层谓词随证据一起搬：精化的是时间，不是原文说了什么。引文的偏移一起搬
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
+            "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
                                         quote_start, quote_end)
-             SELECT $1, chunk_id, quote, proposed_predicate, document_id, doc_version,
+             SELECT ?, chunk_id, quote, proposed_predicate, document_id, doc_version,
                     quote_start, quote_end
-             FROM fact_evidence WHERE fact_id = $2
-             ON CONFLICT DO NOTHING",
+             FROM fact_evidence WHERE fact_id = ?
+             ",
         )
         .bind(id)
         .bind(old_id)
@@ -958,10 +972,10 @@ pub(crate) async fn insert_fact_on(
         .await?;
         // 边上的属性也随行（0037）：裸行上已有的金额、职务不因为精化了时间而丢
         sqlx::query(
-            "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, value, entity_id)
-             SELECT $1, qualifier_type_id, value, entity_id
-             FROM fact_qualifiers WHERE fact_id = $2
-             ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO fact_qualifiers (fact_id, qualifier_type_id, value, entity_id)
+             SELECT ?, qualifier_type_id, value, entity_id
+             FROM fact_qualifiers WHERE fact_id = ?
+             ",
         )
         .bind(id)
         .bind(old_id)
@@ -979,7 +993,7 @@ pub(crate) async fn insert_fact_on(
 /// 说它成立的观察只挪起点锚。从前两个一起挪，一条晚到的、日期更早的「成立」并进一行
 /// 「结束了，不知哪天」，终点锚就挪到了它自己身上，区间缩成空的（#875 的回放）
 async fn attest_earlier<'e>(
-    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    pool: impl sqlx::Executor<'e, Database = sqlx::MySql>,
     fact_id: Uuid,
     at: Option<chrono::DateTime<chrono::Utc>>,
     ended: bool,
@@ -987,16 +1001,17 @@ async fn attest_earlier<'e>(
     if let Some(at) = at {
         // attested_to 只在结束未知的行上有，NULL 的留 NULL
         sqlx::query(
-            // LEAST 会跳过 NULL——开放行的 attested_to 是 NULL，直接 least 会给它凭空长出一个
-            // 终点锚，撞上 CHECK。NULL 的留 NULL
-            "UPDATE facts SET attested_from = least(attested_from, $2),
-                              attested_to = CASE WHEN attested_to IS NULL OR NOT $3 THEN attested_to
-                                                 ELSE least(attested_to, $2) END
-              WHERE id = $1",
+            // 这里不用 `least(...)`：PG 的 least 跳过 NULL，OB 的 least 任一参数为 NULL 就整个
+            // 返回 NULL——首次被观察到（attested_from 还是 NULL）的行会被悄悄写回 NULL，锚点
+            // 永远落不上。所以写成显式的「原来没有、或新的更早，就换成新的」
+            "UPDATE facts SET attested_from = CASE WHEN attested_from IS NULL OR attested_from > ? THEN ?
+                                                   ELSE attested_from END,
+                              attested_to = CASE WHEN attested_to IS NULL OR NOT ? THEN attested_to
+                                                 WHEN attested_to > ? THEN ?
+                                                 ELSE attested_to END
+              WHERE id = ?",
         )
-        .bind(fact_id)
-        .bind(at)
-        .bind(ended)
+        .bind(at).bind(at).bind(ended).bind(at).bind(at).bind(fact_id)
         .execute(pool)
         .await?;
     }
@@ -1009,21 +1024,19 @@ async fn attest_earlier<'e>(
 /// 名字跟着日期走——日期没动，名字也不动。物化出来的、规则算出来的类型化行自己没有出处，
 /// 跟着陈述走（`materialize::sync_typed_attestation`，调用方在写完一篇文档的陈述之后叫一次）
 pub async fn attest_statement(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     at: chrono::DateTime<chrono::Utc>,
     by: &str,
 ) -> AppResult<bool> {
     let moved = sqlx::query(
         "UPDATE facts
-            SET attested_from = $2, attested_by = $3
-          WHERE id = $1 AND layer = 'open' AND invalidated_at IS NULL
-            AND (attested_from IS NULL OR attested_from > $2
-                 OR (attested_from = $2 AND attested_by IS DISTINCT FROM $3))",
+            SET attested_from = ?, attested_by = ?
+          WHERE id = ? AND layer = 'open' AND invalidated_at IS NULL
+            AND (attested_from IS NULL OR attested_from > ?
+                 OR (attested_from = ? AND NOT (attested_by <=> ?)))",
     )
-    .bind(fact_id)
-    .bind(at)
-    .bind(by)
+    .bind((at).clone()).bind((by).clone()).bind(fact_id).bind((at).clone()).bind((at).clone()).bind((by).clone())
     .execute(pool)
     .await?;
     Ok(moved.rows_affected() > 0)
@@ -1035,21 +1048,18 @@ pub async fn attest_statement(
 /// 所在的文档删了、删除撤销了，事实的见证要照还在的证据重算（`documents::reattest_tx`），
 /// 靠的就是这里记下的每一条
 pub async fn witness_evidence(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     chunk_id: Uuid,
     witness: Option<(chrono::DateTime<chrono::Utc>, &str)>,
 ) -> AppResult<()> {
     let (at, by) = witness.unzip();
     sqlx::query(
-        "UPDATE fact_evidence SET attested_at = $3, attested_by = $4
-          WHERE fact_id = $1 AND chunk_id = $2
-            AND (attested_at IS DISTINCT FROM $3 OR attested_by IS DISTINCT FROM $4)",
+        "UPDATE fact_evidence SET attested_at = ?, attested_by = ?
+          WHERE fact_id = ? AND chunk_id = ?
+            AND (NOT (attested_at <=> ?) OR NOT (attested_by <=> ?))",
     )
-    .bind(fact_id)
-    .bind(chunk_id)
-    .bind(at)
-    .bind(by)
+    .bind((at).clone()).bind((by).clone()).bind(fact_id).bind(chunk_id).bind((at).clone()).bind((by).clone())
     .execute(pool)
     .await?;
     Ok(())
@@ -1059,7 +1069,7 @@ pub async fn witness_evidence(
 /// 去重：同 (S,P) 且 object_value 完全相等的 live 事实只存一条。
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_value_fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     subject_id: Uuid,
     // None = 本体里没有对应的关系。原意不丢——它在证据的 proposed_predicate 里，
@@ -1101,7 +1111,7 @@ pub async fn insert_value_fact(
 /// 调用方随后要把 `proposed_predicate = phrase` 写到证据上（[`add_evidence_located`]），
 /// 于是所有已经容得下空谓词的读路径（`fact_surface_predicate`）不改一字就按短语显示它
 pub async fn insert_open_statement(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     subject_id: Uuid,
     phrase: &str,
@@ -1119,14 +1129,15 @@ pub async fn insert_open_statement(
     let same_sql = match object {
         FactObject::Entity(_) => {
             "SELECT id FROM facts
-             WHERE layer = 'open' AND kb_id = $1 AND subject_id = $2 AND phrase = $3
-               AND object_id = $4 AND invalidated_at IS NULL
+             WHERE layer = 'open' AND kb_id = ? AND subject_id = ? AND phrase = ?
+               AND object_id = ? AND invalidated_at IS NULL
              ORDER BY recorded_at LIMIT 1"
         }
         FactObject::Value(_) => {
+            // 同 `insert_fact_on`：绑定值转成 JSON 再比，否则 OB 按文本比、永远查不中
             "SELECT id FROM facts
-             WHERE layer = 'open' AND kb_id = $1 AND subject_id = $2 AND phrase = $3
-               AND object_value = $4 AND object_id IS NULL AND invalidated_at IS NULL
+             WHERE layer = 'open' AND kb_id = ? AND subject_id = ? AND phrase = ?
+               AND object_value = CAST(? AS JSON) AND object_id IS NULL AND invalidated_at IS NULL
              ORDER BY recorded_at LIMIT 1"
         }
     };
@@ -1151,12 +1162,12 @@ pub async fn insert_open_statement(
         FactObject::Entity(_) => {
             "INSERT INTO facts (id, kb_id, subject_id, layer, phrase, object_id,
                                 confidence, attested_from)
-             VALUES ($1, $2, $3, 'open', $4, $5, $6, $7)"
+             VALUES (?, ?, ?, 'open', ?, ?, ?, ?)"
         }
         FactObject::Value(_) => {
             "INSERT INTO facts (id, kb_id, subject_id, layer, phrase, object_value,
                                 confidence, attested_from)
-             VALUES ($1, $2, $3, 'open', $4, $5, $6, $7)"
+             VALUES (?, ?, ?, 'open', ?, ?, ?, ?)"
         }
     };
     let mut ins = sqlx::query(insert_sql)
@@ -1185,7 +1196,7 @@ pub async fn insert_open_statement(
 ///
 /// 没有这一行、它不是开放行、或它已作废：一行不改，返回 `not_an_open_statement`
 pub async fn set_open_validity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     from: Option<chrono::DateTime<chrono::Utc>>,
     from_precision: Option<&str>,
@@ -1200,18 +1211,13 @@ pub async fn set_open_validity(
     let to = to.map(|t| truncate_to(t, to_precision));
     let done = sqlx::query(
         "UPDATE facts
-            SET valid_from = $2, valid_from_precision = $3,
-                valid_to = $4, valid_to_precision = $5, valid_from_grade = $6,
-                attested_to = CASE WHEN $4 IS NULL AND $5 = 'unknown'
+            SET valid_from = ?, valid_from_precision = ?,
+                valid_to = ?, valid_to_precision = ?, valid_from_grade = ?,
+                attested_to = CASE WHEN ? IS NULL AND ? = 'unknown'
                                    THEN COALESCE(attested_to, attested_from, recorded_at) END
-          WHERE id = $1 AND layer = 'open' AND invalidated_at IS NULL",
+          WHERE id = ? AND layer = 'open' AND invalidated_at IS NULL",
     )
-    .bind(fact_id)
-    .bind(from)
-    .bind(from_precision)
-    .bind(to)
-    .bind(to_precision)
-    .bind(grade)
+    .bind(from).bind(from_precision).bind((to).clone()).bind((to_precision).clone()).bind(grade).bind((to).clone()).bind((to_precision).clone()).bind(fact_id)
     .execute(pool)
     .await?;
     if done.rows_affected() == 0 {
@@ -1227,7 +1233,7 @@ pub async fn set_open_validity(
 /// 本体外的谓词不落到关系上时，它是唯一还留着原意的东西——事实行上只剩
 /// "有关联"，原文说的"runs on"就靠这里活下来。
 pub async fn add_evidence(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     chunk_id: Uuid,
     quote: Option<&str>,
@@ -1242,7 +1248,7 @@ pub async fn add_evidence(
 /// 模型报的数**；没定位到就传 `None`，两列留空。同一对 (事实, 分块) 再写一次只在
 /// 原值为空时补上偏移，与表层谓词一条规矩：第一次记下的就是它的
 pub async fn add_evidence_located(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     chunk_id: Uuid,
     quote: Option<&str>,
@@ -1262,7 +1268,7 @@ pub async fn add_evidence_located(
     let mut target = fact_id;
     loop {
         let Some((kb_id, false)) = sqlx::query_as::<_, (Uuid, bool)>(
-            "SELECT kb_id, invalidated_at IS NULL FROM facts WHERE id = $1 FOR SHARE",
+            "SELECT kb_id, invalidated_at IS NULL FROM facts WHERE id = ? LOCK IN SHARE MODE",
         )
         .bind(target)
         .fetch_optional(&mut *tx)
@@ -1271,7 +1277,7 @@ pub async fn add_evidence_located(
             break;
         };
         let next: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM facts WHERE supersedes = $1 AND kb_id = $2
+            "SELECT id FROM facts WHERE supersedes = ? AND kb_id = ?
               ORDER BY invalidated_at IS NULL DESC, recorded_at DESC LIMIT 1",
         )
         .bind(target)
@@ -1286,19 +1292,13 @@ pub async fn add_evidence_located(
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
                                     quote_start, quote_end)
-         SELECT $1, $2, $3, left($4, 120), c.document_id, c.doc_version, $5, $6
-         FROM chunks c WHERE c.id = $2
-         ON CONFLICT (fact_id, chunk_id) DO UPDATE
-           SET proposed_predicate = COALESCE(fact_evidence.proposed_predicate, EXCLUDED.proposed_predicate),
-               quote_start = COALESCE(fact_evidence.quote_start, EXCLUDED.quote_start),
-               quote_end = COALESCE(fact_evidence.quote_end, EXCLUDED.quote_end)",
+         SELECT ?, ?, ?, left(?, 120), c.document_id, c.doc_version, ?, ?
+         FROM chunks c WHERE c.id = ?
+         ON DUPLICATE KEY UPDATE proposed_predicate = COALESCE(fact_evidence.proposed_predicate, VALUES(proposed_predicate)),
+               quote_start = COALESCE(fact_evidence.quote_start, VALUES(quote_start)),
+               quote_end = COALESCE(fact_evidence.quote_end, VALUES(quote_end))",
     )
-    .bind(target)
-    .bind(chunk_id)
-    .bind(quote)
-    .bind(proposed)
-    .bind(span.map(|(s, _)| s))
-    .bind(span.map(|(_, e)| e))
+    .bind(target).bind((chunk_id).clone()).bind(quote).bind(proposed).bind(span.map(|(s, _)| s)).bind(span.map(|(_, e)| e)).bind((chunk_id).clone())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1318,7 +1318,7 @@ pub async fn add_evidence_located(
 /// 和眼前的图对不上。
 /// `owner`：**只在真的传了时刻时**才绑（#336）。`fact_owner_at` 包住列之后
 /// `facts` 上按主宾的索引就用不上了，而「现在」是每次画图都要走的那条路
-fn node_sql(as_of: Option<usize>, owner: Option<usize>) -> String {
+fn node_sql(as_of: Option<DateTime<Utc>>, owner: Option<DateTime<Utc>>) -> String {
     let held = crate::record_axis::facts_held_at("f", as_of);
     // 主宾也跟着倒：三月被合并掉的实体，在二月身上还挂着它自己的那些事实（#336）
     let subject = crate::record_axis::owner_at("f", "subject_id", owner, false);
@@ -1350,20 +1350,18 @@ fn node_sql(as_of: Option<usize>, owner: Option<usize>) -> String {
 /// 是上限不是规模。渲染上限本身是合理的（画一万个点没人看得懂），骗人的是
 /// 把它说成总数。
 pub async fn overview(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     at: Option<chrono::DateTime<chrono::Utc>>,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, Vec<GraphEdge>, i64, i64)> {
     let nodes: Vec<GraphNode> = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND {visible} ORDER BY degree DESC, e.created_at LIMIT $2",
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
-        visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3)),
+        "{} WHERE e.kb_id = ? AND {visible} ORDER BY degree DESC, e.created_at LIMIT ?",
+        node_sql(as_of, as_of),
+        visible = crate::record_axis::entity_visible_at("e", as_of),
     ))
-    .bind(kb_id)
-    .bind(limit)
-    .bind(as_of)
+    .bind(kb_id).bind(limit)
     .fetch_all(pool)
     .await?;
 
@@ -1378,11 +1376,10 @@ pub async fn overview(
     // 节点数也跟着倒（#336）：实体的时刻在 `entity_merges` 上，不在实体行上——
     // 三月并掉的那个，在二月既该出现在画布上，也该数进这个总数里
     let total_nodes: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM entities e WHERE e.kb_id = $1 AND {visible}",
-        visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 2)),
+        "SELECT count(*) FROM entities e WHERE e.kb_id = ? AND {visible}",
+        visible = crate::record_axis::entity_visible_at("e", as_of),
     ))
     .bind(kb_id)
-    .bind(as_of)
     .fetch_one(pool)
     .await?;
     let total_edges: i64 = sqlx::query_scalar(&format!(
@@ -1390,14 +1387,13 @@ pub async fn overview(
         // 之后（0021）字面值结论也住在这张表里，把它们数进来，状态栏报的边数
         // 就比画布上多——而多出来的那些永远找不到
         "SELECT (SELECT count(*) FROM facts f
-                  WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL)
+                  WHERE f.kb_id = ? AND {facts_held} AND f.object_id IS NOT NULL)
               + (SELECT count(*) FROM derived_facts d
-                  WHERE d.kb_id = $1 AND {derived_held} AND d.object_id IS NOT NULL)",
-        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 2)),
-        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 2)),
+                  WHERE d.kb_id = ? AND {derived_held} AND d.object_id IS NOT NULL)",
+        facts_held = crate::record_axis::facts_held_at("f", as_of),
+        derived_held = crate::record_axis::derived_held_at("d", as_of),
     ))
-    .bind(kb_id)
-    .bind(as_of)
+    .bind(kb_id).bind(kb_id)
     .fetch_one(pool)
     .await?;
     Ok((nodes, edges, total_nodes, total_edges))
@@ -1418,14 +1414,14 @@ fn represented_by_typed(alias: &str) -> String {
 /// 一条类型化行背后那些陈述的原话，去重拼起来（几条陈述可能算出同一行，见 0068）。
 fn said_as(alias: &str) -> String {
     format!(
-        "(SELECT string_agg(DISTINCT st.phrase, ' · ')
+        "(SELECT GROUP_CONCAT(DISTINCT st.phrase SEPARATOR ' · ')
             FROM typed_fact_sources src JOIN facts st ON st.id = src.statement_id
            WHERE src.fact_id = {alias}.id)"
     )
 }
 
 async fn edges_among(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ids: &[Uuid],
     at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1449,11 +1445,11 @@ async fn edges_among(
     // 时被撞的是 left；right 只是最后一条前提，它本身没有争议
     let mut edges: Vec<GraphEdge> = sqlx::query_as(&format!(
         "SELECT f.id, {subject} AS source, {object} AS target,
-                COALESCE(r.key, fact_surface_predicate(f.id)) AS predicate,
-                COALESCE(r.label, fact_surface_predicate(f.id)) AS label,
+                COALESCE(r.key, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate,
+                COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS label,
                 {said_as} AS said_as,
-                r.id IS NULL AS inferred, FALSE AS derived, NULL::text AS rule,
-                ARRAY[]::uuid[] AS premises,
+                r.id IS NULL AS inferred, FALSE AS derived, CAST(NULL AS CHAR) AS rule,
+                CAST('[]' AS JSON) AS premises,
                 f.valid_from, f.valid_to,
                 {holds_from} AS holds_from, {holds_to} AS holds_to, f.confidence,
                 (EXISTS (SELECT 1 FROM axiom_violations v
@@ -1466,69 +1462,81 @@ async fn edges_among(
                 ) AS contested,
                 FALSE AS blocked
          FROM facts f LEFT JOIN relation_types r ON r.id = f.predicate_id
-         WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL
-           AND {subject} = ANY($2) AND {object} = ANY($2)
+         WHERE f.kb_id = ? AND {facts_held} AND f.object_id IS NOT NULL
+           AND {subject} IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+           AND {object} IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2)
            AND {facts_hold}
            AND NOT {represented}
          UNION ALL
          SELECT d.id, d.subject_id AS source, d.object_id AS target,
-                r.key AS predicate, r.label AS label, NULL::text AS said_as,
+                r.key AS predicate, r.label AS label, CAST(NULL AS CHAR) AS said_as,
                 FALSE AS inferred, TRUE AS derived, ru.kind AS rule,
-                ARRAY(SELECT fd.premise_fact_id FROM fact_derivations fd
-                       WHERE fd.derived_fact_id = d.id
-                         AND fd.premise_fact_id IS NOT NULL
-                       ORDER BY fd.seq) AS premises,
+                -- OB 的 JSON_ARRAYAGG 不支持 ORDER BY，也不保证元素顺序：先把前提按 seq
+                -- 排好再聚（派生链的顺序是证明树的层次，丢了就读不出推导路径）
+                COALESCE((SELECT JSON_ARRAYAGG(p.premise) FROM
+                    (SELECT BIN_TO_UUID(fd.premise_fact_id) AS premise FROM fact_derivations fd
+                      WHERE fd.derived_fact_id = d.id
+                        AND fd.premise_fact_id IS NOT NULL
+                      ORDER BY fd.seq) p), CAST('[]' AS JSON)) AS premises,
                 d.valid_from, d.valid_to,
                 d.valid_from AS holds_from, d.valid_to AS holds_to, d.confidence,
                 FALSE AS contested, FALSE AS blocked
          FROM derived_facts d JOIN relation_types r ON r.id = d.predicate_id
                               JOIN rules ru ON ru.id = d.rule_id
-         WHERE d.kb_id = $1 AND {derived_held}
-           AND d.subject_id = ANY($2) AND d.object_id = ANY($2)
+         WHERE d.kb_id = ? AND {derived_held}
+           AND d.subject_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+           AND d.object_id IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2)
            AND {derived_hold}
          UNION ALL
          SELECT v.id,
-                (v.detail->>'subject_id')::uuid AS source,
-                (v.detail->>'object_id')::uuid AS target,
-                v.detail->>'predicate' AS predicate, v.detail->>'predicate' AS label,
-                NULL::text AS said_as,
-                FALSE AS inferred, TRUE AS derived, v.detail->>'rule' AS rule,
+                UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS source,
+                UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS target,
+                (CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS predicate,
+                (CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS label,
+                CAST(NULL AS CHAR) AS said_as,
+                FALSE AS inferred, TRUE AS derived,
+                (CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.rule')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS rule,
                 v.path AS premises,
-                (v.detail->>'valid_from')::timestamptz AS valid_from,
-                (v.detail->>'valid_to')::timestamptz AS valid_to,
-                (v.detail->>'valid_from')::timestamptz AS holds_from,
-                (v.detail->>'valid_to')::timestamptz AS holds_to,
-                0::real AS confidence,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_from')) AS DATETIME(6)) AS valid_from,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_to')) AS DATETIME(6)) AS valid_to,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_from')) AS DATETIME(6)) AS holds_from,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_to')) AS DATETIME(6)) AS holds_to,
+                CAST(0 AS FLOAT) AS confidence,
                 TRUE AS contested, TRUE AS blocked
          FROM axiom_violations v
-         WHERE v.kb_id = $1 AND v.kind = 'derived_contradiction' AND {violation_open}
-           AND (v.detail->>'subject_id')::uuid = ANY($2)
-           AND (v.detail->>'object_id')::uuid = ANY($2)
+         WHERE v.kb_id = ? AND v.kind = 'derived_contradiction' AND {violation_open}
+           AND UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+           AND UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2)
            AND {ghost_hold}",
         // 世界轴（0022）：三段都从 world_axis 拼，读点上不再手写 NULL 的含义
-        facts_hold = crate::world_axis::facts_hold_at("f", 3),
+        facts_hold = crate::world_axis::facts_hold_at("f", at),
         said_as = said_as("f"),
         represented = represented_by_typed("f"),
-        derived_hold = crate::world_axis::derived_hold_at("d", 3),
+        derived_hold = crate::world_axis::derived_hold_at("d", at),
         ghost_hold = crate::world_axis::interval_holds_at(
-            "(v.detail->>'valid_from')::timestamptz",
-            "(v.detail->>'valid_to')::timestamptz",
-            3,
+            "CAST(((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_from')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS DATETIME(6))",
+            "CAST(((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_to')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS DATETIME(6))",
+            at,
         ),
         holds_from = crate::world_axis::facts_holds_from("f"),
         holds_to = crate::world_axis::facts_holds_to("f"),
-        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 4)),
-        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 4)),
-        violation_open = crate::record_axis::violation_open_at("v", as_of.map(|_| 4)),
-        conflict_open = crate::record_axis::conflict_open_at("c", as_of.map(|_| 4)),
+        facts_held = crate::record_axis::facts_held_at("f", as_of),
+        derived_held = crate::record_axis::derived_held_at("d", as_of),
+        violation_open = crate::record_axis::violation_open_at("v", as_of),
+        conflict_open = crate::record_axis::conflict_open_at("c", as_of),
         // 派生边不跟着倒：它们由引擎按当时的断言推出，主宾从来没被合并改写过
-        subject = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 4), false),
-        object = crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 4), true),
+        subject = crate::record_axis::owner_at("f", "subject_id", as_of, false),
+        object = crate::record_axis::owner_at("f", "object_id", as_of, true),
     ))
     .bind(kb_id)
-    .bind(ids)
-    .bind(at)
-    .bind(as_of)
+    .bind(crate::json_array(ids))
+    .bind(crate::json_array(ids))
+    .bind(kb_id)
+    .bind(crate::json_array(ids))
+    .bind(crate::json_array(ids))
+    .bind(kb_id)
+    .bind(crate::json_array(ids))
+    .bind(crate::json_array(ids))
     .fetch_all(pool)
     .await?;
     // 边上的属性另两张表（0037 按本体属性、0061 按角色词），按 id 一次取回补上
@@ -1548,7 +1556,7 @@ async fn edges_among(
 
 /// 邻域扩展（BFS，最多 2 跳，节点数封顶）。
 pub async fn neighborhood(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     hops: u8,
@@ -1567,15 +1575,16 @@ pub async fn neighborhood(
         // 只有今天才连得上的节点
         let touching: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
             "SELECT {subject}, {object} FROM facts f
-             WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL
-               AND ({subject} = ANY($2) OR {object} = ANY($2))",
-            facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
-            subject = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
-            object = crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true),
+             WHERE f.kb_id = ? AND {facts_held} AND f.object_id IS NOT NULL
+               AND ({subject} IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                 OR {object} IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2))",
+            facts_held = crate::record_axis::facts_held_at("f", as_of),
+            subject = crate::record_axis::owner_at("f", "subject_id", as_of, false),
+            object = crate::record_axis::owner_at("f", "object_id", as_of, true),
         ))
         .bind(kb_id)
-        .bind(&frontier)
-        .bind(as_of)
+        .bind(crate::json_array(&frontier))
+        .bind(crate::json_array(&frontier))
         .fetch_all(pool)
         .await?;
 
@@ -1595,13 +1604,12 @@ pub async fn neighborhood(
 
     let ids: Vec<Uuid> = seen.into_iter().collect();
     let nodes: Vec<GraphNode> = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND e.id = ANY($2) AND {visible}",
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
-        visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3)),
+        "{} WHERE e.kb_id = ? AND e.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND {visible}",
+        node_sql(as_of, as_of),
+        visible = crate::record_axis::entity_visible_at("e", as_of),
     ))
     .bind(kb_id)
-    .bind(&ids)
-    .bind(as_of)
+    .bind(crate::json_array(&ids))
     .fetch_all(pool)
     .await?;
     let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
@@ -1611,7 +1619,7 @@ pub async fn neighborhood(
 /// 这批实体的上下文画像与一个向量的余弦距离；没有画像的不在结果里。
 /// 图谱工具拿用户的问题来比：同名的几个里，谁的画像离问题近，问的多半是谁
 pub async fn profile_distances(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ids: &[Uuid],
     embedding: &[f32],
@@ -1620,13 +1628,11 @@ pub async fn profile_distances(
         return Ok(Vec::new());
     }
     let rows: Vec<(Uuid, f64)> = sqlx::query_as(
-        "SELECT e.id, (e.profile_embedding <=> $3)::float8
+        "SELECT e.id, CAST((cosine_distance(e.profile_embedding, ?)) AS DOUBLE)
            FROM entities e
-          WHERE e.kb_id = $1 AND e.id = ANY($2) AND e.profile_embedding IS NOT NULL",
+          WHERE e.kb_id = ? AND e.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND e.profile_embedding IS NOT NULL",
     )
-    .bind(kb_id)
-    .bind(ids)
-    .bind(pgvector::Vector::from(embedding.to_vec()))
+    .bind(Vector::from(embedding.to_vec())).bind(kb_id).bind(crate::json_array(&ids))
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -1639,7 +1645,7 @@ pub async fn profile_distances(
 /// 问「Apple」而库里有九个事实更多的「Apple Store …」，叫 Apple 的那个排到第十，
 /// 对话与 MCP 的工具只读前八条——它找不到，按名字读事实时读成了另一个
 pub async fn search_entities(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     text: &str,
     limit: i64,
@@ -1651,71 +1657,70 @@ pub async fn search_entities(
     exact: bool,
 ) -> AppResult<(Vec<GraphNode>, i64)> {
     let pattern = format!("%{}%", text.trim());
-    let named = crate::names::has_name_like("e", 2);
+    let named = crate::names::has_name_like("e");
     // 同名的键与召回同一种写法（`resolution` 里 `has_name_in` 的用法）：规整之后小写
     let folded_name = vec![crate::resolution::normalize_name(text).to_lowercase()];
-    // 不回放时 SQL 里没有时刻参数，与从前逐字相同；回放时才多绑一个
-    let visible = |param: usize| crate::record_axis::entity_visible_at("e", as_of.map(|_| param));
-    let rewind = as_of.map(|_| 6);
-    let same_name = crate::names::has_name_in("e", 1, 5);
+    // 时刻按文本内联（`record_axis::ts`）：不回放时 SQL 里没有时刻参数，与从前逐字相同
+    let visible = crate::record_axis::entity_visible_at("e", as_of);
+    let same_name = crate::names::has_name_in("e");
     // 精确时把规范名与别名写成一个 id 集合，各走各的索引（`entities_kb_name_idx`、
     // `facts_value_text_idx`）。写成 `OR` 的话一边是子查询，规划器只能把库里的实体扫一遍。
     // 规范名那个索引只收没被合并的实体：不回放时这与 `visible` 是一回事，带上它；回放时
-    // 被并者当时还在，不能带，那一支退回按库扫。`$2` 绑着不用，参数位不挪
-    let exactly_named = |names: usize| {
-        format!(
-            "e.id IN (SELECT x.id FROM entities x
-                       WHERE x.kb_id = $1 AND lower(x.canonical_name) = ANY(${names}){unmerged}
-                      UNION ALL {aliases})",
-            unmerged = if as_of.is_none() {
-                " AND x.merged_into IS NULL"
-            } else {
-                ""
-            },
-            aliases = crate::names::named_ids(1, names),
-        )
-    };
+    // 被并者当时还在，不能带，那一支退回按库扫
+    let exactly_named = format!(
+        "e.id IN (SELECT x.id FROM entities x
+                   WHERE x.kb_id = e.kb_id AND lower(x.canonical_name) MEMBER OF (CAST(? AS JSON)){unmerged}
+                  UNION ALL {aliases})",
+        unmerged = if as_of.is_none() {
+            " AND x.merged_into IS NULL"
+        } else {
+            ""
+        },
+        aliases = crate::names::named_ids("e"),
+    );
     let matches = if exact {
-        exactly_named(5)
+        exactly_named.clone()
     } else {
-        format!("(e.canonical_name ILIKE $2 OR {named})")
+        // OB 没有 ILIKE：两边 LOWER 后 LIKE（表 collation 大小写不敏感，语义不变）
+        format!("(LOWER(e.canonical_name) LIKE LOWER(?) OR {named})")
     };
     let sql = format!(
-        "{} WHERE e.kb_id = $1 AND {visible}
+        "{} WHERE e.kb_id = ? AND {visible}
          AND {matches}
-         ORDER BY (lower(e.canonical_name) = ANY($5) OR {same_name}) DESC,
-                  degree DESC, e.canonical_name, e.id LIMIT $3 OFFSET $4",
-        node_sql(rewind, rewind),
-        visible = visible(6),
+         ORDER BY (lower(e.canonical_name) MEMBER OF (CAST(? AS JSON)) OR {same_name}) DESC,
+                  degree DESC, e.canonical_name, e.id LIMIT ? OFFSET ?",
+        node_sql(as_of, as_of),
     );
-    let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql)
-        .bind(kb_id)
-        .bind(&pattern)
+    // 精确分支的 `?` 是名字数组（两处子查询各一个），模糊分支的是 LIKE 模式（`named` 里一个）
+    let folded = crate::json_array(&folded_name);
+    let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql).bind(kb_id);
+    if exact {
+        nodes_query = nodes_query.bind(&folded).bind(&folded);
+    } else {
+        nodes_query = nodes_query.bind(&pattern).bind(&pattern);
+    }
+    let nodes: Vec<GraphNode> = nodes_query
+        .bind(&folded)
+        .bind(&folded)
         .bind(limit)
         .bind(offset)
-        .bind(&folded_name);
-    if let Some(t) = as_of {
-        nodes_query = nodes_query.bind(t);
-    }
-    let nodes: Vec<GraphNode> = nodes_query.fetch_all(pool).await?;
-    // 数量那条的名字列表在 `$3`，时刻挪到 `$4`
+        .fetch_all(pool)
+        .await?;
     let count_matches = if exact {
-        exactly_named(3)
+        exactly_named
     } else {
-        format!("(e.canonical_name ILIKE $2 OR {named})")
+        format!("(LOWER(e.canonical_name) LIKE LOWER(?) OR {named})")
     };
     let count_sql = format!(
         "SELECT count(*) FROM entities e
-          WHERE e.kb_id = $1 AND {visible}
+          WHERE e.kb_id = ? AND {visible}
             AND {count_matches}",
-        visible = visible(4),
     );
-    let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql)
-        .bind(kb_id)
-        .bind(&pattern)
-        .bind(&folded_name);
-    if let Some(t) = as_of {
-        count_query = count_query.bind(t);
+    let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql).bind(kb_id);
+    if exact {
+        count_query = count_query.bind(&folded).bind(&folded);
+    } else {
+        count_query = count_query.bind(&pattern).bind(&pattern);
     }
     let (total,) = count_query.fetch_one(pool).await?;
     Ok((nodes, total))
@@ -1724,18 +1729,16 @@ pub async fn search_entities(
 /// 一个实体节点本身，不带事实：只想知道它在不在这个库、叫什么的时候用。
 /// `entity_detail` 会把全部事实一起读出来，一个枢纽实体就是几百行
 pub async fn entity_node(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Option<GraphNode>> {
     Ok(sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND e.id = $2",
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3))
+        "{} WHERE e.kb_id = ? AND e.id = ?",
+        node_sql(as_of, as_of)
     ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
+    .bind(kb_id).bind(entity_id)
     .fetch_optional(pool)
     .await?)
 }
@@ -1744,10 +1747,13 @@ pub async fn entity_node(
 /// 的行取最近那次的。查询开头取一次，只有带着人改标记（[`corrected_ends_sql`]）的行才顺着
 /// 自己的 supersedes 链对它。取的这一次走部分索引 `audit_events_time_corrected_idx`（迁移
 /// 0097）：只收这一种动作，不读这个库别的审计。`$1` 是库
-pub(crate) const TIME_CORRECTED_TARGETS: &str = "time_corrected_targets AS MATERIALIZED (
-         SELECT DISTINCT ON (target_id) target_id, detail->>'note' AS note FROM audit_events
-          WHERE kb_id = $1 AND action = 'fact.time_corrected' AND target_id IS NOT NULL
-          ORDER BY target_id, created_at DESC)";
+pub(crate) const TIME_CORRECTED_TARGETS: &str = "time_corrected_targets AS (
+         SELECT target_id, note FROM (
+             SELECT target_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.note')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS note,
+                    ROW_NUMBER() OVER (PARTITION BY target_id ORDER BY created_at DESC) AS rn
+               FROM audit_events
+              WHERE kb_id = ? AND action = 'fact.time_corrected' AND target_id IS NOT NULL) t
+          WHERE t.rn = 1)";
 
 /// 人改过这一行的哪一端：`start` / `end` / `both`，NULL 是没改过（`facts.corrected_ends`，
 /// 随修正行在同一个事务里写下，关上、搬移时随行带着，#970）。终点是时间线推出来的
@@ -1783,11 +1789,34 @@ pub(crate) fn correction_note_sql(alias: &str) -> String {
 ///
 /// 接任的那一端：同一宾语换了主语（一个项目换了 lead）是新的主语；同一主语换了宾语是新的
 /// 宾语，属性事实是新的值。`subject` / `object` 是 `f` 按记录轴算的属主，`as_of` 是参数位
-pub(crate) fn closed_by_join(subject: &str, object: &str, as_of: Option<usize>) -> String {
-    let n_subject = crate::record_axis::owner_at("n", "subject_id", as_of, false);
-    let n_object = crate::record_axis::owner_at("n", "object_id", as_of, true);
+pub(crate) fn closed_by_join(
+    subject: &str,
+    object: &str,
+    as_of: Option<DateTime<Utc>>,
+) -> String {
     let n_held = crate::record_axis::facts_held_at("n", as_of);
     let described = crate::temporal::described_sql("n");
+    // 回放时 n 侧的属主也先在派生表里算好（见 `record_axis::owners_subquery`）；外层行
+    // 「这一行是被时间线关上的」也一并推进派生表，不成立时一条 PL 都不用跑
+    let (n_from, n_subject, n_object, n_scope) = match as_of {
+        None => (
+            "facts n".to_string(),
+            "n.subject_id".to_string(),
+            "n.object_id".to_string(),
+            "n.kb_id = f.kb_id AND n.predicate_id = f.predicate_id AND n.id <> f.id".to_string(),
+        ),
+        Some(t) => (
+            crate::record_axis::owners_subquery(
+                "n",
+                t,
+                "f.end_derived AND f.valid_to IS NOT NULL \
+                 AND n0.kb_id = f.kb_id AND n0.predicate_id = f.predicate_id AND n0.id <> f.id",
+            ),
+            "n.subject_owner".to_string(),
+            "n.object_owner".to_string(),
+            "TRUE".to_string(),
+        ),
+    };
     format!(
         "LEFT JOIN LATERAL (
              SELECT n.id AS closed_by_id,
@@ -1795,19 +1824,19 @@ pub(crate) fn closed_by_join(subject: &str, object: &str, as_of: Option<usize>) 
                          THEN n_s.canonical_name ELSE n_o.canonical_name END AS closed_by,
                     CASE WHEN rn.inverse_functional AND {n_object} = {object}
                          THEN NULL ELSE n.object_value END AS closed_by_value
-               FROM facts n
+               FROM {n_from}
                JOIN relation_types rn ON rn.id = n.predicate_id
                LEFT JOIN entities n_s ON n_s.id = {n_subject}
                LEFT JOIN entities n_o ON n_o.id = {n_object}
               WHERE f.end_derived AND f.valid_to IS NOT NULL
-                AND n.kb_id = f.kb_id AND n.predicate_id = f.predicate_id AND n.id <> f.id
+                AND {n_scope}
                 AND {n_held}
                 AND n.valid_from = f.valid_to
-                AND n.valid_from_grade IS DISTINCT FROM 'C'
+                AND NOT (n.valid_from_grade <=> 'C')
                 AND NOT {described}
                 AND ((rn.functional AND {n_subject} = {subject}
-                      AND ({n_object} IS DISTINCT FROM {object}
-                           OR n.object_value IS DISTINCT FROM f.object_value))
+                      AND (NOT ({n_object} <=> {object})
+                           OR NOT (n.object_value <=> f.object_value)))
                   OR (rn.inverse_functional AND {n_object} = {object}
                       AND {n_subject} <> {subject}))
               ORDER BY n.id LIMIT 1) closer ON true"
@@ -1816,7 +1845,7 @@ pub(crate) fn closed_by_join(subject: &str, object: &str, as_of: Option<usize>) 
 
 /// 实体详情：节点信息 + 事实时间线。
 pub async fn entity_detail(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1826,17 +1855,34 @@ pub async fn entity_detail(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let mut facts: Vec<EntityFact> = sqlx::query_as(&format!(
+    // 回放时两端属主先在派生表里算好（见 `record_axis::owners_subquery`），库也筛在
+    // 里面：外层拿普通列接实体表、`direction` / `other_id` 都是索引查找
+    let (from, subject, object, kb_scope) = match as_of {
+        None => (
+            "facts f".to_string(),
+            crate::record_axis::owner_at("f", "subject_id", None, false),
+            crate::record_axis::owner_at("f", "object_id", None, true),
+            "f.kb_id = ? AND ".to_string(),
+        ),
+        Some(t) => (
+            crate::record_axis::owners_subquery("f", t, "f0.kb_id = ?"),
+            "f.subject_owner".to_string(),
+            "f.object_owner".to_string(),
+            String::new(),
+        ),
+    };
+    let sql = format!(
         "WITH {targets}
          SELECT f.id, {said_as} AS said_as, f.recorded_at, f.invalidated_at, f.supersedes,
-                ARRAY(SELECT DISTINCT fe.document_id FROM fact_evidence fe
+                COALESCE((SELECT JSON_ARRAYAGG(p.doc) FROM
+                    (SELECT DISTINCT BIN_TO_UUID(fe.document_id) AS doc FROM fact_evidence fe
                       WHERE fe.fact_id = f.id AND fe.document_id IS NOT NULL
-                      ORDER BY fe.document_id) AS document_ids,
-                CASE WHEN {subject} = $2 THEN 'out' ELSE 'in' END AS direction,
-                COALESCE(r.key, fact_surface_predicate(f.id)) AS predicate_key,
-                COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate_label,
+                      ORDER BY fe.document_id) p), CAST('[]' AS JSON)) AS document_ids,
+                CASE WHEN {subject} = ? THEN 'out' ELSE 'in' END AS direction,
+                COALESCE(r.key, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_key,
+                COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_label,
                 r.id IS NULL AS inferred, r.temporal,
-                CASE WHEN {subject} = $2 THEN {object} ELSE {subject} END AS other_id,
+                CASE WHEN {subject} = ? THEN {object} ELSE {subject} END AS other_id,
                 o.canonical_name AS other_name, ot.label AS other_type, f.object_value,
                 f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
                 {holds_from} AS holds_from, {holds_to} AS holds_to, f.attested_by, f.confidence,
@@ -1857,65 +1903,76 @@ pub async fn entity_detail(
                  FROM fact_evidence fe JOIN documents d ON d.id = fe.document_id
                  WHERE fe.fact_id = f.id) AS last_evidence_time,
                 COALESCE(
-                    (SELECT jsonb_build_object(
-                                'kind', v.kind, 'ref_id', v.id,
+                    (SELECT JSON_OBJECT(
+                                'kind', v.kind, 'ref_id', BIN_TO_UUID(v.id),
                                 'derived', CASE WHEN v.kind = 'derived_contradiction'
-                                    THEN (v.detail->>'subject') || ' · '
-                                         || (v.detail->>'predicate') || ' · '
-                                         || (v.detail->>'object') END)
+                                    THEN CONCAT(((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject')) AS CHAR) COLLATE utf8mb4_0900_as_cs)), CONCAT(' · ', CONCAT(((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate')) AS CHAR) COLLATE utf8mb4_0900_as_cs)), CONCAT(' · ', ((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object')) AS CHAR) COLLATE utf8mb4_0900_as_cs)))))) END)
                        FROM axiom_violations v
                       WHERE {violation_open}
                         AND (v.left_fact = f.id
                              OR (v.right_fact = f.id AND v.kind <> 'derived_contradiction'))
                       ORDER BY v.detected_at DESC LIMIT 1),
-                    (SELECT jsonb_build_object('kind', 'temporal_conflict', 'ref_id', c.id)
+                    (SELECT JSON_OBJECT('kind', 'temporal_conflict', 'ref_id', BIN_TO_UUID(c.id))
                        FROM fact_conflicts c
                       WHERE {conflict_open}
                         AND (c.old_fact_id = f.id OR c.new_fact_id = f.id)
                       ORDER BY c.created_at DESC LIMIT 1)
                 ) AS contested
-         FROM facts f
+         FROM {from}
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o
-           ON o.id = CASE WHEN {subject} = $2 THEN {object} ELSE {subject} END
+           ON o.id = CASE WHEN {subject} = ? THEN {object} ELSE {subject} END
          LEFT JOIN entity_types ot ON ot.id = o.type_id
          {closer}
-         WHERE f.kb_id = $1 AND {facts_held} AND {facts_hold}
+         WHERE {kb_scope}{facts_held} AND {facts_hold}
            AND NOT {represented}
-           AND ({subject} = $2 OR {object} = $2)
+           AND ({subject} = ? OR {object} = ?)
            AND {not_name}
-         ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id",
+         ORDER BY (f.valid_from IS NULL), f.valid_from, f.recorded_at, f.id",
         targets = TIME_CORRECTED_TARGETS,
         corrected_ends = corrected_ends_sql("f"),
         correction_note = correction_note_sql("f"),
-        closer = closed_by_join(
-            &crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
-            &crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true),
-            as_of.map(|_| 3),
-        ),
+        closer = closed_by_join(&subject, &object, as_of),
         not_name = crate::names::not_a_name("f"),
         said_as = said_as("f"),
         represented = represented_by_typed("f"),
-        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
-        facts_hold = crate::world_axis::facts_hold_at("f", 4),
+        facts_held = crate::record_axis::facts_held_at("f", as_of),
+        facts_hold = crate::world_axis::facts_hold_at("f", at),
         holds_from = crate::world_axis::facts_holds_from("f"),
         holds_to = crate::world_axis::facts_holds_to("f"),
-        subject = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
-        object = crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true),
         awaits = match as_of {
             Some(_) => "false",
             None => crate::review::awaits_a_new_version(),
         },
-        chunk_live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 3)),
-        violation_open = crate::record_axis::violation_open_at("v", as_of.map(|_| 3)),
-        conflict_open = crate::record_axis::conflict_open_at("c", as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
-    .bind(at)
-    .fetch_all(pool)
-    .await?;
+        chunk_live = crate::record_axis::chunk_live_at("c", as_of),
+        violation_open = crate::record_axis::violation_open_at("v", as_of),
+        conflict_open = crate::record_axis::conflict_open_at("c", as_of),
+    );
+    // targets CTE 先吃 kb_id，再按 SQL 里 ? 的出现顺序。as_of / at 已由 record_axis /
+    // world_axis 内联成时刻字面量，不再占参数位。回放时 kb_id 的参数位在派生表里，
+    // 也就是 ON o.id 之前——两种形状的绑定顺序只差这一处，分开写
+    let mut facts: Vec<EntityFact> = match as_of {
+        None => sqlx::query_as(&sql)
+            .bind(kb_id) // CTE
+            .bind(entity_id) // direction
+            .bind(entity_id) // other_id
+            .bind(entity_id) // ON o.id
+            .bind(kb_id) // WHERE f.kb_id
+            .bind(entity_id) // subject
+            .bind(entity_id) // object
+            .fetch_all(pool)
+            .await?,
+        Some(_) => sqlx::query_as(&sql)
+            .bind(kb_id) // CTE
+            .bind(entity_id) // direction
+            .bind(entity_id) // other_id
+            .bind(kb_id) // 派生表里的 f0.kb_id
+            .bind(entity_id) // ON o.id
+            .bind(entity_id) // subject
+            .bind(entity_id) // object
+            .fetch_all(pool)
+            .await?,
+    };
     // 边上的属性另两张表（0037 按本体属性、0061 按角色词），按 id 一次取回补上
     {
         let ids: Vec<Uuid> = facts.iter().map(|x| x.id).collect();
@@ -1939,18 +1996,17 @@ pub async fn entity_detail(
 /// 同名不拦：同类同名的两个实体是"宁分勿合"的正当产物（两个张伟），
 /// 拦下来就录不进第二个。碰撞由调用方查出后提示合并，见 `same_name_peers`。
 pub async fn update_entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     type_id: Option<Uuid>,
     canonical_name: Option<&str>,
 ) -> AppResult<(GraphNode, GraphNode)> {
     let before: GraphNode = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND e.id = $2 AND e.merged_into IS NULL",
+        "{} WHERE e.kb_id = ? AND e.id = ? AND e.merged_into IS NULL",
         node_sql(None, None)
     ))
-    .bind(kb_id)
-    .bind(entity_id)
+    .bind(kb_id).bind(entity_id)
     .fetch_optional(pool)
     .await?
     .ok_or(AppError::NotFound)?;
@@ -1978,7 +2034,7 @@ pub async fn update_entity(
 
     if let Some(t) = type_id {
         let exists: Option<(Uuid,)> =
-            sqlx::query_as("SELECT id FROM entity_types WHERE id = $1 AND kb_id = $2")
+            sqlx::query_as("SELECT id FROM entity_types WHERE id = ? AND kb_id = ?")
                 .bind(t)
                 .bind(kb_id)
                 .fetch_optional(pool)
@@ -2000,16 +2056,13 @@ pub async fn update_entity(
         //（看过了，本体里没有合适的类），而这个接口表达不了它。要补得让
         // 请求体区分「未提供」与「显式置空」，那是另一件事
         "UPDATE entities
-         SET type_id = COALESCE($3, type_id),
-             canonical_name = COALESCE($4, canonical_name),
-             type_source = CASE WHEN $3::uuid IS NULL THEN type_source ELSE 'human' END,
-             updated_at = now()
-         WHERE id = $1 AND kb_id = $2 AND merged_into IS NULL",
+         SET type_id = COALESCE(?, type_id),
+             canonical_name = COALESCE(?, canonical_name),
+             type_source = CASE WHEN ? IS NULL THEN type_source ELSE 'human' END,
+             updated_at = now(6)
+         WHERE id = ? AND kb_id = ? AND merged_into IS NULL",
     )
-    .bind(entity_id)
-    .bind(kb_id)
-    .bind(type_id)
-    .bind(new_name)
+    .bind(type_id).bind(new_name).bind(type_id).bind(entity_id).bind(kb_id)
     .execute(pool)
     .await?;
 
@@ -2029,11 +2082,10 @@ pub async fn update_entity(
     }
 
     let after: GraphNode = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND e.id = $2",
+        "{} WHERE e.kb_id = ? AND e.id = ?",
         node_sql(None, None)
     ))
-    .bind(kb_id)
-    .bind(entity_id)
+    .bind(kb_id).bind(entity_id)
     .fetch_one(pool)
     .await?;
     Ok((before, after))
@@ -2047,23 +2099,23 @@ pub async fn update_entity(
 /// 传一个时间：把 `entity_visible_at` 挂上去，三月并掉的「张伟」在二月又会
 /// 重新出现在同名列——而这正是面板想告诉人的事
 pub async fn same_name_peers(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<GraphNode>> {
-    let visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3));
+    let visible = crate::record_axis::entity_visible_at("e", as_of);
     sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND {visible} AND e.id <> $2
-           AND lower(e.canonical_name) = (SELECT lower(canonical_name) FROM entities WHERE id = $2)
+        "{} WHERE e.kb_id = ? AND {visible} AND e.id <> ?
+           AND lower(e.canonical_name) = (SELECT lower(canonical_name) FROM entities WHERE id = ?)
          ORDER BY degree DESC LIMIT 10",
         // 度数也倒回当时谁持有事实：合并把事实搬到了目标身上，只按记录轴过滤、
         // 不倒回主宾，被并的那个在合并之前也显示 0（与画布、面板不一致）
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
+        node_sql(as_of, as_of),
     ))
     .bind(kb_id)
     .bind(entity_id)
-    .bind(as_of)
+    .bind(entity_id)
     .fetch_all(pool)
     .await
     .map_err(Into::into)
@@ -2071,15 +2123,15 @@ pub async fn same_name_peers(
 
 /// 低置信 live 事实（审核页）。
 pub async fn low_confidence_facts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     below: f32,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<FactReviewItem>> {
     let rows: Vec<FactReviewItem> = sqlx::query_as(
-        "SELECT f.id, s.canonical_name AS subject_name, COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate_label,
-                COALESCE(o.canonical_name, f.object_value->>'summary') AS object_name,
+        "SELECT f.id, s.canonical_name AS subject_name, COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_label,
+                COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.summary')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object_name,
                 f.valid_from, f.valid_to, f.confidence,
                 (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
                 (SELECT fe.quote FROM fact_evidence fe
@@ -2088,9 +2140,9 @@ pub async fn low_confidence_facts(
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o ON o.id = f.object_id
-         WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND f.confidence < $2
+         WHERE f.kb_id = ? AND f.invalidated_at IS NULL AND f.confidence < ?
          ORDER BY f.confidence, f.recorded_at DESC, f.id DESC
-         LIMIT $3 OFFSET $4",
+         LIMIT ? OFFSET ?",
     )
     .bind(kb_id)
     .bind(below)
@@ -2109,14 +2161,14 @@ pub async fn low_confidence_facts(
 /// 只看证据存活性的话，刚闭合的行立刻回到这一档——那个出路等于不存在。
 /// WHERE 与 `review::unconfirmed_fact` 同一套（0022：「结束不知哪天」不是开放）。
 pub async fn stale_facts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<FactReviewItem>> {
     let rows: Vec<FactReviewItem> = sqlx::query_as(&format!(
-        "SELECT f.id, s.canonical_name AS subject_name, COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate_label,
-                COALESCE(o.canonical_name, f.object_value->>'summary') AS object_name,
+        "SELECT f.id, s.canonical_name AS subject_name, COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_label,
+                COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.summary')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object_name,
                 f.valid_from, f.valid_to, f.confidence,
                 (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
                 (SELECT fe.quote FROM fact_evidence fe
@@ -2125,7 +2177,7 @@ pub async fn stale_facts(
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o ON o.id = f.object_id
-         WHERE f.kb_id = $1 AND f.invalidated_at IS NULL
+         WHERE f.kb_id = ? AND f.invalidated_at IS NULL
            AND f.valid_to IS NULL AND f.valid_to_precision IS NULL
            AND EXISTS (SELECT 1 FROM fact_evidence fe WHERE fe.fact_id = f.id)
            AND NOT EXISTS (SELECT 1 FROM fact_evidence fe
@@ -2133,7 +2185,7 @@ pub async fn stale_facts(
                            WHERE fe.fact_id = f.id AND c.superseded_at IS NULL)
            AND NOT {awaits}
          ORDER BY f.recorded_at DESC, f.id DESC
-         LIMIT $2 OFFSET $3",
+         LIMIT ? OFFSET ?",
         awaits = crate::review::awaits_a_new_version(),
     ))
     .bind(kb_id)
@@ -2145,9 +2197,9 @@ pub async fn stale_facts(
 }
 
 /// 人工确认低置信事实：置信度提到 1.0。
-pub async fn confirm_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
+pub async fn confirm_fact(pool: &MySqlPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
     let res = sqlx::query(
-        "UPDATE facts SET confidence = 1.0 WHERE id = $1 AND kb_id = $2 AND invalidated_at IS NULL",
+        "UPDATE facts SET confidence = 1.0 WHERE id = ? AND kb_id = ? AND invalidated_at IS NULL",
     )
     .bind(fact_id)
     .bind(kb_id)
@@ -2168,7 +2220,7 @@ pub async fn confirm_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResul
 /// 行照旧留着），而否决本身只写 `invalidated_at`，不排的话这一行一直要等到下一次对齐。
 /// 先作废、后排：反过来的话重算可能在作废提交之前跑完，读到的陈述还活着。排着就不重复。
 /// 排失败只记日志：作废已经提交，报错的话重试这次否决只会拿到 404，而下一次对齐照样会重算
-pub async fn reject_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
+pub async fn reject_fact(pool: &MySqlPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
     if !crate::temporal::retract(pool, kb_id, fact_id).await? {
         return Err(AppError::NotFound);
     }
@@ -2179,8 +2231,8 @@ pub async fn reject_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResult
 }
 
 /// 否决的是开放陈述时排一次类型化重算；类型化行或已不存在的事实不排
-async fn queue_typed_recompute(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
-    let open: Option<bool> = sqlx::query_scalar("SELECT layer = 'open' FROM facts WHERE id = $1")
+async fn queue_typed_recompute(pool: &MySqlPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
+    let open: Option<bool> = sqlx::query_scalar("SELECT layer = 'open' FROM facts WHERE id = ?")
         .bind(fact_id)
         .fetch_optional(pool)
         .await?;
@@ -2197,7 +2249,7 @@ async fn queue_typed_recompute(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> App
 
 /// 反向证据链：该文档每个分块抽出了哪些 live 事实（文档查看器右栏）。
 pub async fn document_extractions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     document_id: Uuid,
 ) -> AppResult<Vec<ChunkFactView>> {
     let rows: Vec<ChunkFactView> = sqlx::query_as(
@@ -2205,16 +2257,16 @@ pub async fn document_extractions(
                 f.subject_id, s.canonical_name AS subject,
                 -- 开放陈述的短语在 facts 本身，不依赖旧证据的 proposed_predicate。
                 CASE WHEN f.layer='open' THEN f.phrase
-                     ELSE COALESCE(r.label, fact_surface_predicate(f.id)) END AS predicate,
+                     ELSE COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) END AS predicate,
                 r.id IS NULL AS inferred,
-                (f.layer='open' AND nullif(btrim(f.phrase),'') IS NOT NULL) AS is_open_statement,
+                (f.layer='open' AND nullif(TRIM(f.phrase),'') IS NOT NULL) AS is_open_statement,
                 -- 宾语是一样东西就用它的名字，是字面值（名字、金额、百分比）就用那个值。
                 -- 只取 canonical_name 的话，每一条值宾语的陈述在阅读页右栏都是主语加短语、
                 -- 后面空着一片——「Hugging Face, Inc. known as」后面什么都没有
-                f.object_id, COALESCE(o.canonical_name, f.object_value #>> '{value}') AS object,
+                f.object_id, COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object,
                 f.valid_from, f.valid_to, f.confidence
          FROM fact_evidence fe
-         JOIN chunks c ON c.id = fe.chunk_id AND c.document_id = $1
+         JOIN chunks c ON c.id = fe.chunk_id AND c.document_id = ?
               AND c.superseded_at IS NULL
          JOIN facts f ON f.id = fe.fact_id AND f.invalidated_at IS NULL
          JOIN entities s ON s.id = f.subject_id
@@ -2236,7 +2288,7 @@ pub async fn document_extractions(
 /// 的事实不在结果里——宁可不给号，也不给一个在读的那一刻已是旧版或已删文档的号
 /// （给了 `as_of` 时引的就是那一刻还在的段落，哪怕它后来被替换或删了）
 pub async fn first_live_evidence(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_ids: &[Uuid],
     as_of: Option<chrono::DateTime<chrono::Utc>>,
@@ -2257,19 +2309,22 @@ pub async fn first_live_evidence(
     // 连同那条证据的引文一起取（#968 的后续）：号打开的是那一块，引文是块里说出这条事实的
     // 那句话。同一块里几条证据时取块里最靠前的那一句，排序到此为止才是确定的
     let rows: Vec<Row> = sqlx::query_as(&format!(
-        "SELECT DISTINCT ON (fe.fact_id) fe.fact_id, c.id, c.document_id, c.seq, c.text, d.filename,
-                NULLIF(btrim(fe.quote), '') AS quote
-           FROM fact_evidence fe
-           JOIN chunks c ON c.id = fe.chunk_id
-           JOIN documents d ON d.id = c.document_id
-          WHERE fe.fact_id = ANY($1) AND d.kb_id = $2 AND {chunk_live} AND {document_live}
-          ORDER BY fe.fact_id, COALESCE(d.doc_time, d.created_at), d.id, c.seq, c.id",
-        chunk_live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 3)),
-        document_live = crate::record_axis::document_live_at("d", as_of.map(|_| 3)),
+        "SELECT fact_id, id, document_id, seq, text, filename, quote FROM (
+             SELECT fe.fact_id, c.id, c.document_id, c.seq, c.text, d.filename,
+                    NULLIF(TRIM(fe.quote), '') AS quote,
+                    ROW_NUMBER() OVER (PARTITION BY fe.fact_id
+                                       ORDER BY COALESCE(d.doc_time, d.created_at), d.id, c.seq, c.id) AS rn
+               FROM fact_evidence fe
+               JOIN chunks c ON c.id = fe.chunk_id
+               JOIN documents d ON d.id = c.document_id
+              WHERE fe.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                AND d.kb_id = ? AND {chunk_live} AND {document_live}
+         ) picked WHERE picked.rn = 1",
+        chunk_live = crate::record_axis::chunk_live_at("c", as_of),
+        document_live = crate::record_axis::document_live_at("d", as_of),
     ))
-    .bind(fact_ids)
+    .bind(crate::json_array(fact_ids))
     .bind(kb_id)
-    .bind(as_of)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -2294,11 +2349,11 @@ pub async fn first_live_evidence(
 /// stale = 证据版本落后于文档当前版本（UI 标 "from v{n}"）。
 /// 事实不在本 KB 时 NotFound：路由只校验了路径里的 kb，事实 id 是调用方给的。
 pub async fn fact_evidence(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_id: Uuid,
 ) -> AppResult<Vec<EvidenceView>> {
-    sqlx::query("SELECT 1 FROM facts WHERE id = $1 AND kb_id = $2")
+    sqlx::query("SELECT 1 FROM facts WHERE id = ? AND kb_id = ?")
         .bind(fact_id)
         .bind(kb_id)
         .fetch_optional(pool)
@@ -2315,7 +2370,7 @@ pub async fn fact_evidence(
          FROM fact_evidence fe
          JOIN chunks c ON c.id = fe.chunk_id
          JOIN documents d ON d.id = c.document_id
-         WHERE fe.fact_id = $1",
+         WHERE fe.fact_id = ?",
     )
     .bind(fact_id)
     .fetch_all(pool)
@@ -2329,13 +2384,13 @@ pub async fn fact_evidence(
 /// 刻意保留两样：决策台账（audit_events，快照自包含，图没了记录仍可读）与裁决
 /// 缓存（resolution_verdicts，重建后同名对重现直接命中，省一批 LLM 调用）。
 /// 返回 (删除实体数, 删除事实数)。
-pub async fn purge_graph(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, i64)> {
+pub async fn purge_graph(pool: &MySqlPool, kb_id: Uuid) -> AppResult<(i64, i64)> {
     let mut tx = pool.begin().await?;
-    let (entity_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM entities WHERE kb_id = $1")
+    let (entity_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM entities WHERE kb_id = ?")
         .bind(kb_id)
         .fetch_one(&mut *tx)
         .await?;
-    let (fact_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = $1")
+    let (fact_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = ?")
         .bind(kb_id)
         .fetch_one(&mut *tx)
         .await?;
@@ -2343,16 +2398,16 @@ pub async fn purge_graph(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, i64)> {
     // FK 多为 CASCADE，但两处自引用是 NO ACTION：先解引用再删，顺序显式写出
     // （这段本身就是"图层由什么构成"的定义）
     for sql in [
-        "DELETE FROM fact_conflicts WHERE kb_id = $1",
-        "DELETE FROM resolution_reviews WHERE kb_id = $1",
-        "DELETE FROM entity_merges WHERE kb_id = $1",
-        "UPDATE facts SET supersedes = NULL WHERE kb_id = $1",
-        "DELETE FROM fact_evidence WHERE fact_id IN (SELECT id FROM facts WHERE kb_id = $1)",
-        "DELETE FROM facts WHERE kb_id = $1",
-        "UPDATE entities SET merged_into = NULL WHERE kb_id = $1",
-        "DELETE FROM entities WHERE kb_id = $1",
+        "DELETE FROM fact_conflicts WHERE kb_id = ?",
+        "DELETE FROM resolution_reviews WHERE kb_id = ?",
+        "DELETE FROM entity_merges WHERE kb_id = ?",
+        "UPDATE facts SET supersedes = NULL WHERE kb_id = ?",
+        "DELETE FROM fact_evidence WHERE fact_id IN (SELECT id FROM facts WHERE kb_id = ?)",
+        "DELETE FROM facts WHERE kb_id = ?",
+        "UPDATE entities SET merged_into = NULL WHERE kb_id = ?",
+        "DELETE FROM entities WHERE kb_id = ?",
         // 未匹配统计由抽取重新累积
-        "DELETE FROM ontology_misses WHERE kb_id = $1",
+        "DELETE FROM ontology_misses WHERE kb_id = ?",
     ] {
         sqlx::query(sql).bind(kb_id).execute(&mut *tx).await?;
     }
@@ -2373,7 +2428,7 @@ pub async fn purge_graph(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, i64)> {
 /// 所以按 COALESCE(supersedes, id) 回查；冲突裁决的 target 是 conflict 行，再绕一跳。
 /// 查不到审计记录 = 引擎自动（抽取写入或时态对账），actor 为 NULL。
 pub async fn entity_history(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     limit: i64,
@@ -2382,10 +2437,10 @@ pub async fn entity_history(
     const EVENTS: &str = "
         WITH ef AS (
             SELECT f.*,
-                   CASE WHEN f.subject_id = $2 THEN 'out' ELSE 'in' END AS direction,
-                   CASE WHEN f.subject_id = $2 THEN f.object_id ELSE f.subject_id END AS other_id
+                   CASE WHEN f.subject_id = ? THEN 'out' ELSE 'in' END AS direction,
+                   CASE WHEN f.subject_id = ? THEN f.object_id ELSE f.subject_id END AS other_id
             FROM facts f
-            WHERE f.kb_id = $1 AND (f.subject_id = $2 OR f.object_id = $2)
+            WHERE f.kb_id = ? AND (f.subject_id = ? OR f.object_id = ?)
         ),
         ev AS (
             SELECT ef.*, ef.recorded_at AS at,
@@ -2401,7 +2456,7 @@ pub async fn entity_history(
                         THEN 'merged' ELSE 'rejected' END AS kind
             FROM ef
             WHERE ef.invalidated_at IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM facts s WHERE s.kb_id = $1 AND s.supersedes = ef.id)
+              AND NOT EXISTS (SELECT 1 FROM facts s WHERE s.kb_id = ? AND s.supersedes = ef.id)
         ),
         -- 改类不是事实：没有谓词、没有对方、没有方向。它来自 entity_retypes，
         -- 一行最多产出两个事件——改动本身，以及撤销。
@@ -2414,13 +2469,13 @@ pub async fn entity_history(
             FROM entity_retypes r
             LEFT JOIN entity_types tf ON tf.id = r.from_type_id
             JOIN entity_types tt ON tt.id = r.to_type_id
-            WHERE r.kb_id = $1 AND r.entity_id = $2
+            WHERE r.kb_id = ? AND r.entity_id = ?
             UNION ALL
             SELECT r.reverted_at, 'retype_reverted', r.actor_id, tf.label, tt.label
             FROM entity_retypes r
             LEFT JOIN entity_types tf ON tf.id = r.from_type_id
             JOIN entity_types tt ON tt.id = r.to_type_id
-            WHERE r.kb_id = $1 AND r.entity_id = $2 AND r.reverted_at IS NOT NULL
+            WHERE r.kb_id = ? AND r.entity_id = ? AND r.reverted_at IS NOT NULL
         ),
         /* 合并也是这个实体身上的一次认识改变，而且是最大的一次：从此它和另一个
            实体算同一个东西。**从前这条轴看不见它**——只看得见合并顺手作废的那些
@@ -2432,35 +2487,35 @@ pub async fn entity_history(
            说两件事会让「谁吸收了谁」读不出来，而回滚正是按方向做的。 */
         mg AS (
             SELECT m.created_at AS at,
-                   CASE WHEN m.target_id = $2 THEN 'merged_in' ELSE 'merged_away' END AS kind,
+                   CASE WHEN m.target_id = ? THEN 'merged_in' ELSE 'merged_away' END AS kind,
                    m.merged_by AS actor_id,
-                   CASE WHEN m.target_id = $2 THEN m.source_id ELSE m.target_id END AS other_id
+                   CASE WHEN m.target_id = ? THEN m.source_id ELSE m.target_id END AS other_id
             FROM entity_merges m
-            WHERE m.kb_id = $1 AND (m.source_id = $2 OR m.target_id = $2)
+            WHERE m.kb_id = ? AND (m.source_id = ? OR m.target_id = ?)
             UNION ALL
             -- 撤销的归因**不能借合并那一行的 merged_by**：撤的人常常不是当初合的人，
             -- 而自动合并那一行本来就是 NULL。撤销写审计（`merge.revert`，target 是
             -- 这次合并），从那儿取才对得上人
             SELECT m.reverted_at, 'merge_reverted',
                    (SELECT a.actor_id FROM audit_events a
-                     WHERE a.kb_id = $1 AND a.action = 'merge.revert'
+                     WHERE a.kb_id = ? AND a.action = 'merge.revert'
                        AND a.target_id = m.id
                      ORDER BY a.created_at DESC LIMIT 1),
-                   CASE WHEN m.target_id = $2 THEN m.source_id ELSE m.target_id END
+                   CASE WHEN m.target_id = ? THEN m.source_id ELSE m.target_id END
             FROM entity_merges m
-            WHERE m.kb_id = $1 AND (m.source_id = $2 OR m.target_id = $2)
+            WHERE m.kb_id = ? AND (m.source_id = ? OR m.target_id = ?)
               AND m.reverted_at IS NOT NULL
         )";
     let rows: Vec<EntityHistoryEvent> = sqlx::query_as(&format!(
         "{EVENTS}
          SELECT * FROM (
          SELECT ev.id AS fact_id, ev.at, ev.kind, ev.direction,
-                COALESCE(r.label, fact_surface_predicate(ev.id)) AS predicate_label, o.canonical_name AS other_name,
+                COALESCE(r.label, (CONVERT(fact_surface_predicate(ev.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_label, o.canonical_name AS other_name,
                 ev.object_value, ev.valid_from, ev.valid_from_precision,
                 ev.valid_to, ev.valid_to_precision,
                 ev.confidence, act.actor_name, act.action,
                 src.document_id, src.filename, src.quote,
-                NULL::text AS from_type_label, NULL::text AS to_type_label
+                CAST(NULL AS CHAR) AS from_type_label, CAST(NULL AS CHAR) AS to_type_label
          FROM ev
          LEFT JOIN relation_types r ON r.id = ev.predicate_id
          LEFT JOIN entities o ON o.id = ev.other_id
@@ -2468,21 +2523,24 @@ pub async fn entity_history(
              SELECT u.display_name AS actor_name, a.action
              FROM audit_events a
              LEFT JOIN users u ON u.id = a.actor_id
-             WHERE a.kb_id = $1
+             WHERE a.kb_id = ?
                -- 断言由抽取写入，从来不是人的决定：归因只问修正与推翻这两类事件，
                -- 否则后发生的人工裁决会被错安到当初那条断言头上
                AND ev.kind <> 'asserted'
-               AND a.action = ANY(CASE ev.kind
-                     WHEN 'corrected' THEN
-                       ARRAY['fact.close', 'conflict.close_old', 'ontology.predicate_adopted',
-                             -- 人工改区间（302）。少了这一条，人做的修正在
-                             -- 这条轴上归给「engine」——一个决策账本把人的
-                             -- 决定记成机器的，比不记还坏
-                             'fact.time_corrected', 'conflict.retime_new']
-                     -- 并入只可能由采纳造成，不会是 Review 里的拒绝
-                     WHEN 'merged' THEN ARRAY['ontology.predicate_adopted']
-                     ELSE ARRAY['fact.reject', 'conflict.reject_new',
-                                'ontology.adoption_reverted'] END)
+               -- OB 没有数组：`= ANY(CASE …)` 按 kind 摊成三条 OR。上面
+               -- `ev.kind <> 'asserted'` 已经滤掉 NULL，ELSE 分支不必再判空
+               AND ((ev.kind = 'corrected'
+                     AND a.action IN ('fact.close', 'conflict.close_old', 'ontology.predicate_adopted',
+                                      -- 人工改区间（302）。少了这一条，人做的修正在
+                                      -- 这条轴上归给「engine」——一个决策账本把人的
+                                      -- 决定记成机器的，比不记还坏
+                                      'fact.time_corrected', 'conflict.retime_new'))
+                    OR (ev.kind = 'merged'
+                        -- 并入只可能由采纳造成，不会是 Review 里的拒绝
+                        AND a.action IN ('ontology.predicate_adopted'))
+                    OR (ev.kind NOT IN ('corrected', 'merged')
+                        AND a.action IN ('fact.reject', 'conflict.reject_new',
+                                         'ontology.adoption_reverted')))
                AND (a.target_id = COALESCE(ev.supersedes, ev.id)
                     OR (a.action <> 'conflict.retime_new'
                         AND a.target_id IN (SELECT c.id FROM fact_conflicts c
@@ -2492,7 +2550,7 @@ pub async fn entity_history(
                     -- 审计里记着它写下的那一行，直接认。旧事实若因此被对账重画，
                     -- 那是引擎做的，不该算到这次决定头上
                     OR (a.action = 'conflict.retime_new'
-                        AND a.detail->>'corrected_fact_id' = ev.id::text)
+                        AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(a.detail, '$.corrected_fact_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = BIN_TO_UUID(ev.id))
                     -- 采纳与撤销都记在关系类型上、一次动作改一批事实，
                     -- 靠 fact_adoptions 精确关联到具体哪几条（corrected 事件
                     -- 是新行、merged 是旧行，两头都认）
@@ -2510,39 +2568,65 @@ pub async fn entity_history(
              JOIN chunks c ON c.id = fe.chunk_id
              JOIN documents d ON d.id = c.document_id
              WHERE fe.fact_id = ev.id
-             ORDER BY fe.doc_version DESC NULLS LAST LIMIT 1
+             ORDER BY (fe.doc_version IS NULL), fe.doc_version DESC LIMIT 1
          ) src ON true
          UNION ALL
-         SELECT NULL::uuid, rt.at, rt.kind, NULL::text,
-                NULL::text, NULL::text,
-                NULL::jsonb, NULL::timestamptz, NULL::text,
-                NULL::timestamptz, NULL::text,
-                NULL::real, u.display_name, NULL::text,
-                NULL::uuid, NULL::text, NULL::text,
+         SELECT CAST(NULL AS BINARY(16)), rt.at, rt.kind, CAST(NULL AS CHAR),
+                CAST(NULL AS CHAR), CAST(NULL AS CHAR),
+                CAST(NULL AS JSON), CAST(NULL AS DATETIME(6)), CAST(NULL AS CHAR),
+                CAST(NULL AS DATETIME(6)), CAST(NULL AS CHAR),
+                CAST(NULL AS FLOAT), u.display_name, CAST(NULL AS CHAR),
+                CAST(NULL AS BINARY(16)), CAST(NULL AS CHAR), CAST(NULL AS CHAR),
                 rt.from_type_label, rt.to_type_label
          FROM rt LEFT JOIN users u ON u.id = rt.actor_id
          UNION ALL
          -- 合并事件：没有谓词、没有区间、没有证据行，对方是另一个实体。
          -- 被合并掉的那一头仍留在 entities 里（revert_merge 要按原路搬回去），
          -- 所以这里拿得到名字；LEFT JOIN 只是防库被清理过
-         SELECT NULL::uuid, mg.at, mg.kind, NULL::text,
-                NULL::text, o.canonical_name,
-                NULL::jsonb, NULL::timestamptz, NULL::text,
-                NULL::timestamptz, NULL::text,
-                NULL::real, u.display_name, NULL::text,
-                NULL::uuid, NULL::text, NULL::text,
-                NULL::text, NULL::text
+         SELECT CAST(NULL AS BINARY(16)), mg.at, mg.kind, CAST(NULL AS CHAR),
+                CAST(NULL AS CHAR), o.canonical_name,
+                CAST(NULL AS JSON), CAST(NULL AS DATETIME(6)), CAST(NULL AS CHAR),
+                CAST(NULL AS DATETIME(6)), CAST(NULL AS CHAR),
+                CAST(NULL AS FLOAT), u.display_name, CAST(NULL AS CHAR),
+                CAST(NULL AS BINARY(16)), CAST(NULL AS CHAR), CAST(NULL AS CHAR),
+                CAST(NULL AS CHAR), CAST(NULL AS CHAR)
          FROM mg
          LEFT JOIN entities o ON o.id = mg.other_id
          LEFT JOIN users u ON u.id = mg.actor_id
          ) x
          -- 改类型与合并那两支没有 fact_id，同一刻的几行只靠它排不出先后（#646）：
-         -- 再按种类，最后按整行——两行连整行都一样，谁先谁后看不出差别
-         ORDER BY x.at DESC, x.fact_id, x.kind, x::text
-         LIMIT $3 OFFSET $4"
+         -- 再按种类，最后按整行——两行连整行都一样，谁先谁后看不出差别。
+         -- OB 没有 `x::text`（整行转文本），把各列按同一顺序拼起来等价
+         ORDER BY x.at DESC, x.fact_id, x.kind,
+                  CONCAT_WS(CHAR(1), x.direction, x.predicate_label, x.other_name,
+                            CAST(x.object_value AS CHAR), x.valid_from, x.valid_from_precision,
+                            x.valid_to, x.valid_to_precision, x.confidence, x.actor_name,
+                            x.action, x.document_id, x.filename, x.quote,
+                            x.from_type_label, x.to_type_label)
+         LIMIT ? OFFSET ?"
     ))
+    // EVENTS：ef×5、ev 子查询×1、rt×4、mg×10；主查询 act×1；LIMIT/OFFSET×2
+    .bind(entity_id)
+    .bind(entity_id)
     .bind(kb_id)
     .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -2551,7 +2635,25 @@ pub async fn entity_history(
     let (total,): (i64,) = sqlx::query_as(&format!(
         "{EVENTS} SELECT (SELECT count(*) FROM ev) + (SELECT count(*) FROM rt)                        + (SELECT count(*) FROM mg)"
     ))
+    .bind(entity_id)
+    .bind(entity_id)
     .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(entity_id)
     .bind(entity_id)
     .fetch_one(pool)
     .await?;
@@ -2569,7 +2671,7 @@ pub async fn entity_history(
 /// 且已被后继修正的死亡不重复记。
 #[allow(clippy::too_many_arguments)]
 pub async fn graph_changes(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     since: chrono::DateTime<chrono::Utc>,
     until: chrono::DateTime<chrono::Utc>,
@@ -2587,8 +2689,8 @@ pub async fn graph_changes(
                    f.recorded_at AS at,
                    CASE WHEN f.supersedes IS NULL THEN 'asserted' ELSE 'corrected' END AS kind
             FROM facts f
-            WHERE f.kb_id = $1 AND f.recorded_at >= $2 AND f.recorded_at < $3
-              AND ($4::uuid IS NULL OR f.subject_id = $4 OR f.object_id = $4)
+            WHERE f.kb_id = ? AND f.recorded_at >= ? AND f.recorded_at < ?
+              AND (? IS NULL OR f.subject_id = ? OR f.object_id = ?)
             UNION ALL
             SELECT f.id, f.subject_id, f.predicate_id, f.object_id, f.object_value, f.supersedes,
                    f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision, f.confidence,
@@ -2598,15 +2700,15 @@ pub async fn graph_changes(
                                        AND fa.reverted_at IS NULL)
                         THEN 'merged' ELSE 'rejected' END AS kind
             FROM facts f
-            WHERE f.kb_id = $1 AND f.invalidated_at >= $2 AND f.invalidated_at < $3
-              AND NOT EXISTS (SELECT 1 FROM facts s WHERE s.kb_id = $1 AND s.supersedes = f.id)
-              AND ($4::uuid IS NULL OR f.subject_id = $4 OR f.object_id = $4)
+            WHERE f.kb_id = ? AND f.invalidated_at >= ? AND f.invalidated_at < ?
+              AND NOT EXISTS (SELECT 1 FROM facts s WHERE s.kb_id = ? AND s.supersedes = f.id)
+              AND (? IS NULL OR f.subject_id = ? OR f.object_id = ?)
         )";
     Ok(sqlx::query_as(&format!(
         "{EVENTS}
          SELECT ev.id AS fact_id, ev.at, ev.kind,
                 ev.subject_id, s.canonical_name AS subject_name,
-                COALESCE(r.label, fact_surface_predicate(ev.id)) AS predicate_label, o.canonical_name AS object_name,
+                COALESCE(r.label, (CONVERT(fact_surface_predicate(ev.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate_label, o.canonical_name AS object_name,
                 ev.object_value, ev.valid_from, ev.valid_from_precision,
                 ev.valid_to, ev.valid_to_precision,
                 ev.confidence, src.document_id, src.filename, src.quote, src.quote_origin,
@@ -2617,7 +2719,7 @@ pub async fn graph_changes(
          LEFT JOIN entities o ON o.id = ev.object_id
          -- 前一次断言可能不在本次窗口里，不能靠相邻事件猜订正方向（#1348）。
          LEFT JOIN facts previous ON ev.kind = 'corrected' AND previous.id = ev.supersedes
-                                    AND previous.kb_id = $1
+                                    AND previous.kb_id = ?
          LEFT JOIN entities po ON po.id = previous.object_id
          LEFT JOIN LATERAL (
              SELECT d.id AS document_id, d.filename, fe.quote, c.origin AS quote_origin
@@ -2625,22 +2727,34 @@ pub async fn graph_changes(
              JOIN chunks c ON c.id = fe.chunk_id
              JOIN documents d ON d.id = c.document_id
              WHERE fe.fact_id = ev.id
-             ORDER BY fe.doc_version DESC NULLS LAST LIMIT 1
+             ORDER BY (fe.doc_version IS NULL), fe.doc_version DESC LIMIT 1
          ) src ON true
-         WHERE ($5::text[] IS NULL OR ev.kind = ANY($5))
+         WHERE (? IS NULL OR ev.kind IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(64) PATH '$')) _j))
            -- 实体的本名那条名字事实不算一次变化（0041）：每建一个实体就多一行「X known as X」，
            -- 限量的变更清单会被它挤满。新读到的别名、改名照样列出来
            AND NOT (coalesce(r.builtin AND r.key = 'known_as', false)
-                    AND lower(ev.object_value->>'value') = lower(s.canonical_name))
+                    AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(ev.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = lower(s.canonical_name))
          -- 同一事实可以在同一时刻写入并作废；事件种类也得参与排序才能稳定续页。
          ORDER BY ev.at DESC, ev.id, ev.kind
-         LIMIT $6 OFFSET $7"
+         LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
     .bind(since)
     .bind(until)
     .bind(entity_id)
-    .bind(kinds)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    .bind(since)
+    .bind(until)
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(entity_id)
+    .bind(kb_id)
+    // `? IS NULL` 只问「有没有给 kinds」，数组本身走下一个 JSON_TABLE 参数位
+    .bind(kinds.map(|_| 1i32))
+    .bind(crate::json_array(kinds.unwrap_or_default()))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

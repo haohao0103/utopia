@@ -13,8 +13,8 @@ async fn push(config: Value) -> anyhow::Result<Option<(usize, Vec<String>, bool)
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let [org, ws, kb, source, doc, chunk, known_id]: [Uuid; 7] =
         std::array::from_fn(|_| Uuid::now_v7());
     let text = serde_json::to_string(&json!({
@@ -22,21 +22,22 @@ async fn push(config: Value) -> anyhow::Result<Option<(usize, Vec<String>, bool)
         "e": [[PUSHED, "SourceFile", true], [KNOWN, "SourceFile", true]],
         "s": [[null, PUSHED, "path", null, "src/x.ts", null, null, null]],
         "n": []
-    }))?;
+    }))?
+    .replace('\'', "''");
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','identity-names');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','identity-names');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','identity-names');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'identity-names');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'identity-names');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'identity-names');
          INSERT INTO sources(id,kb_id,kind,name,config) VALUES
-             ('{source}','{kb}','statements','lore',$${config}$$::jsonb);
+             (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','lore',CAST('{config}' AS JSON));
          INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES
-             ('{doc}','{kb}','commit.json','x{doc}','{source}');
+             (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'commit.json','x{doc}',UUID_TO_BIN('{source}'));
          INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-             ('{chunk}','{kb}','{doc}',0,$${text}$$);"
+             (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'{text}');"
     ))
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,$3)")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES (?,?,?)")
         .bind(known_id)
         .bind(kb)
         .bind(KNOWN)
@@ -45,8 +46,16 @@ async fn push(config: Value) -> anyhow::Result<Option<(usize, Vec<String>, bool)
     let fact = utopia_store::names::record(&pool, kb, known_id, KNOWN, None, None)
         .await?
         .expect("a named entity gets a name fact");
-    utopia_store::name_vectors::set(&pool, kb, &[(fact, known_id, vec![1.0, 0.0, 0.0, 0.0])])
-        .await?;
+    utopia_store::name_vectors::set(
+        &pool,
+        kb,
+        &[(
+            fact,
+            known_id,
+            utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0, 0.0]),
+        )],
+    )
+    .await?;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -55,7 +64,7 @@ async fn push(config: Value) -> anyhow::Result<Option<(usize, Vec<String>, bool)
         post(move |Json(body): Json<Value>| async move {
             counted.fetch_add(1, Ordering::SeqCst);
             let inputs = body["input"].as_array().map_or(0, Vec::len);
-            Json(json!({"data": vec![json!({"embedding": [1.0, 0.0, 0.0, 0.0]}); inputs]}))
+            Json(json!({"data": vec![json!({"embedding": utopia_store::test_db::padded_embedding(&[1.0, 0.0, 0.0, 0.0])}); inputs]}))
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -87,23 +96,23 @@ async fn push(config: Value) -> anyhow::Result<Option<(usize, Vec<String>, bool)
         .await?;
 
     let reasons: Vec<String> = sqlx::query_scalar(
-        "SELECT reason FROM resolution_reviews WHERE kb_id = $1 ORDER BY reason",
+        "SELECT reason FROM resolution_reviews WHERE kb_id = ? ORDER BY reason",
     )
     .bind(kb)
     .fetch_all(&pool)
     .await?;
     let known_kept: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM name_vectors WHERE fact_id = $1)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM name_vectors WHERE fact_id = ?)")
             .bind(fact)
             .fetch_one(&pool)
             .await?;
 
     server.abort();
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id' = $1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -18,7 +18,7 @@
 
 use std::collections::HashSet;
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ struct Fixture {
     borders: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (organization, city, country) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (nova, orion, vega) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -62,17 +62,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (leads, acquired, merged_with) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (capital_of, borders) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'event-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'event-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'event-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'event-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'event-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'event-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -83,7 +83,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (city, "city", "City"),
         (country, "country", "Country"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -99,14 +99,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (borders, "borders", "eternal", true),
     ] {
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, is_symmetric)
-             VALUES ($1, $2, $3, $3, $4, $5)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, is_symmetric)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(id)
-        .bind(kb)
-        .bind(key)
-        .bind(temporal)
-        .bind(symmetric)
+        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(temporal).bind(symmetric)
         .execute(pool)
         .await?;
     }
@@ -118,7 +114,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (france, country, "France"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -143,12 +139,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn teardown(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -156,7 +152,7 @@ async fn teardown(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
 }
 
 async fn fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     predicate: Uuid,
@@ -175,9 +171,9 @@ async fn fact(
     .await?)
 }
 
-async fn span(pool: &PgPool, id: Uuid) -> anyhow::Result<Span> {
+async fn span(pool: &MySqlPool, id: Uuid) -> anyhow::Result<Span> {
     Ok(sqlx::query_as(
-        "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision FROM facts WHERE id = $1",
+        "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision FROM facts WHERE id = ?",
     )
     .bind(id)
     .fetch_one(pool)
@@ -186,7 +182,7 @@ async fn span(pool: &PgPool, id: Uuid) -> anyhow::Result<Span> {
 
 /// T 时刻某实体面板上的事实（按 id）。`None` = 每一刻
 async fn facts_at(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     entity: Uuid,
     at: Option<&str>,
@@ -197,7 +193,7 @@ async fn facts_at(
 }
 
 async fn holds(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     entity: Uuid,
     id: Uuid,
@@ -211,7 +207,7 @@ async fn an_event_is_one_moment_and_holds_through_the_bucket_it_names() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -294,7 +290,7 @@ async fn a_span_an_ending_or_an_unknown_end_given_to_an_event_collapses() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -367,7 +363,7 @@ async fn a_span_an_ending_or_an_unknown_end_given_to_an_event_collapses() -> any
         .await?;
         assert_eq!(span(&pool, unknown).await?, (None, None, None, None));
         let attested_to: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT attested_to FROM facts WHERE id = $1")
+            sqlx::query_scalar("SELECT attested_to FROM facts WHERE id = ?")
                 .bind(unknown)
                 .fetch_one(&pool)
                 .await?;
@@ -386,7 +382,7 @@ async fn an_undated_event_holds_at_no_moment_and_takes_a_date_when_one_arrives(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -430,11 +426,10 @@ async fn an_undated_event_holds_at_no_moment_and_takes_a_date_when_one_arrives(
         assert!(created);
         assert_ne!(dated, bare);
         let (supersedes, old_dead): (Option<Uuid>, bool) = sqlx::query_as(
-            "SELECT supersedes, (SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $2)
-               FROM facts WHERE id = $1",
+            "SELECT supersedes, (SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?)
+               FROM facts WHERE id = ?",
         )
-        .bind(dated)
-        .bind(bare)
+        .bind(bare).bind(dated)
         .fetch_one(&pool)
         .await?;
         assert_eq!(supersedes, Some(bare));
@@ -466,7 +461,7 @@ async fn an_eternal_relation_drops_its_dates_and_holds_at_every_moment() -> anyh
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -525,7 +520,7 @@ async fn a_row_written_before_the_rule_reads_as_its_start_bucket() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -534,7 +529,7 @@ async fn a_row_written_before_the_rule_reads_as_its_start_bucket() -> anyhow::Re
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                 valid_from, valid_from_precision, confidence, attested_from)
-             VALUES ($1, $2, $3, $4, $5, '2024-03-15T00:00:00Z', 'day', 0.9, '2024-04-01T00:00:00Z')",
+             VALUES (?, ?, ?, ?, ?, '2024-03-15T00:00:00Z', 'day', 0.9, '2024-04-01T00:00:00Z')",
         )
         .bind(legacy)
         .bind(f.kb)
@@ -559,7 +554,7 @@ async fn a_person_correcting_an_event_leaves_it_one_moment() -> anyhow::Result<(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -612,7 +607,7 @@ async fn a_derivation_reads_an_event_as_its_bucket_and_an_eternal_as_open() -> a
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -657,7 +652,7 @@ async fn a_derivation_reads_an_event_as_its_bucket_and_an_eternal_as_open() -> a
                 let row: Option<Span> = sqlx::query_as(
                     "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision
                        FROM derived_facts
-                      WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND object_id = $4
+                      WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND object_id = ?
                         AND invalidated_at IS NULL",
                 )
                 .bind(f.kb)

@@ -152,7 +152,11 @@ mod history_shows_the_merge_itself;
 mod human_type_decisions;
 mod materialization_is_serial;
 mod merge_direction_counts_live_facts_in_each_base;
-mod migration_0070_runs_under_any_search_path;
+// [OB-TODO] search_path 是 PG 专有会话机制（pg_restore 置空 search_path 的防护），
+// MySQL 模式没有对应物；整份守卫读 pg_catalog/pg_proc/pg_trigger，且被测的 0070/0091
+// 触发器函数在迁移链里尚是 [OB-TODO] 注释（阶段 1 遗留）。待 0070/0091 的 OB 形态
+// 定型后按 information_schema 重写并恢复。
+// mod migration_0070_runs_under_any_search_path;
 mod negative_binding_definition_edit;
 mod no_predicate_still_shows;
 mod ontology_regressions;
@@ -163,9 +167,11 @@ mod rss_full_content;
 mod rss_ledger_contract;
 mod same_name_peers_respects_as_of;
 mod search_entities_degree_respects_as_of;
+mod the_audit_ledger_is_append_only;
 mod the_backstop_can_be_raised;
 mod the_floor_under_retrieval;
 mod the_nearest_chunk_is_found_however_it_is_reached;
 mod the_second_clock_can_be_rewound;
 mod the_world_axis_reaches_the_second;
 mod tied_signatures_come_in_a_fixed_order;
+mod write_guards;

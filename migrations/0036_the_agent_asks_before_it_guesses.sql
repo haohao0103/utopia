@@ -6,7 +6,8 @@
 -- trace：   它看了什么：[{tool, args, note}]，一条一次查询。轨迹就是解释——
 --           「查了 A 的事实、读了两段原文、翻了台账里 Apple 的决定」。
 -- calls：   这一行在循环里花了几次模型调用；每库每天的循环预算按它算。
-ALTER TABLE agent_decisions
-    ADD COLUMN question TEXT,
-    ADD COLUMN trace    JSONB NOT NULL DEFAULT '[]',
-    ADD COLUMN calls    INT NOT NULL DEFAULT 0;
+ALTER TABLE agent_decisions ADD COLUMN question VARCHAR(255) ;
+
+ALTER TABLE agent_decisions ADD COLUMN trace JSON NOT NULL;
+
+ALTER TABLE agent_decisions ADD COLUMN calls INT NOT NULL DEFAULT 0;

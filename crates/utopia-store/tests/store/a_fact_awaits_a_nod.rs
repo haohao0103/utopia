@@ -4,7 +4,7 @@
 //! 一条活边。提议只进 `pending_facts`；人点头之后它才按抽取那条路进账本（事实 +
 //! 证据指回那句话 + 时态对账）；摇头之后同一个三元组不再被提。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -18,18 +18,18 @@ struct Fixture {
     chunk: Uuid,
 }
 
-async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn fixture(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'nod-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'nod-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'nod-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'nod-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'nod-test')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'nod-test')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
@@ -37,8 +37,8 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 总部只有一个：functional 让时态对账有事可做
     let hq = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, functional)
-         VALUES ($1, $2, 'headquartered_in', 'headquartered in', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, functional)
+         VALUES (?, ?, 'headquartered_in', 'headquartered in', TRUE)",
     )
     .bind(hq)
     .bind(kb)
@@ -50,7 +50,7 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
         (shenzhen, "Shenzhen"),
         (shanghai, "Shanghai"),
     ] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(name)
@@ -84,9 +84,9 @@ fn day(s: &str) -> chrono::DateTime<chrono::Utc> {
         .and_utc()
 }
 
-async fn live_facts(pool: &PgPool, kb: Uuid) -> anyhow::Result<i64> {
+async fn live_facts(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<i64> {
     let (n,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = $1 AND invalidated_at IS NULL")
+        sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = ? AND invalidated_at IS NULL")
             .bind(kb)
             .fetch_one(pool)
             .await?;
@@ -98,7 +98,7 @@ async fn a_remembered_fact_waits_for_a_nod() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = fixture(&pool).await?;
 
     let run = async {
@@ -152,7 +152,7 @@ async fn a_remembered_fact_waits_for_a_nod() -> anyhow::Result<()> {
         assert!(done.created, "确认该落一条新事实");
         assert_eq!(live_facts(&pool, f.kb).await?, 1);
         let (ev_chunk, ev_proposed): (Uuid, Option<String>) = sqlx::query_as(
-            "SELECT chunk_id, proposed_predicate FROM fact_evidence WHERE fact_id = $1",
+            "SELECT chunk_id, proposed_predicate FROM fact_evidence WHERE fact_id = ?",
         )
         .bind(done.fact_id)
         .fetch_one(&pool)
@@ -176,7 +176,7 @@ async fn a_remembered_fact_waits_for_a_nod() -> anyhow::Result<()> {
         //    拒绝记录按 (主语, 谓词, 宾语) 查，同一个宾语换日期照样被挡——
         //    所以换一个宾语实体来演接任
         let beijing = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'Beijing')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'Beijing')")
             .bind(beijing)
             .bind(f.kb)
             .execute(&pool)
@@ -189,7 +189,7 @@ async fn a_remembered_fact_waits_for_a_nod() -> anyhow::Result<()> {
         assert_eq!(moved.conflicts, 0, "先后清楚、置信够高，该自动闭合而不是进冲突");
         let (closed,): (i64,) = sqlx::query_as(
             "SELECT count(*) FROM facts
-              WHERE kb_id = $1 AND object_id = $2 AND invalidated_at IS NULL AND valid_to IS NOT NULL",
+              WHERE kb_id = ? AND object_id = ? AND invalidated_at IS NULL AND valid_to IS NOT NULL",
         )
         .bind(f.kb)
         .bind(f.shenzhen)
@@ -203,7 +203,7 @@ async fn a_remembered_fact_waits_for_a_nod() -> anyhow::Result<()> {
     // 删掉夹具自己建的 org，级联带走工作区、知识库与其余一切。
     // 从前只删知识库，每跑一次就在库里多留一对空的 org / workspace——
     // 「生产代码里没有删 org 这个动作」是对的，但夹具不是生产代码，自己建的自己收
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

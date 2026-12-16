@@ -3,30 +3,34 @@
 -- steps/sources 与实时 SSE 事件同构，历史回放与流式渲染共用一套组件。
 
 CREATE TABLE conversations (
-    id         UUID PRIMARY KEY,
-    kb_id      UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title      TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX conversations_kb_user_idx ON conversations (kb_id, user_id, updated_at DESC);
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
+    user_id BINARY(16) NOT NULL,
+    title TEXT NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT conversations_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT conversations_user_id_fkey FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE INDEX conversations_kb_user_idx ON conversations (kb_id, user_id, updated_at);
 
 CREATE TABLE conversation_messages (
-    id              UUID PRIMARY KEY,
-    conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    role            TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-    content         TEXT NOT NULL,
+    id BINARY(16) PRIMARY KEY,
+    conversation_id BINARY(16) NOT NULL,
+    role VARCHAR(255) NOT NULL CONSTRAINT conversation_messages_role_check CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
     -- 行动轨迹（工具调用步骤）与引用清单（历史回放；与 SSE step/sources 同构）
-    steps           JSONB NOT NULL DEFAULT '[]',
-    sources         JSONB NOT NULL DEFAULT '[]',
+    steps JSON NOT NULL,
+    sources JSON NOT NULL,
     -- 这一轮认下了哪些实体（id、名字、类型），下一轮回放它。
     -- **不回放整段工具结果**：那里面是 chunk 正文，每轮重复堆进上下文，几轮就
     -- 把窗口吃光。要回放的是身份——有了 id，下一轮直接调 entity_facts，不必从
     -- 名字重查；顺带治掉一个更隐蔽的毛病：同名歧义时两轮可能查到不同的实体，
     -- 于是前后两个答案讲的不是同一个节点
-    resolved        JSONB NOT NULL DEFAULT '[]'::jsonb,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX conversation_messages_conv_idx
-    ON conversation_messages (conversation_id, created_at);
+    resolved JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT conversation_messages_conversation_id_fkey FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE INDEX conversation_messages_conv_idx ON conversation_messages (conversation_id, created_at);

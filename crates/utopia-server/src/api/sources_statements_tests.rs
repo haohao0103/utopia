@@ -92,7 +92,7 @@ fn the_door_refuses_what_the_contract_has_no_slot_for() {
 }
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: crate::state::AppState,
     app: axum::Router,
     org: Uuid,
@@ -112,8 +112,8 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, user, source, api_source) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -124,15 +124,15 @@ impl Fixture {
         );
         // Only locally generated UUIDs are interpolated into fixture SQL.
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','statements-push-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','statements-push-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'statements-push-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'statements-push-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash)
-                 VALUES ('{user}','{org}','{user}@statements.test','statements-test','unused');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','observations');
-             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{user}','editor');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES
-                 ('{source}','{kb}','statements','robot-1'),
-                 ('{api_source}','{kb}','api','api-source');"
+                 VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@statements.test','statements-test','unused');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'observations');
+             INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES
+                 (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','robot-1', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{api_source}'),UUID_TO_BIN('{kb}'),'api','api-source', CAST('{{}}' AS JSON));"
         ))
         .execute(&pool)
         .await?;
@@ -253,7 +253,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -322,7 +322,7 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
 
     crate::pipeline::process_document(&f.state, doc.id).await?;
     let chunks: Vec<(String,)> =
-        sqlx::query_as("SELECT text FROM chunks WHERE document_id = $1 AND superseded_at IS NULL")
+        sqlx::query_as("SELECT text FROM chunks WHERE document_id = ? AND superseded_at IS NULL")
             .bind(doc.id)
             .fetch_all(&f.pool)
             .await?;
@@ -343,7 +343,7 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
         },
     )
     .await?;
-    let (status,): (String,) = sqlx::query_as("SELECT graph_status FROM documents WHERE id = $1")
+    let (status,): (String,) = sqlx::query_as("SELECT graph_status FROM documents WHERE id = ?")
         .bind(doc.id)
         .fetch_one(&f.pool)
         .await?;
@@ -351,7 +351,7 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
 
     let facts: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, phrase FROM facts
-          WHERE kb_id = $1 AND layer = 'open' AND invalidated_at IS NULL",
+          WHERE kb_id = ? AND layer = 'open' AND invalidated_at IS NULL",
     )
     .bind(f.kb)
     .fetch_all(&f.pool)
@@ -359,12 +359,11 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
     assert_eq!(facts.len(), 1, "{facts:?}");
     assert_eq!(facts[0].1, "is on");
     let (chunk_matches, quote_null, offsets_null): (bool, bool, bool) = sqlx::query_as(
-        "SELECT chunk_id = (SELECT id FROM chunks WHERE document_id = $2 AND superseded_at IS NULL),
+        "SELECT chunk_id = (SELECT id FROM chunks WHERE document_id = ? AND superseded_at IS NULL),
                 quote IS NULL, quote_start IS NULL AND quote_end IS NULL
-           FROM fact_evidence WHERE fact_id = $1",
+           FROM fact_evidence WHERE fact_id = ?",
     )
-    .bind(facts[0].0)
-    .bind(doc.id)
+    .bind(doc.id).bind(facts[0].0)
     .fetch_one(&f.pool)
     .await?;
     assert!(chunk_matches, "the evidence is the payload's own chunk");
@@ -374,7 +373,7 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
     );
     let (entities,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM entities
-          WHERE kb_id = $1 AND canonical_name IN ('cup-7', 'kitchen table')",
+          WHERE kb_id = ? AND canonical_name IN ('cup-7', 'kitchen table')",
     )
     .bind(f.kb)
     .fetch_one(&f.pool)
@@ -385,7 +384,7 @@ async fn a_pushed_statement_reaches_the_open_graph_without_a_model() -> anyhow::
     );
     // 时间词落成提及（0054 决定 3）：没有引文时在载荷自己里找，而不是走引文路退出
     let mentions: Vec<(String, String)> =
-        sqlx::query_as("SELECT text, role FROM time_mentions WHERE fact_id = $1")
+        sqlx::query_as("SELECT text, role FROM time_mentions WHERE fact_id = ?")
             .bind(facts[0].0)
             .fetch_all(&f.pool)
             .await?;
@@ -429,7 +428,7 @@ async fn a_second_push_under_the_same_identity_updates_in_place() -> anyhow::Res
         .await?
         .expect("still one document under the identity");
     let (versions,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM document_versions WHERE document_id = $1")
+        sqlx::query_as("SELECT count(*) FROM document_versions WHERE document_id = ?")
             .bind(doc.id)
             .fetch_one(&f.pool)
             .await?;
@@ -459,7 +458,7 @@ async fn a_re_push_that_moves_lines_to_58_70_reads_back_only_58_70() -> anyhow::
         crate::extraction::extract_document(&f.state, doc.id, proposer).await?;
     }
     let (cup,): (Uuid,) =
-        sqlx::query_as("SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = 'cup-7'")
+        sqlx::query_as("SELECT id FROM entities WHERE kb_id = ? AND canonical_name = 'cup-7'")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -554,7 +553,7 @@ async fn a_tombstone_marks_the_item_missing_and_a_new_push_revives_it() -> anyho
         .await?
         .expect("a tombstone marks, it does not delete");
     let missing: (bool, bool) = sqlx::query_as(
-        "SELECT missing_since IS NOT NULL, deleted_at IS NULL FROM documents WHERE id = $1",
+        "SELECT missing_since IS NOT NULL, deleted_at IS NULL FROM documents WHERE id = ?",
     )
     .bind(doc.id)
     .fetch_one(&f.pool)
@@ -571,7 +570,7 @@ async fn a_tombstone_marks_the_item_missing_and_a_new_push_revives_it() -> anyho
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["action"], "unchanged");
     let (revived,): (bool,) =
-        sqlx::query_as("SELECT missing_since IS NULL FROM documents WHERE id = $1")
+        sqlx::query_as("SELECT missing_since IS NULL FROM documents WHERE id = ?")
             .bind(doc.id)
             .fetch_one(&f.pool)
             .await?;
@@ -615,7 +614,7 @@ async fn an_api_tombstone_needs_only_its_external_id() -> anyhow::Result<()> {
         .await?
         .expect("the tombstone marks the document, it does not delete it");
     let (missing,): (bool,) =
-        sqlx::query_as("SELECT missing_since IS NOT NULL FROM documents WHERE id = $1")
+        sqlx::query_as("SELECT missing_since IS NOT NULL FROM documents WHERE id = ?")
             .bind(doc.id)
             .fetch_one(&f.pool)
             .await?;
@@ -758,7 +757,7 @@ async fn content_already_in_the_base_is_reported_as_a_duplicate() -> anyhow::Res
     )
     .await?;
     let upload: Uuid =
-        sqlx::query_scalar("SELECT id FROM documents WHERE kb_id = $1 AND source_id IS NULL")
+        sqlx::query_scalar("SELECT id FROM documents WHERE kb_id = ? AND source_id IS NULL")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -936,10 +935,10 @@ async fn an_identity_tombstoned_while_the_read_waits_for_its_row_reads_back_as_4
 
     // 未提交的墓碑握着行锁：读路由的查找看到的还是活的那行，随后卡在锁上
     let mut tombstone = f.pool.begin().await?;
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+    let holder: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
         .fetch_one(&mut *tombstone)
         .await?;
-    sqlx::query("UPDATE documents SET missing_since = now() WHERE id = $1")
+    sqlx::query("UPDATE documents SET missing_since = now(6) WHERE id = ?")
         .bind(doc.id)
         .execute(&mut *tombstone)
         .await?;
@@ -947,12 +946,14 @@ async fn an_identity_tombstoned_while_the_read_waits_for_its_row_reads_back_as_4
     let read = tokio::spawn(async move { read_back(app, kb, source, &token, "obs-000412").await });
     let mut waiting = false;
     for _ in 0..500 {
-        waiting = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        // OB 没有 pg_stat_activity：GV$OB_LOCKS 的 TR 请求行 ID2 = 持锁会话
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS` WHERE TYPE='TR' AND REQUEST<>'NONE' AND ID2=?",
         )
         .bind(holder)
         .fetch_one(&f.pool)
         .await?;
+        waiting = n > 0;
         if waiting {
             break;
         }

@@ -11,7 +11,7 @@ use super::*;
 
 async fn seed_document(f: &Fx, document: Uuid) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO documents(id,kb_id,filename,sha256) VALUES($1,$2,'target.md',repeat('0',64))",
+        "INSERT INTO documents(id,kb_id,filename,sha256) VALUES(?,?,'target.md',repeat('0',64))",
     )
     .bind(document)
     .bind(f.kb)
@@ -19,7 +19,7 @@ async fn seed_document(f: &Fx, document: Uuid) -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO chunks(id,kb_id,document_id,seq,text) \
-         VALUES($1,$2,$3,0,'The planned target is 95%, not a measured result.')",
+         VALUES(?,?,?,0,'The planned target is 95%, not a measured result.')",
     )
     .bind(Uuid::now_v7())
     .bind(f.kb)
@@ -33,7 +33,7 @@ async fn seed_document(f: &Fx, document: Uuid) -> anyhow::Result<()> {
 async fn two_turns(f: &Fx) -> anyhow::Result<String> {
     let first = f.ask("What is the documented target?").await?;
     assert!(first.contains("event: done"), "{first}");
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = ?")
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;
@@ -47,7 +47,7 @@ async fn stored_sources(f: &Fx) -> anyhow::Result<Vec<serde_json::Value>> {
     Ok(sqlx::query_scalar(
         "SELECT m.sources FROM conversation_messages m
            JOIN conversations c ON c.id = m.conversation_id
-          WHERE c.kb_id = $1 AND m.role = 'assistant'
+          WHERE c.kb_id = ? AND m.role = 'assistant'
           ORDER BY m.created_at",
     )
     .bind(f.kb)
@@ -109,7 +109,7 @@ async fn a_stopped_restatement_keeps_its_sources_live_and_after_reload() -> anyh
     seed_document(&f, document).await?;
     let first = f.ask("What is the documented target?").await?;
     assert!(first.contains("event: done"), "{first}");
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = ?")
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;

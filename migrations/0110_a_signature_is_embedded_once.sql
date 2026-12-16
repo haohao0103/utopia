@@ -1,3 +1,5 @@
+-- [OB] 向量列：PG 的不定维 vector 在 OB 上必须定维（不定维报 1064）。
+-- [OB] 本文件按 OB_VECTOR_DIM=1024 生成；换嵌入模型（维度不同）必须重建这些列。
 -- 一条短语签名的文本只嵌一次（#1097）。
 --
 -- 短语对齐给候选多的签名开短名单，要把签名的文本（短语 · 例句 · 引文）嵌入，再与属性的向量
@@ -10,9 +12,10 @@
 -- HNSW、不登记 `vector_index`。这是缓存不是账本——删了下一轮重嵌，结果一样——所以不进
 -- 0070 的同库责任面，也不随库导出。
 CREATE TABLE signature_vectors (
-    kb_id     UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    model     TEXT NOT NULL,
-    text_hash BYTEA NOT NULL,
-    embedding vector NOT NULL,
-    PRIMARY KEY (kb_id, model, text_hash)
-);
+    kb_id BINARY(16) NOT NULL,
+    model VARCHAR(128) NOT NULL,
+    text_hash BINARY(32) NOT NULL,
+    embedding VECTOR(1024) NOT NULL,
+    CONSTRAINT signature_vectors_pkey PRIMARY KEY (kb_id, model, text_hash),
+    CONSTRAINT signature_vectors_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

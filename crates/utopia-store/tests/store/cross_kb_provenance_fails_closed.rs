@@ -11,7 +11,8 @@
 //! 对方断言的拒绝窗口撞没。行指着的东西都真实存在，只是不在同一个库——
 //! 正是线上会遇到的形态（比如从 0070 之前的备份恢复进来的旧行）。
 
-use sqlx::{Acquire, PgPool};
+use crate::write_guards::{drop_write_guards, restore_write_guards, DB_SERIAL};
+use sqlx::{Acquire, MySqlPool};
 use uuid::Uuid;
 
 struct TwoKbs {
@@ -27,7 +28,7 @@ struct TwoKbs {
 }
 
 /// 两个库、每库一份文档一段一实体一事实——跨库引用需要的合法零件
-async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<TwoKbs> {
     let (org, ws, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -39,18 +40,18 @@ async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
     let (ent_a, ent_b) = (Uuid::now_v7(), Uuid::now_v7());
     let (fact_a, fact_b) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'crosskb-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'crosskb-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'crosskb-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'crosskb-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for kb in [a, b] {
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'crosskb-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'crosskb-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -60,7 +61,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
     for (id, kb, name) in [(doc_a, a, "a.md"), (doc_b, b, "b.md")] {
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-             VALUES ($1, $2, $3, $4, 'ready', $5)",
+             VALUES (?, ?, ?, ?, 'ready', ?)",
         )
         .bind(id)
         .bind(kb)
@@ -72,7 +73,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
     }
     for (id, kb, doc) in [(chunk_a, a, doc_a), (chunk_b, b, doc_b)] {
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'x')",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'x')",
         )
         .bind(id)
         .bind(kb)
@@ -81,14 +82,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
         .await?;
     }
     for (id, kb) in [(ent_a, a), (ent_b, b)] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'e')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'e')")
             .bind(id)
             .bind(kb)
             .execute(pool)
             .await?;
     }
     for (id, kb, subject, object) in [(fact_a, a, ent_a, ent_a), (fact_b, b, ent_b, ent_b)] {
-        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id, confidence) VALUES ($1, $2, $3, $4, 0.9)")
+        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id, confidence) VALUES (?, ?, ?, ?, 0.9)")
             .bind(id)
             .bind(kb)
             .bind(subject)
@@ -109,14 +110,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<TwoKbs> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &TwoKbs) -> anyhow::Result<()> {
+async fn cleanup(pool: &MySqlPool, f: &TwoKbs) -> anyhow::Result<()> {
     for kb in [f.a, f.b] {
-        sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
             .bind(kb)
             .execute(pool)
             .await?;
     }
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -128,15 +129,17 @@ async fn new_cross_kb_writes_are_rejected() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    // 造存量坏行的测试会整库摘掉守卫（见 write_guards）：拒绝窗口不能跟它撞上
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // 触发器是 0070 带来的：测试库可能还没迁移，这里先保证约束在场
-    utopia_store::db::migrate(&pool).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     // 事实引用别库段落：原生路径碰巧不会这么写，但 schema 从前不拦——现在拦
     let err = sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         VALUES ($1, $2, 'x', $3, 1)",
+         VALUES (?, ?, 'x', ?, 1)",
     )
     .bind(f.fact_a)
     .bind(f.chunk_b)
@@ -148,7 +151,7 @@ async fn new_cross_kb_writes_are_rejected() -> anyhow::Result<()> {
     // 只坏冗余文档指针那一头：段落同库、文档别库
     let err = sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         VALUES ($1, $2, 'x', $3, 1)",
+         VALUES (?, ?, 'x', ?, 1)",
     )
     .bind(f.fact_a)
     .bind(f.chunk_a)
@@ -160,7 +163,7 @@ async fn new_cross_kb_writes_are_rejected() -> anyhow::Result<()> {
     // 段落挂在别库文档下
     let err = sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-         VALUES ($1, $2, $3, 0, 'x')",
+         VALUES (?, ?, ?, 0, 'x')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -174,15 +177,13 @@ async fn new_cross_kb_writes_are_rejected() -> anyhow::Result<()> {
     assert!(err.is_err(), "add_evidence 的跨库配对必须被拒");
 
     // 过户：把文档挪到别的库，等于把指着它的行一次全变坏行
-    let err = sqlx::query("UPDATE documents SET kb_id = $2 WHERE id = $1")
-        .bind(f.doc_a)
-        .bind(f.b)
+    let err = sqlx::query("UPDATE documents SET kb_id = ? WHERE id = ?")
+        .bind(f.b).bind(f.doc_a)
         .execute(&pool)
         .await;
     assert!(err.is_err(), "documents.kb_id 过户必须被拒");
-    let err = sqlx::query("UPDATE facts SET kb_id = $2 WHERE id = $1")
-        .bind(f.fact_a)
-        .bind(f.b)
+    let err = sqlx::query("UPDATE facts SET kb_id = ? WHERE id = ?")
+        .bind(f.b).bind(f.fact_a)
         .execute(&pool)
         .await;
     assert!(err.is_err(), "facts.kb_id 过户必须被拒");
@@ -190,7 +191,7 @@ async fn new_cross_kb_writes_are_rejected() -> anyhow::Result<()> {
     // 同库的正常写入不受影响（防误伤）
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         VALUES ($1, $2, 'ok', $3, 1)",
+         VALUES (?, ?, 'ok', ?, 1)",
     )
     .bind(f.fact_a)
     .bind(f.chunk_a)
@@ -207,43 +208,58 @@ async fn malformed_existing_rows_fail_the_export_closed() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     // 存量坏行：触发器只拦落在它之后的写，这种行只能绕过它造——导出侧要接住。
-    // SET LOCAL 只在本事务内关触发器，提交即恢复，不会撞掉并行测试的断言窗口
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL session_replication_role = 'replica'")
-        .execute(&mut *tx)
-        .await?;
+    // OB 没有事务级 session_replication_role：外键检查关掉也管不住 0138 的
+    // kbguard_* 触发器，得先把守卫整库摘掉、造完再整份重放装回去（write_guards）。
+    // 装回必须在中途失败时也发生，否则共享库上的守卫会一直缺着。
+    drop_write_guards(&pool).await?;
+    let stray_chunk = Uuid::now_v7();
+    let made: anyhow::Result<()> = async {
+        let mut conn = pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
+            .execute(&mut *tx)
+            .await?;
 
-    // 只坏段落那一头：fact_a → chunk_b（文档指针留 NULL，隔离变量）
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES ($1, $2)")
-        .bind(f.fact_a)
-        .bind(f.chunk_b)
-        .execute(&mut *tx)
-        .await?;
-    // 只坏冗余文档指针：fact_b → chunk_b 本身同库，指针却指 a 的文档
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES ($1, $2, $3)")
+        // 只坏段落那一头：fact_a → chunk_b（文档指针留 NULL，隔离变量）
+        sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES (?, ?)")
+            .bind(f.fact_a)
+            .bind(f.chunk_b)
+            .execute(&mut *tx)
+            .await?;
+        // 只坏冗余文档指针：fact_b → chunk_b 本身同库，指针却指 a 的文档
+        sqlx::query(
+            "INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES (?, ?, ?)",
+        )
         .bind(f.fact_b)
         .bind(f.chunk_b)
         .bind(f.doc_a)
         .execute(&mut *tx)
         .await?;
-    // 段落挂在别库文档下
-    let stray_chunk = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 9, 'stray')",
-    )
-    .bind(stray_chunk)
-    .bind(f.b)
-    .bind(f.doc_a)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    drop(conn);
+        // 段落挂在别库文档下
+        sqlx::query(
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 9, 'stray')",
+        )
+        .bind(stray_chunk)
+        .bind(f.b)
+        .bind(f.doc_a)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+            .execute(&mut *conn)
+            .await?;
+        drop(conn);
+        Ok(())
+    }
+    .await;
+    restore_write_guards(&pool).await?;
+    made?;
 
     // 体检：库 A 坏在 evidence.chunk，库 B 坏在 evidence.document 与 chunk.document
     let err_a = utopia_store::export::provenance_integrity(&mut pool.begin().await?, f.a).await;
@@ -279,12 +295,12 @@ async fn malformed_existing_rows_fail_the_export_closed() -> anyhow::Result<()> 
     );
 
     // 清掉坏行，导出立刻恢复——拒的是坏行，不是库本身
-    sqlx::query("DELETE FROM fact_evidence WHERE fact_id IN ($1, $2)")
+    sqlx::query("DELETE FROM fact_evidence WHERE fact_id IN (?, ?)")
         .bind(f.fact_a)
         .bind(f.fact_b)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM chunks WHERE id = $1")
+    sqlx::query("DELETE FROM chunks WHERE id = ?")
         .bind(stray_chunk)
         .execute(&pool)
         .await?;

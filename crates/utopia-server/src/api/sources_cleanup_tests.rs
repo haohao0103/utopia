@@ -16,7 +16,7 @@ use utopia_store::graph::Validity;
 use uuid::Uuid;
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     app: axum::Router,
     org: Uuid,
     kb: Uuid,
@@ -32,8 +32,8 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, user, source) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -44,13 +44,13 @@ impl Fixture {
         // Only locally generated UUIDs are interpolated into fixture SQL.
         // The base keeps the column default: materialized inference is on (0050).
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','cleanup-settle-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','cleanup-settle-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'cleanup-settle-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'cleanup-settle-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash)
-                 VALUES ('{user}','{org}','{user}@cleanup.test','cleanup-test','unused');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','observations');
-             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{user}','editor');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','api','robot-1');"
+                 VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@cleanup.test','cleanup-test','unused');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'observations');
+             INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'api','robot-1', CAST('{{}}' AS JSON));"
         ))
         .execute(&pool)
         .await?;
@@ -144,7 +144,7 @@ impl Fixture {
         let (doc, chunk, thing) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO documents (id, kb_id, source_id, filename, sha256, external_key, status)
-             VALUES ($1, $2, $3, $4, $5, $6, 'ready')",
+             VALUES (?, ?, ?, ?, ?, ?, 'ready')",
         )
         .bind(doc)
         .bind(self.kb)
@@ -155,7 +155,7 @@ impl Fixture {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
         )
         .bind(chunk)
         .bind(self.kb)
@@ -164,7 +164,7 @@ impl Fixture {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(thing)
         .bind(self.kb)
@@ -209,7 +209,7 @@ impl Fixture {
     /// 这样东西此刻还挂着规则的结论吗
     async fn concluded(&self, thing: Uuid) -> anyhow::Result<bool> {
         let (n,): (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM derived_facts WHERE subject_id = $1 AND invalidated_at IS NULL",
+            "SELECT count(*) FROM derived_facts WHERE subject_id = ? AND invalidated_at IS NULL",
         )
         .bind(thing)
         .fetch_one(&self.pool)
@@ -219,7 +219,7 @@ impl Fixture {
 
     async fn conclusion_ids(&self, thing: Uuid) -> anyhow::Result<Vec<Uuid>> {
         Ok(sqlx::query_scalar(
-            "SELECT id FROM derived_facts WHERE subject_id = $1 AND invalidated_at IS NULL ORDER BY id",
+            "SELECT id FROM derived_facts WHERE subject_id = ? AND invalidated_at IS NULL ORDER BY id",
         )
         .bind(thing)
         .fetch_all(&self.pool)
@@ -228,11 +228,11 @@ impl Fixture {
 
     async fn cleanup(self) -> anyhow::Result<()> {
         // 库先走：删除记录（document_deletions）随库级联，它记着删的人，人要留到最后
-        sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
             .bind(self.kb)
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -280,7 +280,7 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["deleted"], json!(1));
         let (gone,): (bool,) =
-            sqlx::query_as("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?")
                 .bind(reading)
                 .fetch_one(&f.pool)
                 .await?;

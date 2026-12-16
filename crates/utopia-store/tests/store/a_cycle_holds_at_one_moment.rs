@@ -20,7 +20,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::reasoning;
 use uuid::Uuid;
@@ -38,21 +38,21 @@ struct Fixture {
     located_in: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, user) = (Uuid::now_v7(), Uuid::now_v7());
     let (part_of, merged_into, located_in) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'cycle-time-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'cycle-time-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'cycle-time-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'cycle-time-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'cycle-time-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'cycle-time-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -60,7 +60,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name)
-         VALUES ($1, $2, $3, '', 'Cycle Reviewer')",
+         VALUES (?, ?, ?, '', 'Cycle Reviewer')",
     )
     .bind(user)
     .bind(org)
@@ -68,7 +68,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
@@ -80,13 +80,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (located_in, "located_in", "eternal"),
     ] {
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, is_transitive)
-             VALUES ($1, $2, $3, $3, $4, TRUE)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, is_transitive)
+             VALUES (?, ?, ?, ?, ?, TRUE)",
         )
-        .bind(id)
-        .bind(kb)
-        .bind(key)
-        .bind(temporal)
+        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(temporal)
         .execute(pool)
         .await?;
     }
@@ -101,10 +98,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -115,7 +112,7 @@ async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> 
     Ok(id)
 }
 
-async fn entities<const N: usize>(pool: &PgPool, f: &Fixture) -> anyhow::Result<[Uuid; N]> {
+async fn entities<const N: usize>(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<[Uuid; N]> {
     let mut out = [Uuid::nil(); N];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = entity(pool, f, &format!("E{i}")).await?;
@@ -148,7 +145,7 @@ fn span<'a>(from: &'a str, to: Option<&'a str>) -> When<'a> {
 }
 
 async fn fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     (s, p, o): (Uuid, Uuid, Uuid),
     w: When<'_>,
@@ -163,7 +160,7 @@ async fn fact(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                             valid_from, valid_from_precision, valid_to, valid_to_precision,
                             attested_from, attested_to)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), $11)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, now(6)), ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -182,15 +179,15 @@ async fn fact(
 }
 
 /// open 的环，每个是排过序的事实集合
-async fn open_cycles(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<Vec<Uuid>>> {
-    let rows: Vec<Vec<Uuid>> = sqlx::query_scalar(
+async fn open_cycles(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<Vec<Vec<Uuid>>> {
+    let rows: Vec<sqlx::types::Json<Vec<Uuid>>> = sqlx::query_scalar(
         "SELECT path FROM axiom_violations
-          WHERE kb_id = $1 AND kind = 'cycle' AND status = 'open'",
+          WHERE kb_id = ? AND kind = 'cycle' AND status = 'open'",
     )
     .bind(f.kb)
     .fetch_all(pool)
     .await?;
-    let mut out: Vec<Vec<Uuid>> = rows.into_iter().map(sorted).collect();
+    let mut out: Vec<Vec<Uuid>> = rows.into_iter().map(|r| sorted(r.0)).collect();
     out.sort();
     Ok(out)
 }
@@ -206,7 +203,7 @@ macro_rules! with_fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(());
         };
-        let $pool = PgPool::connect(&url).await?;
+        let $pool = utopia_store::test_db::pool(&url).await?;
         let fixture = seed(&$pool).await?;
         let result = {
             let $f = &fixture;
@@ -215,11 +212,11 @@ macro_rules! with_fixture {
         };
         // 先拆库：裁决行的 decided_by 指着这个组织的用户，而删组织时用户与库的
         // 级联谁先谁后不保证
-        sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
             .bind(fixture.kb)
             .execute(&$pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(fixture.org)
             .execute(&$pool)
             .await?;
@@ -420,7 +417,7 @@ async fn an_eternal_predicate_has_no_time_to_tell_apart() -> anyhow::Result<()> 
         assert_eq!(open_cycles(pool, f).await?, vec![sorted(vec![ab, ba])]);
 
         let set = |t: &'static str| {
-            sqlx::query("UPDATE relation_types SET temporal = $1 WHERE id = $2")
+            sqlx::query("UPDATE relation_types SET temporal = ? WHERE id = ?")
                 .bind(t)
                 .bind(f.located_in)
         };
@@ -469,7 +466,7 @@ async fn decisions_on_a_cycle_still_hold() -> anyhow::Result<()> {
         reasoning::run(pool, f.kb).await?;
         let id = || async {
             sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM axiom_violations WHERE kb_id = $1 AND kind = 'cycle'",
+                "SELECT id FROM axiom_violations WHERE kb_id = ? AND kind = 'cycle'",
             )
             .bind(f.kb)
             .fetch_one(pool)
@@ -491,7 +488,7 @@ async fn decisions_on_a_cycle_still_hold() -> anyhow::Result<()> {
         fact(pool, f, (q, f.part_of, p), span("2020-06-01", None)).await?;
         reasoning::run(pool, f.kb).await?;
         let open: Uuid = sqlx::query_scalar(
-            "SELECT id FROM axiom_violations WHERE kb_id = $1 AND kind = 'cycle' AND status = 'open'",
+            "SELECT id FROM axiom_violations WHERE kb_id = ? AND kind = 'cycle' AND status = 'open'",
         )
         .bind(f.kb)
         .fetch_one(pool)
@@ -502,7 +499,7 @@ async fn decisions_on_a_cycle_still_hold() -> anyhow::Result<()> {
         assert!(open_cycles(pool, f).await?.is_empty());
         let resolved: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'cycle' AND status = 'resolved'",
+              WHERE kb_id = ? AND kind = 'cycle' AND status = 'resolved'",
         )
         .bind(f.kb)
         .fetch_one(pool)

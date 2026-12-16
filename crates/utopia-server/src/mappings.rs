@@ -163,7 +163,7 @@ async fn describe_data(
 /// 内置本体包里——0009 之后建库不再自带类。没有它们，下面的 `type_id` 查不到，
 /// 每条提议都被 `continue` 吞掉，页面只说"已排队"就再无下文（#223）。
 /// 所以探索前把两个类补上：builtin，描述给抽取提示词，本体页可以改
-pub(crate) async fn ensure_concept_types(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<()> {
+pub(crate) async fn ensure_concept_types(pool: &sqlx::MySqlPool, kb_id: Uuid) -> anyhow::Result<()> {
     for (key, label, description) in [
         (
             "metric",
@@ -177,15 +177,11 @@ pub(crate) async fn ensure_concept_types(pool: &sqlx::PgPool, kb_id: Uuid) -> an
         ),
     ] {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label, builtin, description)
-             SELECT $1, $2, $3, $4, TRUE, $5
-             WHERE NOT EXISTS (SELECT 1 FROM entity_types WHERE kb_id = $2 AND key = $3)",
+            "INSERT INTO entity_types (id, kb_id, `key`, label, builtin, description)
+             SELECT ?, ?, ?, ?, TRUE, ?
+             WHERE NOT EXISTS (SELECT 1 FROM entity_types WHERE kb_id = ? AND `key` = ?)",
         )
-        .bind(Uuid::now_v7())
-        .bind(kb_id)
-        .bind(key)
-        .bind(label)
-        .bind(description)
+        .bind(Uuid::now_v7()).bind((kb_id).clone()).bind((key).clone()).bind(label).bind(description).bind((kb_id).clone()).bind((key).clone())
         .execute(pool)
         .await?;
     }
@@ -282,7 +278,7 @@ async fn explore(state: &AppState, kb_id: Uuid, run: Uuid) -> anyhow::Result<()>
     let existing: Vec<(String,)> = sqlx::query_as(
         "SELECT e.canonical_name FROM entities e
          JOIN entity_types t ON t.id = e.type_id
-         WHERE e.kb_id = $1 AND e.merged_into IS NULL AND t.key IN ('metric','dimension')
+         WHERE e.kb_id = ? AND e.merged_into IS NULL AND t.key IN ('metric','dimension')
          ORDER BY e.canonical_name LIMIT 100",
     )
     .bind(kb_id)
@@ -378,7 +374,7 @@ async fn explore(state: &AppState, kb_id: Uuid, run: Uuid) -> anyhow::Result<()>
             }
         };
         let type_id: Option<(Uuid,)> =
-            sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = $1 AND key = $2")
+            sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = ? AND `key` = ?")
                 .bind(kb_id)
                 .bind(kind)
                 .fetch_optional(&state.pool)

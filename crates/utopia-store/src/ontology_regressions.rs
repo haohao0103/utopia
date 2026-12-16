@@ -1,7 +1,7 @@
 //! 0061 cut 2 的第一片：人的例子比较现有对齐账本，不额外调用模型。
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{MySqlConnection, MySqlPool};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -49,7 +49,7 @@ pub struct CaseView {
 }
 
 /// The workbench reads saved results and live source labels without evaluating or writing.
-pub async fn views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<CaseView>> {
+pub async fn views(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<CaseView>> {
     Ok(sqlx::query_as(
         "SELECT c.*, CASE WHEN c.expected_property_id IS NULL THEN 'none' ELSE 'bound' END AS expected_binding,
                 f.subject_id, s.canonical_name AS subject_label, f.phrase,
@@ -63,9 +63,9 @@ pub async fn views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<CaseView>> {
          LEFT JOIN entities o ON o.kb_id=f.kb_id AND o.id=f.object_id
          LEFT JOIN relation_types expected ON expected.kb_id=c.kb_id AND expected.id=c.expected_property_id
          LEFT JOIN relation_types actual ON actual.kb_id=c.kb_id
-           AND actual.id=(c.last_result->>'actual_property_id')::uuid
+           AND actual.id=UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(c.last_result, '$.actual_property_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs))
          LEFT JOIN users u ON u.id=c.created_by
-         WHERE c.kb_id=$1 AND f.layer='open' AND f.invalidated_at IS NULL
+         WHERE c.kb_id=? AND f.layer='open' AND f.invalidated_at IS NULL
          ORDER BY c.created_at DESC,c.id",
     )
     .bind(kb_id)
@@ -73,10 +73,10 @@ pub async fn views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<CaseView>> {
     .await?)
 }
 
-pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Case>> {
+pub async fn list(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<Case>> {
     Ok(sqlx::query_as(
         "SELECT c.*, CASE WHEN c.expected_property_id IS NULL THEN 'none' ELSE 'bound' END AS expected_binding
-        FROM ontology_regression_cases c WHERE c.kb_id=$1
+        FROM ontology_regression_cases c WHERE c.kb_id=?
         AND EXISTS(SELECT 1 FROM facts f WHERE f.id=c.statement_id AND f.kb_id=c.kb_id
           AND f.layer='open' AND f.invalidated_at IS NULL) ORDER BY c.created_at DESC,c.id",
     )
@@ -85,10 +85,10 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Case>> {
     .await?)
 }
 
-pub async fn get(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Option<Case>> {
+pub async fn get(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<Option<Case>> {
     Ok(
         sqlx::query_as("SELECT *, CASE WHEN expected_property_id IS NULL THEN 'none' ELSE 'bound' END AS expected_binding
-            FROM ontology_regression_cases WHERE kb_id=$1 AND id=$2")
+            FROM ontology_regression_cases WHERE kb_id=? AND id=?")
             .bind(kb_id)
             .bind(id)
             .fetch_optional(pool)
@@ -96,7 +96,7 @@ pub async fn get(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Option<Case>
     )
 }
 
-pub async fn add(pool: &PgPool, kb_id: Uuid, case: NewCase<'_>) -> AppResult<Uuid> {
+pub async fn add(pool: &MySqlPool, kb_id: Uuid, case: NewCase<'_>) -> AppResult<Uuid> {
     let mut tx = pool.begin().await?;
     let id = add_on(&mut tx, kb_id, case).await?;
     tx.commit().await?;
@@ -105,7 +105,7 @@ pub async fn add(pool: &PgPool, kb_id: Uuid, case: NewCase<'_>) -> AppResult<Uui
 
 /// Adoption calls this in its own transaction so marking a proposal adopted and keeping
 /// its examples cannot commit separately. Duplicate requests retain the first actor/origin.
-pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> AppResult<Uuid> {
+pub async fn add_on(conn: &mut MySqlConnection, kb_id: Uuid, case: NewCase<'_>) -> AppResult<Uuid> {
     if !matches!(
         (case.expected_property_id, case.expected_direction),
         (None, None) | (Some(_), Some("forward" | "reverse"))
@@ -123,8 +123,8 @@ pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> 
     }
     let value: Option<bool> = sqlx::query_scalar(
         "SELECT object_id IS NULL FROM facts
-        WHERE kb_id=$1 AND id=$2 AND layer='open' AND invalidated_at IS NULL
-          AND nullif(btrim(phrase),'') IS NOT NULL FOR SHARE",
+        WHERE kb_id=? AND id=? AND layer='open' AND invalidated_at IS NULL
+          AND nullif(TRIM(phrase),'') IS NOT NULL LOCK IN SHARE MODE",
     )
     .bind(kb_id)
     .bind(case.statement_id)
@@ -133,7 +133,7 @@ pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> 
     let value = value.ok_or(AppError::NotFound)?;
     if let Some(property) = case.expected_property_id {
         let kind: Option<String> = sqlx::query_scalar(
-            "SELECT kind FROM relation_types WHERE kb_id=$1 AND id=$2 FOR SHARE",
+            "SELECT kind FROM relation_types WHERE kb_id=? AND id=? LOCK IN SHARE MODE",
         )
         .bind(kb_id)
         .bind(property)
@@ -149,27 +149,33 @@ pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> 
     }
     // DO NOTHING followed by SELECT observes a concurrent inserter after its commit,
     // without turning an idempotent retry into an edit of the original confirmation.
-    let inserted: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO ontology_regression_cases
+    // OB 没有 RETURNING：INSERT IGNORE 顶替 DO NOTHING，rows_affected = 0 就是撞了键
+    let new_id = Uuid::now_v7();
+    let res = sqlx::query(
+        "INSERT IGNORE INTO ontology_regression_cases
         (id,kb_id,statement_id,expected_property_id,expected_direction,created_by,origin)
-        VALUES($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT DO NOTHING RETURNING id",
+        VALUES(?,?,?,?,?,?,?)",
     )
-    .bind(Uuid::now_v7())
+    .bind(new_id)
     .bind(kb_id)
     .bind(case.statement_id)
     .bind(case.expected_property_id)
     .bind(case.expected_direction)
     .bind(case.created_by)
     .bind(case.origin)
-    .fetch_optional(&mut *conn)
+    .execute(&mut *conn)
     .await?;
+    let inserted: Option<Uuid> = if res.rows_affected() > 0 {
+        Some(new_id)
+    } else {
+        None
+    };
     let id = match inserted {
         Some(id) => id,
         None => {
             sqlx::query_scalar(
-                "SELECT id FROM ontology_regression_cases WHERE kb_id=$1 AND statement_id=$2
-            AND expected_property_id IS NOT DISTINCT FROM $3 AND expected_direction IS NOT DISTINCT FROM $4",
+                "SELECT id FROM ontology_regression_cases WHERE kb_id=? AND statement_id=?
+            AND (expected_property_id <=> ?) AND (expected_direction <=> ?)",
             )
             .bind(kb_id)
             .bind(case.statement_id)
@@ -181,7 +187,7 @@ pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> 
     };
     // A pre-existing decision is reported at its original time, never as a new model check.
     sqlx::query(&format!(
-        "{} AND c.id=$2 AND c.last_checked_at IS NULL",
+        "{} AND c.id=? AND c.last_checked_at IS NULL",
         record_sql(false)
     ))
     .bind(kb_id)
@@ -195,36 +201,44 @@ pub async fn add_on(conn: &mut PgConnection, kb_id: Uuid, case: NewCase<'_>) -> 
 // Comparing a case never changes a binding. Only positive cases retain the human-bound
 // exception; a negative case records that disagreement explicitly as a failure.
 fn record_sql(fresh: bool) -> String {
-    let checked_at = if fresh { "now()" } else { "b.decided_at" };
+    let checked_at = if fresh { "now(6)" } else { "b.decided_at" };
+    // OB 没有 UPDATE ... FROM：换 UPDATE ... JOIN。jsonb_build_object 换 JSON_OBJECT，
+    // UUID / 时间转文本保持 last_result 的 JSON 形状与 PG 版一致。
+    // 布尔要 CAST 成 JSON 再进 JSON_OBJECT：MySQL / OB 的布尔表达式是 TINYINT 0/1，
+    // 直接放进 JSON_OBJECT 得到的是数字而不是 true / false（PG 的 jsonb_build_object 没有这层）
     format!("UPDATE ontology_regression_cases c
-    SET last_checked_at={checked_at},
-        last_result=jsonb_build_object('passed',coalesce(CASE WHEN c.expected_property_id IS NULL THEN b.status='none'
-          ELSE (b.decided_by='person' AND b.status='bound') OR
-          (b.status='bound' AND b.relation_type_id=c.expected_property_id AND b.direction=c.expected_direction) END,false),
-          'human_bound',c.expected_property_id IS NOT NULL AND b.decided_by='person' AND b.status='bound',
-          'conflict',CASE WHEN c.expected_property_id IS NULL AND b.decided_by='person' AND b.status='bound' THEN 'human_binding' END,
-          'actual_property_id',b.relation_type_id,
-          'actual_direction',b.direction,'status',b.status,'decided_at',b.decided_at)
-    FROM facts f JOIN entities s ON s.id=f.subject_id AND s.kb_id=f.kb_id
+    JOIN facts f ON f.id=c.statement_id AND f.kb_id=c.kb_id
+    JOIN entities s ON s.id=f.subject_id AND s.kb_id=f.kb_id
     LEFT JOIN entities o ON o.id=f.object_id AND o.kb_id=f.kb_id
     JOIN phrase_bindings b ON b.kb_id=f.kb_id
-      AND b.phrase=lower(btrim(regexp_replace(f.phrase,'\\s+',' ','g')))
-      AND b.subject_type_id IS NOT DISTINCT FROM s.type_id
-      AND b.object_type_id IS NOT DISTINCT FROM o.type_id
+      AND b.phrase=lower(TRIM(REGEXP_REPLACE(f.phrase,'\\\\s+',' ')))
+      AND b.subject_type_id <=> s.type_id
+      AND b.object_type_id <=> o.type_id
       AND b.object_is_value=(f.object_id IS NULL)
-    WHERE c.kb_id=$1 AND c.statement_id=f.id AND f.kb_id=c.kb_id
+    SET c.last_checked_at={checked_at},
+        c.last_result=JSON_OBJECT('passed',IF(coalesce(CASE WHEN c.expected_property_id IS NULL THEN b.status='none'
+          ELSE (b.decided_by='person' AND b.status='bound') OR
+          (b.status='bound' AND b.relation_type_id=c.expected_property_id AND b.direction=c.expected_direction) END,false),
+          CAST('true' AS JSON),CAST('false' AS JSON)),
+          'human_bound',IF(c.expected_property_id IS NOT NULL AND b.decided_by='person' AND b.status='bound',
+          CAST('true' AS JSON),CAST('false' AS JSON)),
+          'conflict',CASE WHEN c.expected_property_id IS NULL AND b.decided_by='person' AND b.status='bound' THEN 'human_binding' END,
+          'actual_property_id',BIN_TO_UUID(b.relation_type_id),
+          'actual_direction',b.direction,'status',b.status,
+          'decided_at',DATE_FORMAT(b.decided_at,'%Y-%m-%dT%H:%i:%s.%f+00:00'))
+    WHERE c.kb_id=?
       AND f.layer='open' AND f.invalidated_at IS NULL")
 }
 
 pub async fn record_for_signature(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
     sig: &PhraseSignature,
 ) -> AppResult<()> {
     sqlx::query(&format!(
-        "{} AND b.phrase=$2
-        AND b.subject_type_id IS NOT DISTINCT FROM $3 AND b.object_type_id IS NOT DISTINCT FROM $4
-        AND b.object_is_value=$5",
+        "{} AND b.phrase=?
+        AND (b.subject_type_id <=> ?) AND (b.object_type_id <=> ?)
+        AND b.object_is_value=?",
         record_sql(true)
     ))
     .bind(kb_id)
@@ -243,7 +257,7 @@ pub async fn record_for_signature(
 
 /// Capture protected human choices when production skips them, without re-reading cached
 /// agent outputs as though they had just been evaluated after an unsuccessful model call.
-pub async fn record_human(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
+pub async fn record_human(pool: &MySqlPool, kb_id: Uuid) -> AppResult<()> {
     sqlx::query(&format!("{} AND b.decided_by='person'", record_sql(true)))
         .bind(kb_id)
         .execute(pool)

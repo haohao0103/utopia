@@ -12,7 +12,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::ontology::{self, EmbedField, TypeKind};
 use uuid::Uuid;
 
@@ -21,20 +21,20 @@ async fn an_embedded_row_with_surrounding_whitespace_stays_embedded() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (place, located) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'trim-stale-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'trim-stale-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'trim-stale-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'trim-stale-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'trim-stale-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'trim-stale-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -44,16 +44,16 @@ async fn an_embedded_row_with_surrounding_whitespace_stays_embedded() -> anyhow:
     let result = async {
         // schema.org 导进来的样子：描述结尾一个换行加一串空格；label 首尾再夹个制表符
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label, description)
-             VALUES ($1, $2, 'place', E'\\tPlace\\t', E'Entities that have a somewhat fixed, physical extension.\\n      ')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label, description)
+             VALUES (?, ?, 'place', '\\tPlace\\t', 'Entities that have a somewhat fixed, physical extension.\\n      ')",
         )
         .bind(place)
         .bind(kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, description)
-             VALUES ($1, $2, 'located_in', 'located in', E'\\n  The place something is in.\\n')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, description)
+             VALUES (?, ?, 'located_in', 'located in', '\\n  The place something is in.\\n')",
         )
         .bind(located)
         .bind(kb)
@@ -64,7 +64,11 @@ async fn an_embedded_row_with_surrounding_whitespace_stays_embedded() -> anyhow:
             let pool = pool.clone();
             async move {
                 let stale = ontology::types_needing_embedding(&pool, kb, model, None).await?;
-                let items: Vec<_> = stale.iter().cloned().map(|t| (t, vec![0.1f32, 0.2, 0.3])).collect();
+                let items: Vec<_> = stale
+                    .iter()
+                    .cloned()
+                    .map(|t| (t, utopia_store::test_db::padded_vec(&[0.1, 0.2, 0.3])))
+                    .collect();
                 ontology::set_type_embeddings(&pool, model, &items).await?;
                 anyhow::Ok(stale)
             }
@@ -107,7 +111,7 @@ async fn an_embedded_row_with_surrounding_whitespace_stays_embedded() -> anyhow:
         assert!(again.is_empty(), "嵌过的行又判成陈的：{again:?}");
 
         // ---- 二、改了描述，只那一份重嵌
-        sqlx::query("UPDATE relation_types SET description = 'Where something is.' WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET description = 'Where something is.' WHERE id = ?")
             .bind(located)
             .execute(&pool)
             .await?;
@@ -125,7 +129,7 @@ async fn an_embedded_row_with_surrounding_whitespace_stays_embedded() -> anyhow:
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

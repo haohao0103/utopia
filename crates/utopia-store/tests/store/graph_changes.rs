@@ -11,7 +11,7 @@
 //! 自建自拆：造一个一次性 org/workspace/kb，跑完连 kb 一起删（facts/entities
 //! 都是 ON DELETE CASCADE）。绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -25,7 +25,7 @@ fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
 /// - B 03-20 写入且 supersedes=A → corrected
 /// - C 03-12 写入，03-25 作废且无后继 → asserted + rejected
 /// - D 03-13 写入，03-26 作废且无后继，带 merged 采纳记录 → asserted + merged
-async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let org = Uuid::now_v7();
     let ws = Uuid::now_v7();
     let kb = Uuid::now_v7();
@@ -39,31 +39,31 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'changes-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'changes-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'changes-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'changes-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'changes-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'changes-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'located_in', 'located in')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'located_in', 'located in')",
     )
     .bind(pred)
     .bind(kb)
@@ -71,7 +71,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     .await?;
     for (id, name) in [(subj, "Acme"), (obj, "Berlin"), (other, "Paris")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -86,7 +86,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                 recorded_at, invalidated_at, supersedes)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -131,7 +131,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
 
     sqlx::query(
         "INSERT INTO fact_adoptions (batch_id, kb_id, predicate_id, old_fact_id, new_fact_id, mode)
-         VALUES ($1, $2, $3, $4, $5, 'merged')",
+         VALUES (?, ?, ?, ?, ?, 'merged')",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -159,7 +159,7 @@ async fn ledger_events_are_derived_as_specified() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (kb, subj, other) = seed(&pool).await?;
 
     let run = |since: &'static str,
@@ -246,7 +246,7 @@ async fn ledger_events_are_derived_as_specified() -> anyhow::Result<()> {
     let gone = sqlx::query(
         "DELETE FROM organizations WHERE id = (
              SELECT w.org_id FROM workspaces w
-             JOIN knowledge_bases k ON k.workspace_id = w.id WHERE k.id = $1)",
+             JOIN knowledge_bases k ON k.workspace_id = w.id WHERE k.id = ?)",
     )
     .bind(kb)
     .execute(&pool)

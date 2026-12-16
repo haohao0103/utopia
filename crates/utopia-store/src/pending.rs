@@ -16,7 +16,7 @@
 //! 的关系短语、按角色词记的属性、照抄的时间词、引文在块里的位置——点头走
 //! `insert_open_statement`，不问本体、不碰世界轴。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::PendingFactView;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
@@ -66,7 +66,7 @@ pub enum Outcome {
     Rejected,
 }
 
-pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
+pub async fn propose(pool: &MySqlPool, p: Proposal<'_>) -> AppResult<Outcome> {
     // 开放陈述的短语照写但去掉首尾空白——`insert_open_statement` 也这么做，空短语在这里
     // 就挡下，别让一条点头时才会失败的行进队列
     let phrase = p.phrase.map(str::trim);
@@ -77,15 +77,16 @@ pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
         ));
     }
     // 「图上已经有」：开放陈述在活着的开放行里按 (主语, 短语, 宾语) 找；带本体的形状
-    // 照旧按 (主语, 谓词, 宾语)
+    // 照旧按 (主语, 谓词, 宾语)。`object_value` 的绑定值一律 `CAST(? AS JSON)`：OB 把 JSON
+    // 列与字符串比较按文本比，规范化过的存储形态与绑定形态差一个空格，不转就永远查不中
     let asserted: Option<(i32,)> = match phrase {
         Some(phrase) => {
             sqlx::query_as(
                 "SELECT 1 FROM facts
-                  WHERE kb_id = $1 AND subject_id = $2
-                    AND layer = 'open' AND phrase = $3
-                    AND object_id IS NOT DISTINCT FROM $4
-                    AND object_value IS NOT DISTINCT FROM $5
+                  WHERE kb_id = ? AND subject_id = ?
+                    AND layer = 'open' AND phrase = ?
+                    AND (object_id <=> ?)
+                    AND (object_value <=> CAST(? AS JSON))
                     AND invalidated_at IS NULL
                   LIMIT 1",
             )
@@ -100,10 +101,10 @@ pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
         None => {
             sqlx::query_as(
                 "SELECT 1 FROM facts
-                  WHERE kb_id = $1 AND subject_id = $2
-                    AND predicate_id IS NOT DISTINCT FROM $3
-                    AND object_id IS NOT DISTINCT FROM $4
-                    AND object_value IS NOT DISTINCT FROM $5
+                  WHERE kb_id = ? AND subject_id = ?
+                    AND (predicate_id <=> ?)
+                    AND (object_id <=> ?)
+                    AND (object_value <=> CAST(? AS JSON))
                     AND invalidated_at IS NULL
                   LIMIT 1",
             )
@@ -121,11 +122,11 @@ pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
     }
     let pending: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM pending_facts
-          WHERE kb_id = $1 AND subject_id = $2
-            AND predicate_id IS NOT DISTINCT FROM $3
-            AND object_id IS NOT DISTINCT FROM $4
-            AND object_value IS NOT DISTINCT FROM $5
-            AND phrase IS NOT DISTINCT FROM $6
+          WHERE kb_id = ? AND subject_id = ?
+            AND (predicate_id <=> ?)
+            AND (object_id <=> ?)
+            AND (object_value <=> CAST(? AS JSON))
+            AND (phrase <=> ?)
           LIMIT 1",
     )
     .bind(p.kb_id)
@@ -146,10 +147,10 @@ pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
     if let Some(object_id) = p.object_id {
         let rejected: Option<(i32,)> = sqlx::query_as(
             "SELECT 1 FROM rejected_facts
-              WHERE kb_id = $1 AND subject_id = $2
-                AND predicate_id IS NOT DISTINCT FROM $3
-                AND object_id = $4
-                AND phrase IS NOT DISTINCT FROM $5
+              WHERE kb_id = ? AND subject_id = ?
+                AND (predicate_id <=> ?)
+                AND object_id = ?
+                AND (phrase <=> ?)
               LIMIT 1",
         )
         .bind(p.kb_id)
@@ -170,8 +171,8 @@ pub async fn propose(pool: &PgPool, p: Proposal<'_>) -> AppResult<Outcome> {
               valid_from, valid_from_precision, valid_to, valid_to_precision,
               confidence, chunk_id, proposed_by, proposed_token,
               phrase, qualifiers, time_words, quote_start, quote_end)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19, $20)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(p.kb_id)
@@ -217,13 +218,13 @@ const VIEW_SELECT: &str = "\
       LEFT JOIN personal_tokens t ON t.id = p.proposed_token";
 
 pub async fn list(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<PendingFactView>> {
     Ok(sqlx::query_as(&format!(
-        "{VIEW_SELECT} WHERE p.kb_id = $1 ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3"
+        "{VIEW_SELECT} WHERE p.kb_id = ? ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
     .bind(limit)
@@ -234,12 +235,12 @@ pub async fn list(
 
 /// 一句记忆抽出的全部待确认项——对话里那张卡片按这个取。
 pub async fn for_chunk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     chunk_id: Uuid,
 ) -> AppResult<Vec<PendingFactView>> {
     Ok(sqlx::query_as(&format!(
-        "{VIEW_SELECT} WHERE p.kb_id = $1 AND p.chunk_id = $2 ORDER BY p.created_at"
+        "{VIEW_SELECT} WHERE p.kb_id = ? AND p.chunk_id = ? ORDER BY p.created_at"
     ))
     .bind(kb_id)
     .bind(chunk_id)
@@ -247,8 +248,8 @@ pub async fn for_chunk(
     .await?)
 }
 
-async fn get(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<PendingFactView> {
-    sqlx::query_as(&format!("{VIEW_SELECT} WHERE p.kb_id = $1 AND p.id = $2"))
+async fn get(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<PendingFactView> {
+    sqlx::query_as(&format!("{VIEW_SELECT} WHERE p.kb_id = ? AND p.id = ?"))
         .bind(kb_id)
         .bind(id)
         .fetch_optional(pool)
@@ -292,7 +293,7 @@ pub struct Confirmed {
 ///
 /// 不包事务：`insert_fact` 按 (主语, 谓词, 宾语) 对活事实去重，中途断掉再点一次
 /// 只会补证据、不会落第二条，删行在最后——幂等靡有余悸。
-pub async fn confirm(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirmed> {
+pub async fn confirm(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirmed> {
     let v = get(pool, kb_id, id).await?;
     if let Some(phrase) = v.phrase.clone() {
         return confirm_open(pool, kb_id, &v, &phrase).await;
@@ -301,7 +302,7 @@ pub async fn confirm(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirme
     // 事实从有证据的那一刻起成立，而证据就是这句话
     let attested_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "SELECT d.doc_time FROM chunks c JOIN documents d ON d.id = c.document_id
-          WHERE c.id = $1",
+          WHERE c.id = ?",
     )
     .bind(v.chunk_id)
     .fetch_optional(pool)
@@ -360,7 +361,7 @@ pub async fn confirm(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirme
     let mut conflicts = 0u32;
     if let Some(pid) = v.predicate_id {
         let meta: Option<(bool, bool, String)> = sqlx::query_as(
-            "SELECT functional, inverse_functional, temporal FROM relation_types WHERE id = $1",
+            "SELECT functional, inverse_functional, temporal FROM relation_types WHERE id = ?",
         )
         .bind(pid)
         .fetch_optional(pool)
@@ -394,7 +395,7 @@ pub async fn confirm(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirme
             }
         }
     }
-    sqlx::query("DELETE FROM pending_facts WHERE id = $1")
+    sqlx::query("DELETE FROM pending_facts WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -417,7 +418,7 @@ pub async fn confirm(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Confirme
 /// 与带本体的那条路一样不包事务：`insert_open_statement` 按 (主语, 短语, 宾语) 在活着的
 /// 开放行里去重，证据、属性、时间词都是 ON CONFLICT 幂等的，中途断掉再点一次不会落第二行。
 async fn confirm_open(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     v: &PendingFactView,
     phrase: &str,
@@ -428,7 +429,7 @@ async fn confirm_open(
     // 那里没有人在场，文档没说的就是没有
     let attested_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "SELECT d.doc_time FROM chunks c JOIN documents d ON d.id = c.document_id
-          WHERE c.id = $1 AND d.doc_time_source IN ('content', 'source')",
+          WHERE c.id = ? AND d.doc_time_source IN ('content', 'source')",
     )
     .bind(v.chunk_id)
     .fetch_optional(pool)
@@ -522,7 +523,7 @@ async fn confirm_open(
         crate::time_mentions::record(pool, kb_id, fact_id, v.chunk_id, text, char_start, role)
             .await?;
     }
-    sqlx::query("DELETE FROM pending_facts WHERE id = $1")
+    sqlx::query("DELETE FROM pending_facts WHERE id = ?")
         .bind(v.id)
         .execute(pool)
         .await?;
@@ -551,9 +552,9 @@ fn json_items(v: Option<&serde_json::Value>) -> impl Iterator<Item = &serde_json
 }
 
 /// 一块所在的文档。
-async fn document_of(pool: &PgPool, chunk_id: Uuid) -> AppResult<Uuid> {
+async fn document_of(pool: &MySqlPool, chunk_id: Uuid) -> AppResult<Uuid> {
     Ok(
-        sqlx::query_scalar("SELECT document_id FROM chunks WHERE id = $1")
+        sqlx::query_scalar("SELECT document_id FROM chunks WHERE id = ?")
             .bind(chunk_id)
             .fetch_one(pool)
             .await?,
@@ -564,7 +565,7 @@ async fn document_of(pool: &PgPool, chunk_id: Uuid) -> AppResult<Uuid> {
 /// 那句记忆本身留着——人确实说过那句话，只是没抽出可用的事实。
 /// 开放陈述连短语一起记：拒的是「这句话」，不是这一对实体之间的一切
 pub async fn reject(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
     rejected_by: Option<Uuid>,
@@ -572,7 +573,7 @@ pub async fn reject(
     let v = get(pool, kb_id, id).await?;
     sqlx::query(
         "INSERT INTO rejected_facts (kb_id, subject_id, predicate_id, object_id, rejected_by, phrase)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(kb_id)
     .bind(v.subject_id)
@@ -582,7 +583,7 @@ pub async fn reject(
     .bind(&v.phrase)
     .execute(pool)
     .await?;
-    sqlx::query("DELETE FROM pending_facts WHERE id = $1")
+    sqlx::query("DELETE FROM pending_facts WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;

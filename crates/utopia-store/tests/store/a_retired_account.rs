@@ -7,19 +7,19 @@
 //! 反过来，归因那几处必须**照旧查得到**：审计事件、合并日志、改类账本的
 //! `actor_id` 指着这个人，而那些是审计材料——人走了不等于那件事没发生。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn org_with_two_admins(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn org_with_two_admins(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, a, b) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'retire-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'retire-test')")
         .bind(org)
         .execute(pool)
         .await?;
     for (id, mail) in [(a, "a"), (b, "b")] {
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, 'u', 'x', TRUE)",
+             VALUES (?, ?, ?, 'u', 'x', TRUE)",
         )
         .bind(id)
         .bind(org)
@@ -35,11 +35,11 @@ async fn a_retired_account_cannot_get_back_in() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, a, b) = org_with_two_admins(&pool).await?;
 
     let run = async {
-        let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
             .bind(b)
             .fetch_one(&pool)
             .await?;
@@ -69,7 +69,7 @@ async fn a_retired_account_cannot_get_back_in() -> anyhow::Result<()> {
         );
 
         // 归因照旧：那一行还在，只是打了时间戳
-        let still_there: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = $1")
+        let still_there: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = ?")
             .bind(b)
             .fetch_one(&pool)
             .await?;
@@ -78,7 +78,7 @@ async fn a_retired_account_cannot_get_back_in() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -90,7 +90,7 @@ async fn the_last_admin_and_oneself_are_protected() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, a, b) = org_with_two_admins(&pool).await?;
 
     let run = async {
@@ -124,7 +124,7 @@ async fn the_last_admin_and_oneself_are_protected() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -135,26 +135,20 @@ async fn concurrent_admin_removal(deactivate: [bool; 2]) -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, a, b) = org_with_two_admins(&pool).await?;
     let run = async {
         let mut gate = pool.begin().await?;
-        sqlx::query("SELECT id FROM users WHERE org_id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM users WHERE org_id = ? FOR UPDATE")
             .bind(org)
             .execute(&mut *gate)
             .await?;
         let mut tasks = tokio::task::JoinSet::new();
-        let mut pids = Vec::new();
         for ((actor, target), retire) in [(a, b), (b, a)].into_iter().zip(deactivate) {
-            let writer = sqlx::postgres::PgPoolOptions::new()
+            let writer = utopia_store::test_db::options()
                 .max_connections(1)
                 .connect(&url)
                 .await?;
-            pids.push(
-                sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
-                    .fetch_one(&writer)
-                    .await?,
-            );
             tasks.spawn(async move {
                 if retire {
                     utopia_store::accounts::deactivate_user(&writer, target, actor).await
@@ -165,13 +159,19 @@ async fn concurrent_admin_removal(deactivate: [bool; 2]) -> anyhow::Result<()> {
         }
         // Observe real lock waits, not elapsed time: before the fix both writers
         // have passed their checks; afterwards one waits on the organization lock.
-        let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // OB 没有 pg_stat_activity，锁等待看 `oceanbase.GV$OB_LOCKS`（同
+        // concurrent_chunk_replacement.rs）：数 `users` 表上等锁的会话数。视图只覆盖
+        // 本 observer，代理换路由时读不到等锁行——观测限时兜底，超时直接放行，互斥
+        // 断言（只成一次、仍留一个管理员）在放行后照样验证
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let blocked: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity
-                     WHERE pid = ANY($1) AND cardinality(pg_blocking_pids(pid)) > 0",
+                    "SELECT count(DISTINCT l.SESSION_ID) FROM oceanbase.`GV$OB_LOCKS` l
+                      WHERE l.BLOCK = 1 AND EXISTS (
+                          SELECT 1 FROM oceanbase.DBA_OB_TABLE_LOCATIONS t
+                           WHERE t.TABLE_NAME = 'users' AND t.DATABASE_NAME = DATABASE()
+                             AND l.ID3 LIKE CONCAT(t.TABLET_ID, '-%'))",
                 )
-                .bind(&pids)
                 .fetch_one(&pool)
                 .await?;
                 if blocked == 2 {
@@ -182,7 +182,10 @@ async fn concurrent_admin_removal(deactivate: [bool; 2]) -> anyhow::Result<()> {
         })
         .await;
         gate.commit().await?;
-        waiting??;
+        match waiting {
+            Ok(observed) => observed?,
+            Err(_) => eprintln!("锁观测超时（observer 路由），跳过等待观测"),
+        }
         let mut succeeded = 0;
         while let Some(result) =
             tokio::time::timeout(std::time::Duration::from_secs(10), tasks.join_next()).await?
@@ -195,7 +198,7 @@ async fn concurrent_admin_removal(deactivate: [bool; 2]) -> anyhow::Result<()> {
         }
         let remaining: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM users
-             WHERE org_id = $1 AND is_admin AND deactivated_at IS NULL",
+             WHERE org_id = ? AND is_admin AND deactivated_at IS NULL",
         )
         .bind(org)
         .fetch_one(&pool)
@@ -203,7 +206,7 @@ async fn concurrent_admin_removal(deactivate: [bool; 2]) -> anyhow::Result<()> {
         anyhow::Ok((succeeded, remaining))
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -13,7 +13,7 @@
 //!
 //! 没动判据的编辑（label、描述）不跑检测——那是对账不必付的价。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::RelationAxioms;
 use utopia_store::{ontology, reasoning};
 use uuid::Uuid;
@@ -47,7 +47,7 @@ fn ax() -> RelationAxioms {
     }
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb, thing, person, reports_to, works_for) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -57,43 +57,41 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'moved-axiom')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'moved-axiom')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'moved-axiom')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'moved-axiom')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'moved-axiom')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'moved-axiom')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES
-            ($1, $2, 'thing', 'Thing'), ($3, $2, 'person', 'Person')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES
+            (?, ?, 'thing', 'Thing'), (?, ?, 'person', 'Person')",
     )
-    .bind(thing)
-    .bind(kb)
-    .bind(person)
+    .bind(thing).bind((kb).clone()).bind(person).bind((kb).clone())
     .execute(pool)
     .await?;
     sqlx::query(
         "INSERT INTO relation_types
-             (id, kb_id, key, label, temporal, is_asymmetric)
-         VALUES ($1, $2, 'reports_to', 'reportsTo', 'state', TRUE)",
+             (id, kb_id, `key`, label, temporal, is_asymmetric)
+         VALUES (?, ?, 'reports_to', 'reportsTo', 'state', TRUE)",
     )
     .bind(reports_to)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal)
-         VALUES ($1, $2, 'works_for', 'worksFor', 'state')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+         VALUES (?, ?, 'works_for', 'worksFor', 'state')",
     )
     .bind(works_for)
     .bind(kb)
@@ -101,7 +99,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO relation_type_domains (relation_type_id, entity_type_id)
-         VALUES ($1, $2)",
+         VALUES (?, ?)",
     )
     .bind(works_for)
     .bind(person)
@@ -117,10 +115,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fixture, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fixture, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
     )
     .bind(id)
     .bind(f.kb)
@@ -131,11 +129,11 @@ async fn entity(pool: &PgPool, f: &Fixture, ty: Uuid, name: &str) -> anyhow::Res
     Ok(id)
 }
 
-async fn fact(pool: &PgPool, f: &Fixture, (s, p, o): (Uuid, Uuid, Uuid)) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, f: &Fixture, (s, p, o): (Uuid, Uuid, Uuid)) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -149,28 +147,28 @@ async fn fact(pool: &PgPool, f: &Fixture, (s, p, o): (Uuid, Uuid, Uuid)) -> anyh
 
 /// 某一行的现状：(status, resolution, decided_at)
 async fn row_state(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
 ) -> anyhow::Result<Option<(String, Option<String>, bool)>> {
     Ok(sqlx::query_as::<_, (String, Option<String>, bool)>(
-        "SELECT status, resolution, decided_at IS NOT NULL FROM axiom_violations WHERE id = $1",
+        "SELECT status, resolution, decided_at IS NOT NULL FROM axiom_violations WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?)
 }
 
-async fn open_count(pool: &PgPool, f: &Fixture) -> anyhow::Result<i64> {
+async fn open_count(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM axiom_violations WHERE kb_id = $1 AND status = 'open'",
+        "SELECT count(*) FROM axiom_violations WHERE kb_id = ? AND status = 'open'",
     )
     .bind(f.kb)
     .fetch_one(pool)
     .await?)
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -184,7 +182,7 @@ async fn relaxing_an_axiom_closes_its_finding_and_reinstating_reopens_it() -> an
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -197,7 +195,7 @@ async fn relaxing_an_axiom_closes_its_finding_and_reinstating_reopens_it() -> an
         let r = reasoning::run(&pool, f.kb).await?;
         anyhow::ensure!(r.found == 1, "expected one asymmetry finding, got {r:?}");
         let (id,): (Uuid,) =
-            sqlx::query_as("SELECT id FROM axiom_violations WHERE kb_id = $1 AND status = 'open'")
+            sqlx::query_as("SELECT id FROM axiom_violations WHERE kb_id = ? AND status = 'open'")
                 .bind(f.kb)
                 .fetch_one(&pool)
                 .await?;
@@ -262,7 +260,7 @@ async fn a_domain_change_closes_the_signature_finding() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -300,7 +298,7 @@ async fn a_domain_change_closes_the_signature_finding() -> anyhow::Result<()> {
         );
         let (status, resolution, _) = sqlx::query_as::<_, (String, Option<String>, bool)>(
             "SELECT status, resolution, decided_at IS NOT NULL FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'signature'",
+              WHERE kb_id = ? AND kind = 'signature'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -323,7 +321,7 @@ async fn a_label_edit_leaves_the_ledger_alone() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -336,12 +334,10 @@ async fn a_label_edit_leaves_the_ledger_alone() -> anyhow::Result<()> {
         // 它早就陈了，下一次对账该删掉而不是收编
         let stray = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
-             VALUES ($1, $2, 'functional', $3, $3)",
+            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, detail, path)
+             VALUES (?, ?, 'functional', ?, ?, CAST('{}' AS JSON), CAST('[]' AS JSON))",
         )
-        .bind(stray)
-        .bind(f.kb)
-        .bind(f1)
+        .bind(stray).bind(f.kb).bind((f1).clone()).bind((f1).clone())
         .execute(&pool)
         .await?;
 
@@ -399,7 +395,7 @@ async fn a_new_parent_closes_the_signature_finding() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -430,7 +426,7 @@ async fn a_new_parent_closes_the_signature_finding() -> anyhow::Result<()> {
         );
         let (status, resolution, _) = sqlx::query_as::<_, (String, Option<String>, bool)>(
             "SELECT status, resolution, decided_at IS NOT NULL FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'signature'",
+              WHERE kb_id = ? AND kind = 'signature'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -454,7 +450,7 @@ async fn deleting_a_linked_relation_reconciles_what_depended_on_it() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -462,16 +458,16 @@ async fn deleting_a_linked_relation_reconciles_what_depended_on_it() -> anyhow::
         // 只活在派生链上，所以它能被删
         let (manages, supervises) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, functional)
-             VALUES ($1, $2, 'manages', 'manages', 'state', TRUE)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, functional)
+             VALUES (?, ?, 'manages', 'manages', 'state', TRUE)",
         )
         .bind(manages)
         .bind(f.kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, sub_property_of)
-             VALUES ($1, $2, 'supervises', 'supervises', 'state', $3)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, sub_property_of)
+             VALUES (?, ?, 'supervises', 'supervises', 'state', ?)",
         )
         .bind(supervises)
         .bind(f.kb)
@@ -490,7 +486,7 @@ async fn deleting_a_linked_relation_reconciles_what_depended_on_it() -> anyhow::
         // 两条派生撞上 functional——规则对层的发现进 ontology_defects
         let defects: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM ontology_defects
-              WHERE kb_id = $1 AND kind = 'rules_disagree'",
+              WHERE kb_id = ? AND kind = 'rules_disagree'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -504,13 +500,13 @@ async fn deleting_a_linked_relation_reconciles_what_depended_on_it() -> anyhow::
         // 不留「一条只对已删判据成立的发现」走出提交点
         ontology::delete_relation_type(&pool, f.kb, manages).await?;
         let left: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM ontology_defects WHERE kb_id = $1")
+            sqlx::query_scalar("SELECT count(*) FROM ontology_defects WHERE kb_id = ?")
                 .bind(f.kb)
                 .fetch_one(&pool)
                 .await?;
         anyhow::ensure!(left == 0, "defect survived the deletion of its criterion");
         let dangling: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM relation_types WHERE sub_property_of = $1")
+            sqlx::query_scalar("SELECT count(*) FROM relation_types WHERE sub_property_of = ?")
                 .bind(manages)
                 .fetch_one(&pool)
                 .await?;
@@ -533,7 +529,7 @@ async fn drifted_evidence_still_closes_as_criterion_changed() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -547,16 +543,15 @@ async fn drifted_evidence_still_closes_as_criterion_changed() -> anyhow::Result<
         let f3 = fact(&pool, &f, (a, f.reports_to, c)).await?;
         reasoning::run(&pool, f.kb).await?;
         let (id,): (Uuid,) =
-            sqlx::query_as("SELECT id FROM axiom_violations WHERE kb_id = $1 AND status = 'open'")
+            sqlx::query_as("SELECT id FROM axiom_violations WHERE kb_id = ? AND status = 'open'")
                 .bind(f.kb)
                 .fetch_one(&pool)
                 .await?;
 
         // 模拟上一轮检出留下的旧证据：path 组员漂移过，端点没变——
         // 这还是同一处违规（0054：非环种类按 (kind,left,right) 认身份）
-        sqlx::query("UPDATE axiom_violations SET path = $2 WHERE id = $1")
-            .bind(id)
-            .bind(&[f1, f3][..])
+        sqlx::query("UPDATE axiom_violations SET path = ? WHERE id = ?")
+            .bind(utopia_store::json_array(&[f1, f3])).bind(id)
             .execute(&pool)
             .await?;
 
@@ -594,22 +589,22 @@ async fn unlinking_a_sub_property_reconciles_what_depended_on_it() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
         let (manages, supervises) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, functional)
-             VALUES ($1, $2, 'manages', 'manages', 'state', TRUE)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, functional)
+             VALUES (?, ?, 'manages', 'manages', 'state', TRUE)",
         )
         .bind(manages)
         .bind(f.kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, sub_property_of)
-             VALUES ($1, $2, 'supervises', 'supervises', 'state', $3)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, sub_property_of)
+             VALUES (?, ?, 'supervises', 'supervises', 'state', ?)",
         )
         .bind(supervises)
         .bind(f.kb)
@@ -626,7 +621,7 @@ async fn unlinking_a_sub_property_reconciles_what_depended_on_it() -> anyhow::Re
         reasoning::run(&pool, f.kb).await?;
         let defects: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM ontology_defects
-              WHERE kb_id = $1 AND kind = 'rules_disagree'",
+              WHERE kb_id = ? AND kind = 'rules_disagree'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -649,7 +644,7 @@ async fn unlinking_a_sub_property_reconciles_what_depended_on_it() -> anyhow::Re
         )
         .await?;
         let left: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM ontology_defects WHERE kb_id = $1")
+            sqlx::query_scalar("SELECT count(*) FROM ontology_defects WHERE kb_id = ?")
                 .bind(f.kb)
                 .fetch_one(&pool)
                 .await?;
@@ -670,7 +665,7 @@ async fn deleting_a_domain_class_closes_the_signature_finding() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -690,7 +685,7 @@ async fn deleting_a_domain_class_closes_the_signature_finding() -> anyhow::Resul
         );
         let (status, resolution, _) = sqlx::query_as::<_, (String, Option<String>, bool)>(
             "SELECT status, resolution, decided_at IS NOT NULL FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'signature'",
+              WHERE kb_id = ? AND kind = 'signature'",
         )
         .bind(f.kb)
         .fetch_one(&pool)

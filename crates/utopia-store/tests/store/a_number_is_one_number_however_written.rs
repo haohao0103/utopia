@@ -1,6 +1,6 @@
 //! 同一条边上，先写 `65`（老库里的整数）再写 `65.0`：是同一个数，不是冲突。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -8,28 +8,28 @@ async fn a_number_is_one_number_however_written() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let tag = Uuid::now_v7();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(format!("num-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(format!("num-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(format!("num-{tag}"))
         .execute(&pool)
         .await?;
     let class = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
         .bind(class)
         .bind(kb)
         .bind("org")
@@ -69,7 +69,7 @@ async fn a_number_is_one_number_however_written() -> anyhow::Result<()> {
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
     for (id, name) in [(a, "澜图科技"), (b, "澜图新材料")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -107,11 +107,11 @@ async fn a_number_is_one_number_however_written() -> anyhow::Result<()> {
         "60 才是不一样的数"
     );
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

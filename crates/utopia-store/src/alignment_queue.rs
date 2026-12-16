@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::AppResult;
 use uuid::Uuid;
 
@@ -74,6 +74,7 @@ struct RuleRow {
     property_label: String,
     reading: Option<String>,
     statement_count: i32,
+    #[sqlx(json)]
     examples: Vec<String>,
     votes: Option<serde_json::Value>,
     decided_at: DateTime<Utc>,
@@ -87,6 +88,7 @@ struct PhraseRow {
     object_class: Option<String>,
     object_is_value: bool,
     statement_count: i32,
+    #[sqlx(json)]
     examples: Vec<String>,
     votes: Option<serde_json::Value>,
     decided_at: DateTime<Utc>,
@@ -107,6 +109,7 @@ pub(crate) const WAITING_PHRASE: &str = "(b.status = 'undecided'
 #[derive(sqlx::FromRow)]
 struct KindWordRow {
     kind_word: String,
+    #[sqlx(json)]
     words: Vec<String>,
     votes: Option<serde_json::Value>,
     decided_at: DateTime<Utc>,
@@ -114,7 +117,7 @@ struct KindWordRow {
 
 /// 等人定的条目，先来的在前，两种混排。
 pub async fn list(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
@@ -128,7 +131,7 @@ pub async fn list(
       LEFT JOIN entity_types st ON st.id = b.subject_type_id
       LEFT JOIN entity_types ot ON ot.id = b.object_type_id
       LEFT JOIN relation_types p ON p.id = b.relation_type_id
-          WHERE b.kb_id = $1 AND {WAITING_PHRASE}"
+          WHERE b.kb_id = ? AND {WAITING_PHRASE}"
     ))
     .bind(kb_id)
     .fetch_all(pool)
@@ -141,14 +144,14 @@ pub async fn list(
            JOIN relation_types p ON p.id = r.conclude_property_id
       LEFT JOIN entity_types st ON st.id = r.subject_type_id
       LEFT JOIN entity_types ot ON ot.id = r.object_type_id
-          WHERE r.kb_id = $1 AND r.status = 'proposed'",
+          WHERE r.kb_id = ? AND r.status = 'proposed'",
     )
     .bind(kb_id)
     .fetch_all(pool)
     .await?;
     let words: Vec<KindWordRow> = sqlx::query_as(
         "SELECT kind_word, words, votes, decided_at
-           FROM type_bindings WHERE kb_id = $1 AND status = 'undecided'",
+           FROM type_bindings WHERE kb_id = ? AND status = 'undecided'",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -225,17 +228,17 @@ pub async fn list(
 }
 
 /// 等人定的条目数，以及最老的一条从什么时候起在等。
-pub async fn waiting(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, Option<DateTime<Utc>>)> {
+pub async fn waiting(pool: &MySqlPool, kb_id: Uuid) -> AppResult<(i64, Option<DateTime<Utc>>)> {
     Ok(sqlx::query_as(&format!(
         "SELECT count(*), min(decided_at) FROM (
-            SELECT b.decided_at FROM phrase_bindings b WHERE b.kb_id = $1 AND {WAITING_PHRASE}
+            SELECT b.decided_at FROM phrase_bindings b WHERE b.kb_id = ? AND {WAITING_PHRASE}
             UNION ALL
-            SELECT decided_at FROM type_bindings WHERE kb_id = $1 AND status = 'undecided'
+            SELECT decided_at FROM type_bindings WHERE kb_id = ? AND status = 'undecided'
             UNION ALL
-            SELECT decided_at FROM implication_rules WHERE kb_id = $1 AND status = 'proposed'
+            SELECT decided_at FROM implication_rules WHERE kb_id = ? AND status = 'proposed'
          ) q"
     ))
-    .bind(kb_id)
+    .bind(kb_id).bind(kb_id).bind(kb_id)
     .fetch_one(pool)
     .await?)
 }

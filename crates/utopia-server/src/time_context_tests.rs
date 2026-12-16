@@ -47,20 +47,20 @@ async fn last_week_is_counted_from_the_date_of_its_own_section() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let ids: Vec<Uuid> = (0..6).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, doc, chunk0, chunk1) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','time-context');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','time-context');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','time-context');
-         INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','周报汇编.md','x');"
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'time-context');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'time-context');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'time-context');
+         INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'周报汇编.md','x');"
     ))
     .execute(&pool)
     .await?;
     for (id, seq, text) in [(chunk0, 0, WEEK_35), (chunk1, 1, WEEK_36)] {
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (?,?,?,?,?)")
             .bind(id)
             .bind(kb)
             .bind(doc)
@@ -132,7 +132,7 @@ async fn last_week_is_counted_from_the_date_of_its_own_section() -> anyhow::Resu
             .await?;
         // 文档上存下了两条起算点，各带它所在的标题路径；字不在块里的那条没进来
         let context: DocumentDating = serde_json::from_value(
-            sqlx::query_scalar::<_, Value>("SELECT time_context FROM documents WHERE id=$1")
+            sqlx::query_scalar::<_, Value>("SELECT time_context FROM documents WHERE id=?")
                 .bind(doc)
                 .fetch_one(&pool)
                 .await?,
@@ -174,7 +174,7 @@ async fn last_week_is_counted_from_the_date_of_its_own_section() -> anyhow::Resu
         let dated: Vec<(String, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
             "SELECT o.canonical_name, f.valid_from, f.valid_from_grade
                FROM facts f JOIN entities o ON o.id = f.object_id
-              WHERE f.kb_id = $1 AND f.layer = 'open' ORDER BY o.canonical_name",
+              WHERE f.kb_id = ? AND f.layer = 'open' ORDER BY o.canonical_name",
         )
         .bind(kb)
         .fetch_all(&pool)
@@ -184,7 +184,7 @@ async fn last_week_is_counted_from_the_date_of_its_own_section() -> anyhow::Resu
         let attested: Vec<(String, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
             "SELECT o.canonical_name, f.attested_from, f.attested_by
                FROM facts f JOIN entities o ON o.id = f.object_id
-              WHERE f.kb_id = $1 AND f.layer = 'open' ORDER BY o.canonical_name",
+              WHERE f.kb_id = ? AND f.layer = 'open' ORDER BY o.canonical_name",
         )
         .bind(kb)
         .fetch_all(&pool)
@@ -226,12 +226,12 @@ async fn last_week_is_counted_from_the_date_of_its_own_section() -> anyhow::Resu
     .await;
 
     server.abort();
-    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(doc.to_string())
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -245,17 +245,17 @@ async fn a_document_that_states_no_date_is_not_asked_for_one() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let ids: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, doc, chunk) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','time-context-undated');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','time-context-undated');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','time-context-undated');
-         INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','背景.md','x');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'time-context-undated');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'time-context-undated');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'time-context-undated');
+         INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'背景.md','x');
          INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-             ('{chunk}','{kb}','{doc}',0,'# 项目背景\n\n去年，码表一代进入北美市场。');"
+             (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'# 项目背景\n\n去年，码表一代进入北美市场。');"
     ))
     .execute(&pool)
     .await?;
@@ -323,7 +323,7 @@ async fn a_document_that_states_no_date_is_not_asked_for_one() -> anyhow::Result
         }
         let row: (Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
             "SELECT valid_from, valid_from_grade, attested_from FROM facts
-              WHERE kb_id = $1 AND layer = 'open'",
+              WHERE kb_id = ? AND layer = 'open'",
         )
         .bind(kb)
         .fetch_one(&pool)
@@ -338,12 +338,12 @@ async fn a_document_that_states_no_date_is_not_asked_for_one() -> anyhow::Result
     .await;
 
     server.abort();
-    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(doc.to_string())
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -11,24 +11,24 @@
 //! 直接插表而不走 `sources::create`：`KINDS` 少了五种（#247），那是另一个修复。
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::SOURCE_SECRET_KEYS;
 use utopia_store::sources;
 use uuid::Uuid;
 
-async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'secret-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'secret-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'secret-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'secret-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'secret-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'secret-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -42,7 +42,7 @@ async fn a_viewer_never_sees_a_credential() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb) = seed(&pool).await?;
 
     let run = async {
@@ -94,12 +94,9 @@ async fn a_viewer_never_sees_a_credential() -> anyhow::Result<()> {
         ];
         for (kind, config) in &fixtures {
             sqlx::query(
-                "INSERT INTO sources (id, kb_id, kind, name, config) VALUES ($1, $2, $3, $3, $4)",
+                "INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, ?, ?, ?)",
             )
-            .bind(Uuid::now_v7())
-            .bind(kb)
-            .bind(kind)
-            .bind(config)
+            .bind(Uuid::now_v7()).bind(kb).bind((kind).clone()).bind((kind).clone()).bind(config)
             .execute(&pool)
             .await?;
         }
@@ -142,7 +139,7 @@ async fn a_viewer_never_sees_a_credential() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await;

@@ -73,7 +73,7 @@ async fn long_history_is_bounded_before_the_first_request() -> anyhow::Result<()
     preserves_question(&requests[0], "current question");
     // 裁的是这一次发出去的，落库的对话一条不少
     let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM conversation_messages WHERE conversation_id=$1")
+        sqlx::query_scalar("SELECT count(*) FROM conversation_messages WHERE conversation_id=?")
             .bind(id)
             .fetch_one(&f.pool)
             .await?;
@@ -123,7 +123,7 @@ async fn overflow_trims_once_and_the_next_turn_remembers_the_window() -> anyhow:
     );
     preserves_question(&requests[3], "next question");
     // 换了模型、换了工作区，都不能继承这次拒绝
-    let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id=$1")
+    let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id=?")
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;
@@ -178,7 +178,7 @@ async fn a_second_refusal_has_its_own_code_and_never_falls_back() -> anyhow::Res
         preserves_question(&r, "current question");
     }
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant'",
+        "SELECT count(*) FROM conversation_messages WHERE conversation_id=? AND role='assistant'",
     )
     .bind(id)
     .fetch_one(&f.pool)

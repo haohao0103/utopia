@@ -1,14 +1,14 @@
 //! Chat 会话持久化：对话/消息仓储。轨迹（steps）与引用（sources）随
 //! assistant 消息落库，历史回放与实时流共用同一数据形状。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::{ConversationMessage, ConversationView};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
-pub async fn create(pool: &PgPool, kb_id: Uuid, user_id: Uuid, title: &str) -> AppResult<Uuid> {
+pub async fn create(pool: &MySqlPool, kb_id: Uuid, user_id: Uuid, title: &str) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO conversations (id, kb_id, user_id, title) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO conversations (id, kb_id, user_id, title) VALUES (?, ?, ?, ?)")
         .bind(id)
         .bind(kb_id)
         .bind(user_id)
@@ -24,19 +24,20 @@ pub async fn create(pool: &PgPool, kb_id: Uuid, user_id: Uuid, title: &str) -> A
 /// 搜的是标题与消息正文两处：人记得住的往往是「我问过那个关于 Q3 的」，
 /// 而那句话在正文里，标题可能被截成了别的样子。
 pub async fn list(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     user_id: Uuid,
     q: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<ConversationView>, i64)> {
-    const WHERE: &str = "WHERE c.kb_id = $1 AND c.user_id = $2
-           AND ($3::text IS NULL
-                OR c.title ILIKE '%' || $3 || '%'
+    // MySQL 的 ? 是位置绑定：q 出现三次就绑三次
+    const WHERE: &str = "WHERE c.kb_id = ? AND c.user_id = ?
+           AND (CAST(? AS CHAR) IS NULL
+                OR c.title LIKE CONCAT('%', CONCAT(?, '%'))
                 OR EXISTS (SELECT 1 FROM conversation_messages m
                             WHERE m.conversation_id = c.id
-                              AND m.content ILIKE '%' || $3 || '%'))";
+                              AND m.content LIKE CONCAT('%', CONCAT(?, '%'))))";
     let rows: Vec<ConversationView> = sqlx::query_as(&format!(
         "SELECT c.id, c.title, c.created_at, c.updated_at,
                 (SELECT count(*) FROM conversation_messages m
@@ -44,10 +45,12 @@ pub async fn list(
          FROM conversations c
          {WHERE}
          ORDER BY c.updated_at DESC, c.id DESC
-         LIMIT $4 OFFSET $5"
+         LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
     .bind(user_id)
+    .bind(q)
+    .bind(q)
     .bind(q)
     .bind(limit)
     .bind(offset)
@@ -56,6 +59,8 @@ pub async fn list(
     let (total,): (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM conversations c {WHERE}"))
         .bind(kb_id)
         .bind(user_id)
+        .bind(q)
+        .bind(q)
         .bind(q)
         .fetch_one(pool)
         .await?;
@@ -67,7 +72,7 @@ pub async fn list(
 /// **标题本来是从第一句话自动取的**，而那句话往往不是它后来变成的样子——
 /// 一段对话跑偏是常态，改名让人能按自己记得的方式找回它。
 pub async fn rename(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     user_id: Uuid,
     conversation_id: Uuid,
@@ -81,13 +86,10 @@ pub async fn rename(
         ));
     }
     let res = sqlx::query(
-        "UPDATE conversations SET title = $4
-          WHERE id = $3 AND kb_id = $1 AND user_id = $2",
+        "UPDATE conversations SET title = ?
+          WHERE id = ? AND kb_id = ? AND user_id = ?",
     )
-    .bind(kb_id)
-    .bind(user_id)
-    .bind(conversation_id)
-    .bind(title)
+    .bind(title).bind(conversation_id).bind(kb_id).bind(user_id)
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
@@ -98,13 +100,13 @@ pub async fn rename(
 
 /// 归属校验：会话必须属于本 KB 本人。
 pub async fn require_owned(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     user_id: Uuid,
     conversation_id: Uuid,
 ) -> AppResult<()> {
     let found: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM conversations WHERE id = $1 AND kb_id = $2 AND user_id = $3",
+        "SELECT id FROM conversations WHERE id = ? AND kb_id = ? AND user_id = ?",
     )
     .bind(conversation_id)
     .bind(kb_id)
@@ -114,10 +116,10 @@ pub async fn require_owned(
     found.map(|_| ()).ok_or(AppError::NotFound)
 }
 
-pub async fn messages(pool: &PgPool, conversation_id: Uuid) -> AppResult<Vec<ConversationMessage>> {
+pub async fn messages(pool: &MySqlPool, conversation_id: Uuid) -> AppResult<Vec<ConversationMessage>> {
     let rows: Vec<ConversationMessage> = sqlx::query_as(
         "SELECT id, role, content, steps, sources, stopped, created_at
-         FROM conversation_messages WHERE conversation_id = $1 ORDER BY created_at",
+         FROM conversation_messages WHERE conversation_id = ? ORDER BY created_at",
     )
     .bind(conversation_id)
     .fetch_all(pool)
@@ -138,7 +140,7 @@ pub struct RetryTarget {
 /// 回答」只能这样判断：这一问后面什么也没有。后面有回答，是答过了；后面有人接着问，
 /// 这时再答，答案会落在那些轮之后，顺序就乱了。两种都不能原地重答
 pub async fn retry_target(
-    pool: &PgPool,
+    pool: &MySqlPool,
     conversation_id: Uuid,
     message_id: Uuid,
 ) -> AppResult<Option<RetryTarget>> {
@@ -148,10 +150,9 @@ pub async fn retry_target(
               WHERE later.conversation_id = m.conversation_id
                 AND (later.created_at, later.id) > (m.created_at, m.id))
            FROM conversation_messages m
-          WHERE m.id = $2 AND m.conversation_id = $1",
+          WHERE m.id = ? AND m.conversation_id = ?",
     )
-    .bind(conversation_id)
-    .bind(message_id)
+    .bind(message_id).bind(conversation_id)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(role, content, last)| RetryTarget {
@@ -206,10 +207,10 @@ struct ContextRow {
     stopped: bool,
 }
 
-pub async fn recent_context(pool: &PgPool, conversation_id: Uuid, n: i64) -> AppResult<History> {
+pub async fn recent_context(pool: &MySqlPool, conversation_id: Uuid, n: i64) -> AppResult<History> {
     let mut rows: Vec<ContextRow> = sqlx::query_as(
         "SELECT id, role, content, resolved, tool_exchange, sources, stopped FROM conversation_messages
-         WHERE conversation_id = $1 ORDER BY created_at DESC LIMIT $2",
+         WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?",
     )
     .bind(conversation_id)
     .bind(n)
@@ -317,7 +318,7 @@ impl TurnRecord {
 }
 
 pub async fn append_message(
-    pool: &PgPool,
+    pool: &MySqlPool,
     conversation_id: Uuid,
     role: &str,
     content: &str,
@@ -328,7 +329,7 @@ pub async fn append_message(
     sqlx::query(
         "INSERT INTO conversation_messages
              (id, conversation_id, role, content, steps, sources, resolved, tool_exchange, stopped)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(conversation_id)
@@ -341,7 +342,7 @@ pub async fn append_message(
     .bind(rec.stopped)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE conversations SET updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE conversations SET updated_at = now(6) WHERE id = ?")
         .bind(conversation_id)
         .execute(&mut *tx)
         .await?;
@@ -350,13 +351,13 @@ pub async fn append_message(
 }
 
 pub async fn delete(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     user_id: Uuid,
     conversation_id: Uuid,
 ) -> AppResult<()> {
     let res =
-        sqlx::query("DELETE FROM conversations WHERE id = $1 AND kb_id = $2 AND user_id = $3")
+        sqlx::query("DELETE FROM conversations WHERE id = ? AND kb_id = ? AND user_id = ?")
             .bind(conversation_id)
             .bind(kb_id)
             .bind(user_id)

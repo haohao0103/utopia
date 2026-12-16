@@ -3,7 +3,7 @@
 //! 「2024-11-05 列入失信名单」之后读到「2025-03-12 移出名单」——移出那条没有起点、
 //! 只有终点，它说的是同一段的结束。旧行作废、修正行链回、边上的属性随行（0037）。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 type Stamp = chrono::DateTime<chrono::Utc>;
@@ -31,14 +31,14 @@ fn span(
 }
 
 async fn live(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     pred: Uuid,
     object: Uuid,
 ) -> Result<Vec<LiveRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, valid_from, valid_to, supersedes FROM facts
-         WHERE kb_id = $1 AND predicate_id = $2 AND object_id = $3 AND invalidated_at IS NULL",
+         WHERE kb_id = ? AND predicate_id = ? AND object_id = ? AND invalidated_at IS NULL",
     )
     .bind(kb)
     .bind(pred)
@@ -64,28 +64,28 @@ async fn an_end_date_closes_the_open_span() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let tag = Uuid::now_v7();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(format!("span-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(format!("span-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(format!("span-{tag}"))
         .execute(&pool)
         .await?;
     let class = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
         .bind(class)
         .bind(kb)
         .bind("org")
@@ -125,7 +125,7 @@ async fn an_end_date_closes_the_open_span() -> anyhow::Result<()> {
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
     for (id, name) in [(a, "李文博"), (b, "澜图科技")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -174,7 +174,7 @@ async fn an_end_date_closes_the_open_span() -> anyhow::Result<()> {
 
     let live: Vec<LiveRow> = sqlx::query_as(
         "SELECT id, valid_from, valid_to, supersedes FROM facts
-         WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NULL",
+         WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NULL",
     )
     .bind(kb)
     .bind(works_at)
@@ -187,7 +187,7 @@ async fn an_end_date_closes_the_open_span() -> anyhow::Result<()> {
     assert_eq!(to, Some(day("2024-04-30")), "终点是离任那天");
     assert_eq!(supersedes, Some(first), "修正行链回旧行");
     let old_dead: bool =
-        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?")
             .bind(first)
             .fetch_one(&pool)
             .await?;
@@ -237,11 +237,11 @@ async fn an_end_date_closes_the_open_span() -> anyhow::Result<()> {
     assert!(created);
     assert_ne!(later, closed);
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -255,28 +255,28 @@ async fn a_span_told_in_two_halves_is_one_row() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let tag = Uuid::now_v7();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(format!("halves-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(format!("halves-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(format!("halves-{tag}"))
         .execute(&pool)
         .await?;
     let class = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
         .bind(class)
         .bind(kb)
         .bind("org")
@@ -302,7 +302,7 @@ async fn a_span_told_in_two_halves_is_one_row() -> anyhow::Result<()> {
     for name in ["法院", "澜图新材料", "第二家"] {
         let id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -371,11 +371,11 @@ async fn a_span_told_in_two_halves_is_one_row() -> anyhow::Result<()> {
     assert_eq!(rows[0].2, Some(day("2025-03-12")), "终点沿用先到的");
     assert_eq!(rows[0].3, Some(end_only));
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

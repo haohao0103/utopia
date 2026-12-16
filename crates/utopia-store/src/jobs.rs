@@ -5,7 +5,7 @@
 //! 目标数经 AtomicUsize 热读——系统设置里改并发即时生效，无需重启。
 
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgListener, PgPool, Postgres, Transaction};
+use sqlx::{MySqlPool, MySql, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,25 +38,37 @@ pub struct Job {
 /// 这个「排着的」而不再排。没有它，空库上一次运行只要几百毫秒，42 次创建照样排出
 /// 十几份——「正在跑」这一半只有在任务真的在跑时才挡得住。
 pub async fn enqueue_unless_pending(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kind: &str,
     payload: serde_json::Value,
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
-    let row: Option<(i64,)> = sqlx::query_as(
+    // OB 没有 RETURNING，也没有 make_interval。INSERT ... SELECT 拿不到自增 id，
+    // 改看 rows_affected 再取 LAST_INSERT_ID()，两步都在同一个事务里
+    let res = sqlx::query(
         "INSERT INTO jobs (kind, payload, run_at)
-         SELECT $1, $2, now() + make_interval(secs => $3)
+         SELECT ?, ?, now(6) + INTERVAL ? MICROSECOND
           WHERE NOT EXISTS (SELECT 1 FROM jobs
-                             WHERE kind = $1 AND payload = $2
-                               AND status IN ('queued', 'running'))
-         RETURNING id",
+                             WHERE kind = ? AND payload = CAST(? AS JSON)
+                               AND status IN ('queued', 'running'))",
     )
     .bind(kind)
-    .bind(payload)
-    .bind(after.as_secs_f64())
-    .fetch_optional(&mut *tx)
+    .bind(&payload)
+    .bind((after.as_secs_f64() * 1_000_000.0) as i64)
+    .bind(kind)
+    .bind(&payload)
+    .execute(&mut *tx)
     .await?;
+    let row: Option<(i64,)> = if res.rows_affected() > 0 {
+        Some(
+            sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    } else {
+        None
+    };
     if row.is_some() {
         notify_worker_tx(&mut tx).await?;
     }
@@ -65,7 +77,7 @@ pub async fn enqueue_unless_pending(
 }
 
 pub async fn enqueue_unless_queued(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kind: &str,
     payload: serde_json::Value,
 ) -> AppResult<Option<i64>> {
@@ -79,20 +91,30 @@ pub async fn enqueue_unless_queued(
 /// 一起回滚。人定一个类别词时，判定和它的短语对齐任务要么都在、要么都不在——先提交
 /// 判定再排，进程在两步之间退出就只剩判定，它改了的签名没人去重判
 pub async fn enqueue_unless_queued_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kind: &str,
     payload: serde_json::Value,
 ) -> AppResult<Option<i64>> {
-    let row: Option<(i64,)> = sqlx::query_as(
+    let res = sqlx::query(
         "INSERT INTO jobs (kind, payload)
-         SELECT $1, $2
-          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND payload = $2 AND status = 'queued')
-         RETURNING id",
+         SELECT ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = ? AND payload = CAST(? AS JSON) AND status = 'queued')",
     )
     .bind(kind)
-    .bind(payload)
-    .fetch_optional(&mut **tx)
+    .bind(&payload)
+    .bind(kind)
+    .bind(&payload)
+    .execute(&mut **tx)
     .await?;
+    let row: Option<(i64,)> = if res.rows_affected() > 0 {
+        Some(
+            sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+                .fetch_one(&mut **tx)
+                .await?,
+        )
+    } else {
+        None
+    };
     if row.is_some() {
         notify_worker_tx(tx).await?;
     }
@@ -102,23 +124,33 @@ pub async fn enqueue_unless_queued_tx(
 /// 同 [`enqueue_unless_queued`]，但晚一点跑。挡的只是排着的，不挡在跑的——调用方
 /// 正是那个在跑的任务、想给自己之后再排一个的时候，用这个而不是 `enqueue_unless_pending`
 pub async fn enqueue_unless_queued_after(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kind: &str,
     payload: serde_json::Value,
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
-    let row: Option<(i64,)> = sqlx::query_as(
+    let res = sqlx::query(
         "INSERT INTO jobs (kind, payload, run_at)
-         SELECT $1, $2, now() + make_interval(secs => $3)
-          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND payload = $2 AND status = 'queued')
-         RETURNING id",
+         SELECT ?, ?, now(6) + INTERVAL ? MICROSECOND
+          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = ? AND payload = CAST(? AS JSON) AND status = 'queued')",
     )
     .bind(kind)
-    .bind(payload)
-    .bind(after.as_secs_f64())
-    .fetch_optional(&mut *tx)
+    .bind(&payload)
+    .bind((after.as_secs_f64() * 1_000_000.0) as i64)
+    .bind(kind)
+    .bind(&payload)
+    .execute(&mut *tx)
     .await?;
+    let row: Option<(i64,)> = if res.rows_affected() > 0 {
+        Some(
+            sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    } else {
+        None
+    };
     if row.is_some() {
         notify_worker_tx(&mut tx).await?;
     }
@@ -128,11 +160,11 @@ pub async fn enqueue_unless_queued_after(
 
 /// 这个库有没有这一种任务排着或跑着（按 payload 里的 kb_id 看，不比整份 payload：
 /// 同一种任务的 payload 可能多带一个 reask）
-pub async fn pending_for_kb(pool: &PgPool, kind: &str, kb_id: Uuid) -> AppResult<bool> {
+pub async fn pending_for_kb(pool: &MySqlPool, kind: &str, kb_id: Uuid) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs
-                         WHERE kind = $1 AND status IN ('queued', 'running')
-                           AND payload->>'kb_id' = $2)",
+                         WHERE kind = ? AND status IN ('queued', 'running')
+                           AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?)",
     )
     .bind(kind)
     .bind(kb_id.to_string())
@@ -140,13 +172,13 @@ pub async fn pending_for_kb(pool: &PgPool, kind: &str, kb_id: Uuid) -> AppResult
     .await?)
 }
 
-pub async fn enqueue(pool: &PgPool, kind: &str, payload: serde_json::Value) -> AppResult<i64> {
+pub async fn enqueue(pool: &MySqlPool, kind: &str, payload: serde_json::Value) -> AppResult<i64> {
     enqueue_with_max_attempts(pool, kind, payload, 3).await
 }
 
 /// 入队并显式指定有限的重试预算。调用方不能把一个外部系统的任务变成无限重试。
 pub async fn enqueue_with_max_attempts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kind: &str,
     payload: serde_json::Value,
     max_attempts: i32,
@@ -165,7 +197,7 @@ pub async fn enqueue_with_max_attempts(
 /// 与 ledger 变更共用事务；不能先写 job、再写 entry，否则进程退出窗口会留下
 /// 一个无法从 entry 找到的 hydration 任务。
 pub async fn enqueue_with_max_attempts_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kind: &str,
     payload: serde_json::Value,
     max_attempts: i32,
@@ -175,22 +207,23 @@ pub async fn enqueue_with_max_attempts_tx(
             "max_attempts must be between 1 and 32".into(),
         ));
     }
-    let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload, max_attempts) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(kind)
-    .bind(payload)
-    .bind(max_attempts)
-    .fetch_one(&mut **tx)
-    .await?;
+    sqlx::query("INSERT INTO jobs (kind, payload, max_attempts) VALUES (?, ?, ?)")
+        .bind(kind)
+        .bind(&payload)
+        .bind(max_attempts)
+        .execute(&mut **tx)
+        .await?;
+    let (id,): (i64,) = sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+        .fetch_one(&mut **tx)
+        .await?;
     notify_worker_tx(tx).await?;
     Ok(id)
 }
 
 /// 同 [`enqueue_with_max_attempts_tx`]，但 `after` 之后才到期。从插入这一刻
-/// （`clock_timestamp()`）算起：`now()` 是事务开始的时刻，事务长了，提交时延迟已经用掉
+/// （`clock_timestamp()`）算起：`now(6)` 是事务开始的时刻，事务长了，提交时延迟已经用掉
 pub async fn enqueue_with_max_attempts_after_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kind: &str,
     payload: serde_json::Value,
     max_attempts: i32,
@@ -201,17 +234,21 @@ pub async fn enqueue_with_max_attempts_after_tx(
             "max_attempts must be between 1 and 32".into(),
         ));
     }
-    let (id,): (i64,) = sqlx::query_as(
+    // `clock_timestamp()` 是「此刻」，OB 上对应 SYSDATE(6)；`now(6)` 会被固定成事务
+    // 开始那一刻，长事务里用它算出来的 run_at 已经把延迟用掉了
+    sqlx::query(
         "INSERT INTO jobs (kind, payload, max_attempts, run_at)
-         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-         RETURNING id",
+         VALUES (?, ?, ?, SYSDATE(6) + INTERVAL ? MICROSECOND)",
     )
     .bind(kind)
-    .bind(payload)
+    .bind(&payload)
     .bind(max_attempts)
-    .bind(after.as_secs_f64())
-    .fetch_one(&mut **tx)
+    .bind((after.as_secs_f64() * 1_000_000.0) as i64)
+    .execute(&mut **tx)
     .await?;
+    let (id,): (i64,) = sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+        .fetch_one(&mut **tx)
+        .await?;
     notify_worker_tx(tx).await?;
     Ok(id)
 }
@@ -219,11 +256,11 @@ pub async fn enqueue_with_max_attempts_after_tx(
 /// Wake idle workers only after the transaction containing the job is committed.
 /// PostgreSQL delivers `NOTIFY` at commit, so a worker can never wake up before
 /// the row it needs to claim is visible.
-pub(crate) async fn notify_worker_tx(tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
-    sqlx::query("SELECT pg_notify($1, '')")
-        .bind(JOB_CHANNEL)
-        .execute(&mut **tx)
-        .await?;
+/// OB 没有 LISTEN/NOTIFY：这条通知发不出去，worker 退回 `IDLE_POLL` 轮询。
+///
+/// 签名保留是为了不让每个 enqueue 的调用方跟着改——它们要的语义（任务提交后尽快被
+/// 认领）在轮询下仍然成立，只是最多晚一个轮询周期
+pub(crate) async fn notify_worker_tx(_tx: &mut Transaction<'_, MySql>) -> AppResult<()> {
     Ok(())
 }
 
@@ -240,44 +277,27 @@ pub enum Wake {
     Polled,
 }
 
+/// 唤醒监听的形状。OB（MySQL 模式）没有 LISTEN/NOTIFY，这个类型**永不构造**：
+/// `listen_for_jobs` 恒为 `None`，`wait_for_work` 走轮询那一臂。
+pub enum JobListener {}
+
 /// 建立唤醒监听。`None` = 建不起来，worker 只靠轮询，行为与没有通知时一样。
 ///
-/// 这条连接从池里取出后**一直握着**：LISTEN 是连接级状态，还回去就没了。
-/// 池上限（`db.rs`）从此少一条给别人用；jobs 只起一个 worker，所以只少这一条。
-pub async fn listen_for_jobs(pool: &PgPool) -> Option<PgListener> {
-    let mut listener = match PgListener::connect_with(pool).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            tracing::error!(error = %e, "jobs worker 建立通知监听失败，退回轮询");
-            return None;
-        }
-    };
-    if let Err(e) = listener.listen(JOB_CHANNEL).await {
-        tracing::error!(error = %e, "jobs worker 监听通知失败，退回轮询");
-        return None;
-    }
-    Some(listener)
+/// OB 没有 LISTEN/NOTIFY，恒为 `None`：worker 只靠轮询，行为与监听建不起来时一样。
+/// `wait_for_work` 的 `None` 分支就是为此留的
+pub async fn listen_for_jobs(_pool: &MySqlPool) -> Option<JobListener> {
+    None
 }
 
 /// 空闲等待：通知先到就先醒，否则等满 `poll`。
 ///
-/// 监听出错不能立刻再认领：库能认领而监听连接重连不上（池满就是一种）的话，
-/// 循环会变成「认领一次、警告一行」的紧循环。出错就按轮询的节奏睡一觉，
-/// 下一轮 `recv` 自己会重连。
-pub async fn wait_for_work(listener: Option<&mut PgListener>, poll: Duration) -> Wake {
+/// 监听这一臂在 OB 上不可达（[`JobListener`] 无人构造），实际只有轮询。
+pub async fn wait_for_work(listener: Option<&mut JobListener>, poll: Duration) -> Wake {
     let Some(listener) = listener else {
         tokio::time::sleep(poll).await;
         return Wake::Polled;
     };
-    match tokio::time::timeout(poll, listener.recv()).await {
-        Ok(Ok(_)) => Wake::Notified,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "jobs worker 通知监听失败，继续轮询");
-            tokio::time::sleep(poll).await;
-            Wake::Polled
-        }
-        Err(_) => Wake::Polled,
-    }
+    match *listener {}
 }
 
 /// 重排失败任务的范围（#216）。三个条件都可空，空 = 不限。
@@ -292,35 +312,41 @@ pub struct RequeueScope<'a> {
     pub failed_since: Option<DateTime<Utc>>,
 }
 
-/// 库范围的 SQL 谓词，`$N` 是库 id；`requeue_failed` 与 `failed_count` 共用
+/// 库范围的 SQL 谓词，`?` 是库 id（出现 3 次，绑 3 次）；`requeue_failed` /
+/// `failed_count` / `status_in_kb` 共用。OB 没有 BINARY→CHAR 的 CAST：BIN_TO_UUID
 const KB_SCOPE: &str = "(
-       (j.payload ? 'kb_id' AND j.payload->>'kb_id' = $KB::text)
-    OR (j.payload ? 'document_id' AND EXISTS (
+       (JSON_CONTAINS_PATH(j.payload, 'one', '$.kb_id') AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = BIN_TO_UUID(?))
+    OR (JSON_CONTAINS_PATH(j.payload, 'one', '$.document_id') AND EXISTS (
             SELECT 1 FROM documents d
-             WHERE d.id::text = j.payload->>'document_id' AND d.kb_id = $KB))
-    OR (j.payload ? 'source_id' AND EXISTS (
+             WHERE BIN_TO_UUID(d.id) = (CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AND d.kb_id = ?))
+    OR (JSON_CONTAINS_PATH(j.payload, 'one', '$.source_id') AND EXISTS (
             SELECT 1 FROM sources s
-             WHERE s.id::text = j.payload->>'source_id' AND s.kb_id = $KB)))";
+             WHERE BIN_TO_UUID(s.id) = (CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AND s.kb_id = ?)))";
 
 /// 把范围内的 failed 任务放回队列：`attempts` 归零、立即到期。
 ///
 /// RSS hydration is excluded: its source admission policy owns retries.
 /// 其他处理器都是幂等的（启动时回收孤儿就靠这一点）；
 /// 此前 `failed` 是终点，余额耗尽一批文档全失败，充值之后只能逐个点或整源重抽
-pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult<u64> {
+pub async fn requeue_failed(pool: &MySqlPool, scope: RequeueScope<'_>) -> AppResult<u64> {
     let mut tx = pool.begin().await?;
     let sql = format!(
         "UPDATE jobs j
-            SET status = 'queued', attempts = 0, run_at = now(), updated_at = now()
+            SET status = 'queued', attempts = 0, run_at = now(6), updated_at = now(6)
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
-            AND ($1::text IS NULL OR j.kind = $1)
-            AND ($2::timestamptz IS NULL OR j.updated_at >= $2)
-            AND ($3::uuid IS NULL OR {})",
-        KB_SCOPE.replace("$KB", "$3")
+            AND (? IS NULL OR j.kind = ?)
+            AND (? IS NULL OR j.updated_at >= ?)
+            AND (? IS NULL OR {KB_SCOPE})"
     );
+    // kind×2、failed_since×2、kb_id：NULL 守卫 1 次 + KB_SCOPE 3 次
     let res = sqlx::query(&sql)
         .bind(scope.kind)
+        .bind(scope.kind)
         .bind(scope.failed_since)
+        .bind(scope.failed_since)
+        .bind(scope.kb_id)
+        .bind(scope.kb_id)
+        .bind(scope.kb_id)
         .bind(scope.kb_id)
         .execute(&mut *tx)
         .await?;
@@ -333,13 +359,15 @@ pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult
 }
 
 /// 范围内 failed 的条数——设置页那一行「N 个失败任务」
-pub async fn failed_count(pool: &PgPool, kb_id: Option<Uuid>) -> AppResult<i64> {
+pub async fn failed_count(pool: &MySqlPool, kb_id: Option<Uuid>) -> AppResult<i64> {
     let sql = format!(
         "SELECT count(*) FROM jobs j
-          WHERE j.status = 'failed' AND ($1::uuid IS NULL OR {})",
-        KB_SCOPE.replace("$KB", "$1")
+          WHERE j.status = 'failed' AND (? IS NULL OR {KB_SCOPE})"
     );
-    Ok(sqlx::query_scalar(&sql).bind(kb_id).fetch_one(pool).await?)
+    // NULL 守卫 1 次 + KB_SCOPE 3 次
+    Ok(sqlx::query_scalar(&sql)
+        .bind(kb_id).bind(kb_id).bind(kb_id).bind(kb_id)
+        .fetch_one(pool).await?)
 }
 
 /// 一个任务此刻的样子，给「我刚排下去的那件事跑完了没」这个问题用（0051）。
@@ -357,15 +385,14 @@ pub struct JobStatus {
 
 /// 按 id 读一个任务，**且只在它属于这个库时**。授权跟着库走：能看这个库的人能看
 /// 它的任务；别的库的任务 id 猜对了也只得到 None，与看不见的文档一样答 404。
-pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Option<JobStatus>> {
+pub async fn status_in_kb(pool: &MySqlPool, kb_id: Uuid, id: i64) -> AppResult<Option<JobStatus>> {
     let sql = format!(
         "SELECT j.id, j.kind, j.status, j.attempts, j.max_attempts, j.last_error, j.run_at, j.updated_at
-           FROM jobs j WHERE j.id = $1 AND {}",
-        KB_SCOPE.replace("$KB", "$2")
+           FROM jobs j WHERE j.id = ? AND {KB_SCOPE}"
     );
     Ok(sqlx::query_as(&sql)
         .bind(id)
-        .bind(kb_id)
+        .bind(kb_id).bind(kb_id).bind(kb_id)
         .fetch_optional(pool)
         .await?)
 }
@@ -374,7 +401,7 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
 ///
 /// 不调对话模型的任务排在前面（`job_priority`，迁移 0116，#1300）：同步、文档入库这些几秒
 /// 的活，不该等在几百个更早的抽取后面。`no_chat_only` 只认领这些，给保留通道用
-async fn claim_one(pool: &PgPool, no_chat_only: bool) -> AppResult<Option<Job>> {
+async fn claim_one(pool: &MySqlPool, no_chat_only: bool) -> AppResult<Option<Job>> {
     // 写成字面量而不是绑定参数：这样它是索引条件，扫到优先级 0 的尽头就停；绑定参数只能
     // 逐行筛，模型任务堆到上万条时，常规名额占满后每 200ms 都要把它们全扫一遍
     let only = if no_chat_only {
@@ -382,20 +409,35 @@ async fn claim_one(pool: &PgPool, no_chat_only: bool) -> AppResult<Option<Job>> 
     } else {
         ""
     };
-    let job = sqlx::query_as(&format!(
-        "UPDATE jobs SET status = 'running', locked_at = now(),
-                attempts = attempts + 1, updated_at = now()
-         WHERE id = (
-             SELECT id FROM jobs
-             WHERE status = 'queued' AND run_at <= now() {only}
-             ORDER BY job_priority(kind), run_at
-             FOR UPDATE SKIP LOCKED
-             LIMIT 1
-         )
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at"
+    // OB 没有 RETURNING，子句顺序也和 PG 相反（LIMIT 在 FOR UPDATE 之前）。
+    // 认领 = 锁住那一行 + 改它 + 回查，三步必须在同一个事务里
+    let mut tx = pool.begin().await?;
+    let picked: Option<(i64,)> = sqlx::query_as(&format!(
+        "SELECT id FROM jobs
+          WHERE status = 'queued' AND run_at <= now(6) {only}
+          ORDER BY job_priority(kind), run_at
+          LIMIT 1 FOR UPDATE SKIP LOCKED"
     ))
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((id,)) = picked else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', locked_at = now(6),
+                attempts = attempts + 1, updated_at = now(6)
+         WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let job = sqlx::query_as(
+        "SELECT id, kind, payload, attempts, max_attempts, locked_at FROM jobs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(job)
 }
 
@@ -467,7 +509,7 @@ impl JobOutcome {
 
 /// true = 本次写入；false = 已结束或领取失效。两者都结束这次写回。
 async fn persist_outcome(
-    pool: &PgPool,
+    pool: &MySqlPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
@@ -480,8 +522,8 @@ async fn persist_outcome(
     else {
         // 成功要清掉前一次错误，避免任务显示 done 却仍带着失败原因。
         let res = sqlx::query(
-            "UPDATE jobs SET status = 'done', last_error = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'running' AND locked_at = $2",
+            "UPDATE jobs SET status = 'done', last_error = NULL, updated_at = now(6)
+             WHERE id = ? AND status = 'running' AND locked_at = ?",
         )
         .bind(job.id)
         .bind(job.locked_at)
@@ -493,23 +535,28 @@ async fn persist_outcome(
     if let Some(secs) = deferred_secs {
         // Deferred 退回认领消耗的次数；等待窗口耗尽后才走普通失败预算。
         // 等待窗口和下次运行时刻固定在 handler 完成时，不随写回重试滑动。
+        // OB 没有 make_interval / jsonb_build_object：INTERVAL ? SECOND + JSON_SET。
+        // RFC3339 的 deferred_since 转 DATETIME(6) 保留微秒（实测 CAST AS DATETIME 截掉）
         let res = sqlx::query(
-            "UPDATE jobs SET status = 'queued', last_error = $2,
+            "UPDATE jobs SET status = 'queued', last_error = ?,
                     attempts = GREATEST(0, attempts - 1),
-                    run_at = $4::timestamptz + make_interval(secs => $5::float8),
-                    payload = payload || jsonb_build_object('deferred_since',
-                        COALESCE(payload->>'deferred_since', $4::timestamptz::text)),
-                    updated_at = now()
-             WHERE id = $1 AND status = 'running' AND locked_at = $3
-               AND COALESCE((payload->>'deferred_since')::timestamptz, $4)
-                   > $4 - make_interval(secs => $6::float8)",
+                    run_at = ? + INTERVAL ? SECOND,
+                    payload = JSON_SET(payload, '$.deferred_since',
+                        COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.deferred_since')) AS CHAR) COLLATE utf8mb4_0900_as_cs), ?)),
+                    updated_at = now(6)
+             WHERE id = ? AND status = 'running' AND locked_at = ?
+               AND COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.deferred_since')) AS DATETIME(6)), ?)
+                   > ? - INTERVAL ? SECOND",
         )
-        .bind(job.id)
         .bind(error)
+        .bind(completed_at)
+        .bind(*secs)
+        .bind(completed_at.to_rfc3339())
+        .bind(job.id)
         .bind(job.locked_at)
         .bind(completed_at)
-        .bind(*secs as f64)
-        .bind(DEFER_WINDOW_SECS as f64)
+        .bind(completed_at)
+        .bind(DEFER_WINDOW_SECS)
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
@@ -524,18 +571,19 @@ async fn persist_outcome(
         "failed"
     };
     let res = sqlx::query(
-        "UPDATE jobs SET status = $3, last_error = $4,
-                run_at = CASE WHEN $5::float8 IS NULL THEN run_at
-                    ELSE $6::timestamptz + make_interval(secs => $5::float8) END,
-                updated_at = now()
-         WHERE id = $1 AND status = 'running' AND locked_at = $2",
+        "UPDATE jobs SET status = ?, last_error = ?,
+                run_at = CASE WHEN ? IS NULL THEN run_at
+                    ELSE ? + INTERVAL ? SECOND END,
+                updated_at = now(6)
+         WHERE id = ? AND status = 'running' AND locked_at = ?",
     )
-    .bind(job.id)
-    .bind(job.locked_at)
     .bind(status)
     .bind(error)
-    .bind(backoff_secs.map(|secs| secs as f64))
+    .bind(backoff_secs)
     .bind(completed_at)
+    .bind(backoff_secs)
+    .bind(job.id)
+    .bind(job.locked_at)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
@@ -543,13 +591,13 @@ async fn persist_outcome(
 
 /// 集成测试的单次写回入口；worker 保存结果后由 persist_with_retry 写回。
 #[doc(hidden)]
-pub async fn mark_failed(pool: &PgPool, job: &Job, err: &anyhow::Error) -> AppResult<()> {
+pub async fn mark_failed(pool: &MySqlPool, job: &Job, err: &anyhow::Error) -> AppResult<()> {
     persist_outcome(pool, job, &JobOutcome::failed(job, err), Utc::now()).await?;
     Ok(())
 }
 
 async fn persist_with_retry(
-    pool: &PgPool,
+    pool: &MySqlPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
@@ -605,7 +653,7 @@ pub const NO_CHAT_LANE: usize = 2;
 /// 常规名额满了，还有 [`NO_CHAT_LANE`] 个名额只认领不调对话模型的任务。
 /// `concurrency` 每轮热读——系统设置里改并发数即时生效。
 /// 任务分发逻辑由调用方以 handler 注入（store 不依赖上层 crate）。
-pub async fn run_worker<F, Fut>(pool: PgPool, concurrency: Arc<AtomicUsize>, handler: F)
+pub async fn run_worker<F, Fut>(pool: MySqlPool, concurrency: Arc<AtomicUsize>, handler: F)
 where
     F: Fn(Job) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -615,7 +663,7 @@ where
     // 孤儿回收：进程被杀时 running 任务无人收尸，文档会永远停在 extracting。
     // 单进程部署下，启动时仍为 running 的必是孤儿——一律重排队（处理器均幂等）。
     match sqlx::query(
-        "UPDATE jobs SET status = 'queued', locked_at = NULL, updated_at = now()
+        "UPDATE jobs SET status = 'queued', locked_at = NULL, updated_at = now(6)
          WHERE status = 'running'",
     )
     .execute(&pool)

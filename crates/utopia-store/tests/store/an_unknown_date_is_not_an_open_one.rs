@@ -18,7 +18,7 @@
 
 use std::collections::HashSet;
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use uuid::Uuid;
 
@@ -56,24 +56,24 @@ struct Fixture {
     holds_title: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, organization, title) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (lin, meridian, platform) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (staff_engineer, lead) = (Uuid::now_v7(), Uuid::now_v7());
     let (works_for, approved, holds_title) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'unknown-date-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'unknown-date-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'unknown-date-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'unknown-date-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'unknown-date-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'unknown-date-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -84,7 +84,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (organization, "organization", "Organization"),
         (title, "title", "Title"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -97,7 +97,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (approved, "approved", "approved"),
         (holds_title, "holds_title", "holds title"),
     ] {
-        sqlx::query("INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -113,7 +113,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (lead, title, "Tech Lead"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -137,7 +137,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 async fn fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     predicate: Uuid,
@@ -157,15 +157,15 @@ async fn fact(
 }
 
 /// T 时刻林昭一跳邻域里的边（按事实 id）。`None` = 每一刻。
-async fn edges_at(pool: &PgPool, f: &Fixture, at: Option<&str>) -> anyhow::Result<HashSet<Uuid>> {
+async fn edges_at(pool: &MySqlPool, f: &Fixture, at: Option<&str>) -> anyhow::Result<HashSet<Uuid>> {
     let (_, edges) =
         utopia_store::graph::neighborhood(pool, f.kb, f.lin, 1, at.map(t), None).await?;
     Ok(edges.into_iter().map(|e| e.id).collect())
 }
 
-async fn attested_at(pool: &PgPool, id: Uuid) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+async fn attested_at(pool: &MySqlPool, id: Uuid) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     Ok(
-        sqlx::query_scalar("SELECT attested_from FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT attested_from FROM facts WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -177,7 +177,7 @@ async fn an_unknown_bound_reaches_as_far_as_the_evidence() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -313,11 +313,11 @@ async fn an_unknown_bound_reaches_as_far_as_the_evidence() -> anyhow::Result<()>
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -330,7 +330,7 @@ async fn the_anchor_moves_earlier_and_is_inherited() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -414,11 +414,11 @@ async fn the_anchor_moves_earlier_and_is_inherited() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -433,7 +433,7 @@ async fn an_ending_without_a_date_closes_the_dated_row_it_ends() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -469,7 +469,7 @@ async fn an_ending_without_a_date_closes_the_dated_row_it_ends() -> anyhow::Resu
 
         // 旧行作废、修正行链上：起点是原文给的，终点空、精度 unknown，锚在结束的那份文档
         let (invalidated, supersedes): (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
-            sqlx::query_as("SELECT invalidated_at, supersedes FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT invalidated_at, supersedes FROM facts WHERE id = ?")
                 .bind(open)
                 .fetch_one(&pool)
                 .await?;
@@ -477,7 +477,7 @@ async fn an_ending_without_a_date_closes_the_dated_row_it_ends() -> anyhow::Resu
         assert!(supersedes.is_none());
         let row: ClosedRow = sqlx::query_as(
             "SELECT valid_from, valid_to, valid_to_precision, supersedes, attested_to
-               FROM facts WHERE id = $1",
+               FROM facts WHERE id = ?",
         )
         .bind(closed)
         .fetch_one(&pool)
@@ -527,11 +527,11 @@ async fn an_ending_without_a_date_closes_the_dated_row_it_ends() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -546,21 +546,21 @@ async fn a_derivation_reads_no_further_than_its_premises() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
         // part_of 传递；四个组织 a ⊂ b ⊂ c ⊂ d
         let part_of = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, is_transitive)
-             VALUES ($1, $2, 'part_of', 'part of', TRUE)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, is_transitive)
+             VALUES (?, ?, 'part_of', 'part of', TRUE)",
         )
         .bind(part_of)
         .bind(f.kb)
         .execute(&pool)
         .await?;
-        let org_type: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id = $1")
+        let org_type: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id = ?")
             .bind(f.meridian)
             .fetch_one(&pool)
             .await?;
@@ -568,7 +568,7 @@ async fn a_derivation_reads_no_further_than_its_premises() -> anyhow::Result<()>
         for name in ["Team A", "Group B", "Division C", "Company D"] {
             let id = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(f.kb)
@@ -627,7 +627,7 @@ async fn a_derivation_reads_no_further_than_its_premises() -> anyhow::Result<()>
                 let row: Option<DerivedRow> = sqlx::query_as(
                     "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision
                        FROM derived_facts
-                      WHERE kb_id = $1 AND subject_id = $2 AND object_id = $3
+                      WHERE kb_id = ? AND subject_id = ? AND object_id = ?
                         AND invalidated_at IS NULL",
                 )
                 .bind(f.kb)
@@ -704,11 +704,11 @@ async fn a_derivation_reads_no_further_than_its_premises() -> anyhow::Result<()>
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -722,7 +722,7 @@ async fn a_bare_row_closes_with_an_anchor_at_each_end() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -753,7 +753,7 @@ async fn a_bare_row_closes_with_an_anchor_at_each_end() -> anyhow::Result<()> {
 
         let (from, to_prec, attested_from, attested_to): BareClosedRow = sqlx::query_as(
             "SELECT valid_from, valid_to_precision, attested_from, attested_to
-               FROM facts WHERE id = $1",
+               FROM facts WHERE id = ?",
         )
         .bind(closed)
         .fetch_one(&pool)
@@ -790,11 +790,11 @@ async fn a_bare_row_closes_with_an_anchor_at_each_end() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

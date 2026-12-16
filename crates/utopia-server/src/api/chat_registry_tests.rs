@@ -132,10 +132,10 @@ async fn setup(pause: Pause) -> anyhow::Result<Option<(Fx, Gates, ModelServer)>>
         .route("/embeddings", axum::routing::post(embedding))
         .with_state(gates.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    sqlx::query("UPDATE llm_settings SET chat_base_url=$1 WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=$2)")
+    sqlx::query("UPDATE llm_settings SET chat_base_url=? WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=?)")
         .bind(base).bind(f.kb).execute(&f.pool).await?;
     if pause == Pause::DuringTool {
-        sqlx::query("UPDATE llm_settings SET embed_base_url=chat_base_url, embed_model='gated-embedding' WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=$1)")
+        sqlx::query("UPDATE llm_settings SET embed_base_url=chat_base_url, embed_model='gated-embedding' WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=?)")
             .bind(f.kb).execute(&f.pool).await?;
     }
     Ok(Some((f, gates, server)))
@@ -354,7 +354,7 @@ async fn stop_during_a_real_search_tool_closes_its_http_request_and_saves_partia
             anyhow::ensure!(messages.len() == 2 && messages[1].stopped);
             anyhow::ensure!(messages[1].content == PARTIAL && messages[1].steps == json!([]));
             let exchange: serde_json::Value =
-                sqlx::query_scalar("SELECT tool_exchange FROM conversation_messages WHERE id=$1")
+                sqlx::query_scalar("SELECT tool_exchange FROM conversation_messages WHERE id=?")
                     .bind(messages[1].id)
                     .fetch_one(&f.pool)
                     .await?;
@@ -493,21 +493,26 @@ async fn stop_after_save_starts_keeps_one_complete_answer_and_holds_busy_until_c
         // 让助手消息 INSERT 成功，再阻塞 append_message 的 UPDATE。
         // 观察真实数据库锁等待，确认发送 Stop 前保存已经开始。
         let mut lock = f.pool.begin().await?;
-        sqlx::query("SELECT id FROM conversations WHERE id=$1 FOR NO KEY UPDATE")
+        sqlx::query("SELECT id FROM conversations WHERE id=? FOR UPDATE")
             .bind(id)
             .execute(&mut *lock)
             .await?;
-        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *lock)
-            .await?;
         gates.release[0].notify_one();
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        // OB 的 CONNECTION_ID 会随查询切换，锁视图按它匹配并不可靠；
+        // 改看 processlist：保存事务的 INSERT/UPDATE 正在执行就是已经在等这把行锁
+        // （外键检查会先卡住 INSERT，随后才是 UPDATE）。
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM information_schema.processlist
+              WHERE (INFO LIKE 'INSERT INTO conversation_messages%'
+                     OR INFO LIKE 'UPDATE conversations%')
+                AND TIME >= 0",
         )
-        .bind(blocker)
         .fetch_one(&f.pool)
         .await?
-        {}
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         request_stop(&f, id, snapshot.generation_id).await?;
         let busy = start(&f, id, "second greeting")

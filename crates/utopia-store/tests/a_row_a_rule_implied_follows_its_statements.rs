@@ -13,19 +13,19 @@
 //! 自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject, Validity};
 use uuid::Uuid;
 
 const MIGRATION: &str =
-    include_str!("../../../migrations/0101_a_row_a_rule_implies_follows_its_statements.sql");
+    include_str!("../../../migrations/0146_a_row_a_rule_implied_follows_its_statements_on_ob.sql");
 
 async fn anchor(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact: Uuid,
 ) -> anyhow::Result<(Option<DateTime<Utc>>, Option<String>)> {
     Ok(
-        sqlx::query_as("SELECT attested_from, attested_by FROM facts WHERE id = $1")
+        sqlx::query_as("SELECT attested_from, attested_by FROM facts WHERE id = ?")
             .bind(fact)
             .fetch_one(pool)
             .await?,
@@ -33,10 +33,10 @@ async fn anchor(
 }
 
 /// 主语到宾语之间活着的那一行类型化事实
-async fn typed_row(pool: &PgPool, kb: Uuid, subject: Uuid, object: Uuid) -> anyhow::Result<Uuid> {
+async fn typed_row(pool: &MySqlPool, kb: Uuid, subject: Uuid, object: Uuid) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM facts
-          WHERE kb_id = $1 AND subject_id = $2 AND object_id = $3
+          WHERE kb_id = ? AND subject_id = ? AND object_id = ?
             AND layer = 'typed' AND invalidated_at IS NULL",
     )
     .bind(kb)
@@ -51,7 +51,7 @@ async fn a_row_a_rule_implied_before_follows_its_statements() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let ids: Vec<Uuid> = (0..15).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, person, company, works_for, origin) =
         (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
@@ -60,30 +60,30 @@ async fn a_row_a_rule_implied_before_follows_its_statements() -> anyhow::Result<
     let (signed_rule, kind_rule) = (ids[13], ids[14]);
     // Only locally generated UUIDs are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','rule-rows-before-0101');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','rule-rows-before-0101');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','rule-rows-before-0101');
-         INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-             ('{person}','{kb}','person','person','#000','circle'),
-             ('{company}','{kb}','organization','organization','#000','circle');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES
-             ('{works_for}','{kb}','works_for','works for','relation','state'),
-             ('{origin}','{kb}','country_of_origin','country of origin','relation','state');
-         INSERT INTO entities(id,kb_id,canonical_name,type_id,specific_type) VALUES
-             ('{lin}','{kb}','Lin Zhao','{person}',NULL),
-             ('{aster}','{kb}','Aster Labs','{company}',NULL),
-             ('{brightway}','{kb}','Brightway','{company}',NULL),
-             ('{meridian}','{kb}','Meridian Systems','{company}',NULL),
-             ('{film}','{kb}','Loud Tour',NULL,'British film'),
-             ('{uk}','{kb}','United Kingdom',NULL,NULL);
-         INSERT INTO implication_rules(id,kb_id,trigger,phrase,subject_type_id,object_type_id,
-                                       conclude_property_id,reading,status,decided_by) VALUES
-             ('{signed_rule}','{kb}','phrase','signed with','{person}','{company}','{works_for}',
-              NULL,'approved','person'),
-             ('{kind_rule}','{kb}','kind_word','british film',NULL,NULL,'{origin}',
-              'country_of_nationality','approved','person');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'rule-rows-before-0101');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'rule-rows-before-0101');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'rule-rows-before-0101');
+         INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+             (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','person','#000','circle'),
+             (UUID_TO_BIN('{company}'),UUID_TO_BIN('{kb}'),'organization','organization','#000','circle');
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES
+             (UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{kb}'),'works_for','works for','relation','state'),
+             (UUID_TO_BIN('{origin}'),UUID_TO_BIN('{kb}'),'country_of_origin','country of origin','relation','state');
+         INSERT INTO entities(id,kb_id,canonical_name,type_id,specific_type, attrs) VALUES
+             (UUID_TO_BIN('{lin}'),UUID_TO_BIN('{kb}'),'Lin Zhao',UUID_TO_BIN('{person}'),NULL, CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{aster}'),UUID_TO_BIN('{kb}'),'Aster Labs',UUID_TO_BIN('{company}'),NULL, CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{brightway}'),UUID_TO_BIN('{kb}'),'Brightway',UUID_TO_BIN('{company}'),NULL, CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{meridian}'),UUID_TO_BIN('{kb}'),'Meridian Systems',UUID_TO_BIN('{company}'),NULL, CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{film}'),UUID_TO_BIN('{kb}'),'Loud Tour',NULL,'British film', CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{uk}'),UUID_TO_BIN('{kb}'),'United Kingdom',NULL,NULL, CAST('{{}}' AS JSON));
+         INSERT INTO implication_rules(id,kb_id,`trigger`,phrase,subject_type_id,object_type_id,
+                                       conclude_property_id,reading,status,decided_by, examples) VALUES
+             (UUID_TO_BIN('{signed_rule}'),UUID_TO_BIN('{kb}'),'phrase','signed with',UUID_TO_BIN('{person}'),UUID_TO_BIN('{company}'),UUID_TO_BIN('{works_for}'),
+              NULL,'approved','person', CAST('[]' AS JSON)),
+             (UUID_TO_BIN('{kind_rule}'),UUID_TO_BIN('{kb}'),'kind_word','british film',NULL,NULL,UUID_TO_BIN('{origin}'),
+              'country_of_nationality','approved','person', CAST('[]' AS JSON));
          INSERT INTO phrase_readings(kb_id,reading,phrase,entity_id) VALUES
-             ('{kb}','country_of_nationality','british film','{uk}');"
+             (UUID_TO_BIN('{kb}'),'country_of_nationality','british film',UUID_TO_BIN('{uk}'));"
     ))
     .execute(&pool)
     .await?;
@@ -131,10 +131,9 @@ async fn a_row_a_rule_implied_before_follows_its_statements() -> anyhow::Result<
         assert!(graph::attest_statement(&pool, later, signed_day, "签约日 2026年9月4日").await?);
         // 这之前写下的样子：规则算的行都是处理那一刻，没有日期的名字
         sqlx::query(
-            "UPDATE facts SET attested_from = $2, attested_by = NULL WHERE kb_id = $1 AND implied",
+            "UPDATE facts SET attested_from = ?, attested_by = NULL WHERE kb_id = ? AND implied",
         )
-        .bind(kb)
-        .bind(processed)
+        .bind(processed).bind(kb)
         .execute(&pool)
         .await?;
         let undated = typed_row(&pool, kb, lin, aster).await?;
@@ -169,7 +168,7 @@ async fn a_row_a_rule_implied_before_follows_its_statements() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

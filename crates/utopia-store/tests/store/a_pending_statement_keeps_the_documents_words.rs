@@ -8,7 +8,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::pending::{self, Outcome, Proposal};
 use uuid::Uuid;
 
@@ -27,19 +27,19 @@ struct Fixture {
     text: String,
 }
 
-async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn fixture(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'pending-words-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'pending-words-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'pending-words-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'pending-words-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'pending-words-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'pending-words-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -47,7 +47,7 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     let (acme, shenzhen) = (Uuid::now_v7(), Uuid::now_v7());
     for (id, name) in [(acme, "Acme"), (shenzhen, "Shenzhen")] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(name)
@@ -57,7 +57,7 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 那句记忆，走产品自己的路落成 chunk
     let (_doc, chunk) =
         utopia_store::memory::append_episode(pool, kb, SENTENCE, chrono::Utc::now()).await?;
-    let text: String = sqlx::query_scalar("SELECT text FROM chunks WHERE id = $1")
+    let text: String = sqlx::query_scalar("SELECT text FROM chunks WHERE id = ?")
         .bind(chunk)
         .fetch_one(pool)
         .await?;
@@ -78,9 +78,9 @@ fn span_of(text: &str, quote: &str) -> (i32, i32) {
     (chars_before, chars_before + quote.chars().count() as i32)
 }
 
-async fn live_facts(pool: &PgPool, kb: Uuid) -> anyhow::Result<i64> {
+async fn live_facts(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<i64> {
     let (n,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = $1 AND invalidated_at IS NULL")
+        sqlx::query_as("SELECT count(*) FROM facts WHERE kb_id = ? AND invalidated_at IS NULL")
             .bind(kb)
             .fetch_one(pool)
             .await?;
@@ -92,7 +92,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = fixture(&pool).await?;
 
     let run = async {
@@ -169,7 +169,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
         }
         let row: Row = sqlx::query_as(
             "SELECT layer, phrase, predicate_id, object_id, valid_from, valid_to, attested_from
-               FROM facts WHERE id = $1",
+               FROM facts WHERE id = ?",
         )
         .bind(done.fact_id)
         .fetch_one(&pool)
@@ -195,7 +195,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
             Option<i32>,
         ) = sqlx::query_as(
             "SELECT chunk_id, proposed_predicate, quote_start, quote_end
-               FROM fact_evidence WHERE fact_id = $1",
+               FROM fact_evidence WHERE fact_id = ?",
         )
         .bind(done.fact_id)
         .fetch_one(&pool)
@@ -206,7 +206,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
         // 引文就是偏移截出的那句话，不是整块（整块带时间戳前缀，还会被截到 120 字）
         let (ev_quote, at_span): (Option<String>, String) = sqlx::query_as(
             "SELECT fe.quote, substr(c.text, fe.quote_start + 1, fe.quote_end - fe.quote_start)
-               FROM fact_evidence fe JOIN chunks c ON c.id = fe.chunk_id WHERE fe.fact_id = $1",
+               FROM fact_evidence fe JOIN chunks c ON c.id = fe.chunk_id WHERE fe.fact_id = ?",
         )
         .bind(done.fact_id)
         .fetch_one(&pool)
@@ -221,7 +221,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
         // 角色词属性按文档的角色词落
         let qualifier_rows: Vec<(String, Option<serde_json::Value>, Option<Uuid>)> =
             sqlx::query_as(
-                "SELECT role, value, entity_id FROM statement_qualifiers WHERE fact_id = $1",
+                "SELECT role, value, entity_id FROM statement_qualifiers WHERE fact_id = ?",
             )
             .bind(done.fact_id)
             .fetch_all(&pool)
@@ -235,7 +235,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
         let mentions: Vec<(String, i32, String)> = sqlx::query_as(
             "SELECT m.text, m.char_start, substr(c.text, m.char_start + 1, length(m.text))
                FROM time_mentions m JOIN chunks c ON c.id = m.chunk_id
-              WHERE m.fact_id = $1",
+              WHERE m.fact_id = ?",
         )
         .bind(done.fact_id)
         .fetch_all(&pool)
@@ -259,7 +259,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
         };
         pending::reject(&pool, f.kb, bad, None).await?;
         let rejected: Vec<Option<String>> =
-            sqlx::query_scalar("SELECT phrase FROM rejected_facts WHERE kb_id = $1")
+            sqlx::query_scalar("SELECT phrase FROM rejected_facts WHERE kb_id = ?")
                 .bind(f.kb)
                 .fetch_all(&pool)
                 .await?;
@@ -275,7 +275,7 @@ async fn a_pending_statement_keeps_the_documents_words() -> anyhow::Result<()> {
     .await;
 
     // 删掉夹具自己建的 org，级联带走工作区、知识库与其余一切
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

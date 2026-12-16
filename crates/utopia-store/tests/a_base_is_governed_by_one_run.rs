@@ -1,7 +1,7 @@
 //! 一个库同一时刻只有一个治理任务（会话级咨询锁）。第二个任务抢不到锁就退出并晚点再排，
 //! 而不是和第一个一起读同一个队头、把同一簇裁两遍。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::governance;
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ async fn the_second_run_on_a_base_does_not_get_the_lock_until_the_first_releases
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let kb = Uuid::now_v7();
     let other = Uuid::now_v7();
 

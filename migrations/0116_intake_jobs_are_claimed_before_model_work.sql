@@ -9,12 +9,12 @@
 -- 都不等对话模型。名单只在这个函数里，认领的 ORDER BY 和下面的索引都读它；要改名单，
 -- 在新的迁移里 CREATE OR REPLACE 它并重建索引。没有加一列：jobs 留着全部跑完的任务，
 -- 加存储列要在启动迁移时重写整张表
-CREATE FUNCTION job_priority(kind text) RETURNS smallint
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN kind IN ('sync_source', 'process_document', 'hydrate_rss_entry',
-                              'embed_ontology', 'memory_ingest', 'build_vector_index',
-                              'materialize_inferences', 'noop')
-                THEN 0::smallint ELSE 1::smallint END
-$$;
+-- [OB-TODO] CREATE FUNCTION job_priority(kind text) RETURNS smallint
+-- [OB-TODO] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+-- [OB-TODO]     SELECT CASE WHEN kind IN ('sync_source', 'process_document', 'hydrate_rss_entry',
+-- [OB-TODO]                               'embed_ontology', 'memory_ingest', 'build_vector_index',
+-- [OB-TODO]                               'materialize_inferences', 'noop')
+-- [OB-TODO]                 THEN 0::smallint ELSE 1::smallint END
+-- [OB-TODO] $$
 
-CREATE INDEX jobs_priority_claim_idx ON jobs (job_priority(kind), run_at) WHERE status = 'queued';
+-- [OB] 去掉：索引依赖存储函数 job_priority（需人工重写）：CREATE INDEX jobs_priority_claim_idx ON jobs (job_priority(kind), run_at) WHERE status = 'queued'

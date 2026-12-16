@@ -4,7 +4,7 @@
 use super::materialize_in_tx;
 use crate::{extraction_drops, phrase_bindings};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -14,7 +14,7 @@ struct Fx {
     property: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, document, chunk, company, property, statement) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -25,49 +25,49 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'unreadable')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'unreadable')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'unreadable')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'unreadable')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'unreadable')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'unreadable')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO documents(id,kb_id,filename,sha256,status,graph_status) VALUES($1,$2,'启明.txt','x','ready','done')",
+        "INSERT INTO documents(id,kb_id,filename,sha256,status,graph_status) VALUES(?,?,'启明.txt','x','ready','done')",
     )
     .bind(document)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,0,'员工人数超过2000人')",
+        "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,0,'员工人数超过2000人')",
     )
     .bind(chunk)
     .bind(kb)
     .bind(document)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,'启明半导体')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,'启明半导体')")
         .bind(company)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind,datatype) VALUES($1,$2,'employee_count','员工人数','state','attribute','number')",
+        "INSERT INTO relation_types(id,kb_id,`key`,label,temporal,kind,datatype) VALUES(?,?,'employee_count','员工人数','state','attribute','number')",
     )
     .bind(property)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase) VALUES($1,$2,$3,$4,'open','员工人数')",
+        "INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase) VALUES(?,?,?,?,'open','员工人数')",
     )
     .bind(statement)
     .bind(kb)
@@ -76,7 +76,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote) VALUES($1,$2,$3,'员工人数超过2000人')",
+        "INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote) VALUES(?,?,?,'员工人数超过2000人')",
     )
     .bind(statement)
     .bind(chunk)
@@ -110,16 +110,16 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn recompute(pool: &PgPool, kb: Uuid) -> anyhow::Result<()> {
+async fn recompute(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     materialize_in_tx(&mut tx, kb).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn typed_rows(pool: &PgPool, kb: Uuid) -> anyhow::Result<i64> {
+async fn typed_rows(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed' AND invalidated_at IS NULL",
+        "SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed' AND invalidated_at IS NULL",
     )
     .bind(kb)
     .fetch_one(pool)
@@ -131,8 +131,8 @@ async fn a_value_the_datatype_cannot_read_is_a_drop_row_until_it_can() -> anyhow
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         recompute(&pool, f.kb).await?;
@@ -150,7 +150,7 @@ async fn a_value_the_datatype_cannot_read_is_a_drop_row_until_it_can() -> anyhow
         assert_eq!(drops.len(), 1);
         assert_eq!(drops[0].count, 1);
         // 属性改成文本：值读得出了，行写下，丢弃退掉
-        sqlx::query("UPDATE relation_types SET datatype='text' WHERE id=$1")
+        sqlx::query("UPDATE relation_types SET datatype='text' WHERE id=?")
             .bind(f.property)
             .execute(&pool)
             .await?;
@@ -160,7 +160,7 @@ async fn a_value_the_datatype_cannot_read_is_a_drop_row_until_it_can() -> anyhow
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(&pool)
         .await?;

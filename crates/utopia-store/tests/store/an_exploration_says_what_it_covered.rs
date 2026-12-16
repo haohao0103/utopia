@@ -7,22 +7,22 @@
 //! 2. **跑挂了的那一轮也有账。** 从前失败与「跑了但一条都没提」在页面上
 //!    都是「没有新提议」，而该做的事完全不同。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::exploration_runs as runs;
 use uuid::Uuid;
 
-async fn fixture(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
+async fn fixture(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'run-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'run-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'run-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'run-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'run-test')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'run-test')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
@@ -35,7 +35,7 @@ async fn a_run_says_what_it_scanned_and_what_it_dropped() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (_org, kb) = fixture(&pool).await?;
 
     let run = async {
@@ -84,7 +84,7 @@ async fn a_run_says_what_it_scanned_and_what_it_dropped() -> anyhow::Result<()> 
     .await;
 
     // 只删知识库，不删 org——用户是软删除的，测试也不该造一个产品里不存在的动作
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
@@ -96,7 +96,7 @@ async fn a_failed_run_is_not_an_empty_one() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (_org, kb) = fixture(&pool).await?;
 
     let run = async {
@@ -116,7 +116,7 @@ async fn a_failed_run_is_not_an_empty_one() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

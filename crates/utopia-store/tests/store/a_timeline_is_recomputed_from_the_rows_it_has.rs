@@ -8,7 +8,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::temporal::Uniqueness;
 use uuid::Uuid;
@@ -20,35 +20,35 @@ struct Fixture {
     deadline: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, deadline, lease) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'recompute-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'recompute-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'recompute-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'recompute-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'recompute-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'recompute-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'lease', 'Lease')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'lease', 'Lease')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal, functional)
-         VALUES ($1, $2, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal, functional)
+         VALUES (?, ?, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
     )
     .bind(deadline)
     .bind(kb)
@@ -64,14 +64,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 async fn entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     etype: Uuid,
     name: &str,
     id: Uuid,
 ) -> anyhow::Result<Uuid> {
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -112,7 +112,7 @@ fn seen<'a>(f: &Fixture, value: &'a str, from: &'a str) -> Seen<'a> {
 }
 
 /// 抽取的写法：落库（或并进已有断言）、写证据、对账——**并进已有断言的也对账**
-async fn observe(pool: &PgPool, f: &Fixture, x: Seen<'_>) -> anyhow::Result<Uuid> {
+async fn observe(pool: &MySqlPool, f: &Fixture, x: Seen<'_>) -> anyhow::Result<Uuid> {
     let mut validity = Validity {
         from: x.from.map(t),
         from_precision: x.from.map(|_| "day"),
@@ -127,16 +127,13 @@ async fn observe(pool: &PgPool, f: &Fixture, x: Seen<'_>) -> anyhow::Result<Uuid
         let (d, c) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source)
-             VALUES ($1, $2, $3, $3, $4, 'content')",
+             VALUES (?, ?, ?, ?, ?, 'content')",
         )
-        .bind(d)
-        .bind(f.kb)
-        .bind(format!("doc-{d}.html"))
-        .bind(t(doc_time))
+        .bind(d).bind(f.kb).bind((format!("doc-{d}.html")).clone()).bind((format!("doc-{d}.html")).clone()).bind(t(doc_time))
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
         )
         .bind(c)
         .bind(f.kb)
@@ -188,17 +185,19 @@ type Seg = (
     Option<String>,
 );
 
-async fn timeline(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<Vec<Seg>> {
+async fn timeline(pool: &MySqlPool, f: &Fixture, subject: Uuid) -> anyhow::Result<Vec<Seg>> {
     let hf = utopia_store::world_axis::facts_holds_from("f");
     let ht = utopia_store::world_axis::facts_holds_to("f");
     Ok(sqlx::query_as(&format!(
-        "SELECT object_value #>> '{{value}}', to_char(valid_from, 'YYYY-MM-DD'),
-                to_char(valid_to, 'YYYY-MM-DD'), valid_to_precision,
-                to_char(attested_to, 'YYYY-MM-DD'),
-                to_char({hf}, 'YYYY-MM-DD'), to_char({ht}, 'YYYY-MM-DD')
+        "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                DATE_FORMAT(valid_from, '%Y-%m-%d'),
+                DATE_FORMAT(valid_to, '%Y-%m-%d'), valid_to_precision,
+                DATE_FORMAT(attested_to, '%Y-%m-%d'),
+                DATE_FORMAT({hf}, '%Y-%m-%d'), DATE_FORMAT({ht}, '%Y-%m-%d')
          FROM facts f
-         WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND invalidated_at IS NULL
-         ORDER BY {hf} NULLS FIRST, {ht} NULLS LAST, object_value #>> '{{value}}'"
+         WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND invalidated_at IS NULL
+         ORDER BY {hf} IS NOT NULL, {hf}, {ht} IS NULL, {ht},
+                  (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)"
     ))
     .bind(f.kb)
     .bind(subject)
@@ -208,18 +207,18 @@ async fn timeline(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<V
 }
 
 /// 读出来的区间叠在一起、值又不同的行有几对
-async fn overlaps(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
+async fn overlaps(pool: &MySqlPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
     let hf = utopia_store::world_axis::facts_holds_from("f");
     let ht = utopia_store::world_axis::facts_holds_to("f");
     Ok(sqlx::query_scalar(&format!(
         "WITH r AS (
             SELECT f.id, f.object_value, {hf} AS hf, {ht} AS ht FROM facts f
-            WHERE f.kb_id = $1 AND f.subject_id = $2 AND f.predicate_id = $3
+            WHERE f.kb_id = ? AND f.subject_id = ? AND f.predicate_id = ?
               AND f.invalidated_at IS NULL)
          SELECT count(*) FROM r a JOIN r b ON a.id < b.id
-            AND a.object_value IS DISTINCT FROM b.object_value
-         WHERE COALESCE(a.hf, '-infinity') < COALESCE(b.ht, 'infinity')
-           AND COALESCE(b.hf, '-infinity') < COALESCE(a.ht, 'infinity')"
+            AND NOT (a.object_value <=> b.object_value)
+         WHERE (a.hf IS NULL OR b.ht IS NULL OR a.hf < b.ht)
+           AND (b.hf IS NULL OR a.ht IS NULL OR b.hf < a.ht)"
     ))
     .bind(f.kb)
     .bind(subject)
@@ -228,9 +227,9 @@ async fn overlaps(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i
     .await?)
 }
 
-async fn open_rows(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
+async fn open_rows(pool: &MySqlPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM facts WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3
+        "SELECT count(*) FROM facts WHERE kb_id = ? AND subject_id = ? AND predicate_id = ?
            AND invalidated_at IS NULL AND valid_to IS NULL AND valid_to_precision IS NULL",
     )
     .bind(f.kb)
@@ -240,10 +239,10 @@ async fn open_rows(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<
     .await?)
 }
 
-async fn live_id(pool: &PgPool, f: &Fixture, subject: Uuid, value: &str) -> anyhow::Result<Uuid> {
+async fn live_id(pool: &MySqlPool, f: &Fixture, subject: Uuid, value: &str) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM facts WHERE kb_id = $1 AND subject_id = $2
-           AND object_value #>> '{value}' = $3 AND invalidated_at IS NULL",
+        "SELECT id FROM facts WHERE kb_id = ? AND subject_id = ?
+           AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ? AND invalidated_at IS NULL",
     )
     .bind(f.kb)
     .bind(subject)
@@ -252,20 +251,20 @@ async fn live_id(pool: &PgPool, f: &Fixture, subject: Uuid, value: &str) -> anyh
     .await?)
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn pool() -> anyhow::Result<Option<PgPool>> {
+async fn pool() -> anyhow::Result<Option<MySqlPool>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
     Ok(Some(
-        sqlx::postgres::PgPoolOptions::new()
+        utopia_store::test_db::options()
             .max_connections(12)
             .connect(&url)
             .await?,
@@ -372,7 +371,7 @@ async fn a_value_with_no_start_that_arrives_first_still_takes_its_place() -> any
     let n = overlaps(&pool, &f, f.lease).await?;
     let in_date_columns: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM facts
-          WHERE kb_id = $1 AND (valid_from = '2021-01-01' OR valid_to = '2021-01-01')",
+          WHERE kb_id = ? AND (valid_from = '2021-01-01' OR valid_to = '2021-01-01')",
     )
     .bind(f.kb)
     .fetch_one(&pool)
@@ -729,14 +728,14 @@ async fn deleting_and_restoring_a_document_moves_the_end_it_drew() -> anyhow::Re
         },
     )
     .await?;
-    let doc: Uuid = sqlx::query_scalar("SELECT document_id FROM fact_evidence WHERE fact_id = $1")
+    let doc: Uuid = sqlx::query_scalar("SELECT document_id FROM fact_evidence WHERE fact_id = ?")
         .bind(b)
         .fetch_one(&pool)
         .await?;
     let a_end = || async {
         let (end,): (Option<String>,) = sqlx::query_as(
-            "SELECT to_char(valid_to, 'YYYY-MM-DD') FROM facts
-              WHERE kb_id = $1 AND object_value #>> '{value}' = 'A' AND invalidated_at IS NULL",
+            "SELECT DATE_FORMAT(valid_to, '%Y-%m-%d') FROM facts
+              WHERE kb_id = ? AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'A' AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)

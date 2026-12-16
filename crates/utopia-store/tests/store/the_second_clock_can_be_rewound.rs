@@ -11,7 +11,7 @@
 //!
 //! 自建自拆：一次性 org/workspace/kb，跑完连 org 一起删。绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -30,7 +30,7 @@ struct Fixture {
 }
 
 /// 一个人接过一个项目，我们三月改了主意，引擎在这中间推过一条边。
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, project) = (Uuid::now_v7(), Uuid::now_v7());
     let (leads, part_of) = (Uuid::now_v7(), Uuid::now_v7());
@@ -42,17 +42,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'rewind-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'rewind-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'rewind-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'rewind-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'rewind-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'rewind-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -62,7 +62,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (person, "person", "Person"),
         (project, "project", "Project"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -71,7 +71,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     for (id, key, label) in [(leads, "leads", "leads"), (part_of, "part_of", "part of")] {
-        sqlx::query("INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -88,7 +88,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         // 现实里不存在——而 #336 之后 T 时刻还没出生的实体不再出现在图上
         sqlx::query(
             "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -104,7 +104,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                 recorded_at, invalidated_at, supersedes)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -130,7 +130,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 派生也有两根轴（derived_at / invalidated_at）：回放的图上留着**当时**推出
     // 的边，而不是今天这套规则的结论
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule)
     .bind(kb)
@@ -140,7 +140,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id,
                                     derived_at, invalidated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(derived)
     .bind(kb)
@@ -178,7 +178,7 @@ async fn the_recording_axis_rewinds_on_every_graph_read() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let overview = |as_of: Option<&'static str>| {
@@ -266,15 +266,12 @@ async fn the_recording_axis_rewinds_on_every_graph_read() -> anyhow::Result<()> 
     // 拿更正时刻本身则已经是新记录；工具提示的「前一微秒」必须能读回旧事实。
     let first = t("2026-03-20T02:43:53.382000Z");
     let changed = t("2026-03-20T02:43:53.382002Z");
-    sqlx::query("UPDATE facts SET recorded_at = $2, invalidated_at = $3 WHERE id = $1")
-        .bind(f.retracted)
-        .bind(first)
-        .bind(changed)
+    sqlx::query("UPDATE facts SET recorded_at = ?, invalidated_at = ? WHERE id = ?")
+        .bind(first).bind(changed).bind(f.retracted)
         .execute(&pool)
         .await?;
-    sqlx::query("UPDATE facts SET recorded_at = $2 WHERE id = $1")
-        .bind(f.correction)
-        .bind(changed)
+    sqlx::query("UPDATE facts SET recorded_at = ? WHERE id = ?")
+        .bind(changed).bind(f.correction)
         .execute(&pool)
         .await?;
 
@@ -318,7 +315,7 @@ async fn the_recording_axis_rewinds_on_every_graph_read() -> anyhow::Result<()> 
     let gone = sqlx::query(
         "DELETE FROM organizations WHERE id = (
              SELECT w.org_id FROM workspaces w
-             JOIN knowledge_bases k ON k.workspace_id = w.id WHERE k.id = $1)",
+             JOIN knowledge_bases k ON k.workspace_id = w.id WHERE k.id = ?)",
     )
     .bind(f.kb)
     .execute(&pool)

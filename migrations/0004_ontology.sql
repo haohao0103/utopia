@@ -2,22 +2,23 @@
 
 -- 抽取过程中命中白名单之外的类型/关系：不是垃圾，是本体扩展的信号
 CREATE TABLE ontology_misses (
-    kb_id      UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    kb_id BINARY(16) NOT NULL,
     -- attribute_type 与 relation_type 分开：词表外的谓词带着字面值时（
     -- `founding_date: "2015"`），缺的是一个属性而不是一个关系，记错了会让
     -- 本体提案去建一条关系
-    kind       TEXT NOT NULL
-               CHECK (kind IN ('entity_type', 'relation_type', 'attribute_type')),
-    key        TEXT NOT NULL,
-    example    TEXT,
-    count      INT NOT NULL DEFAULT 1,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind VARCHAR(64) NOT NULL
+ CONSTRAINT ontology_misses_kind_check CHECK (kind IN ('entity_type', 'relation_type', 'attribute_type')),
+    `key` VARCHAR(255) NOT NULL,
+    example TEXT,
+    count INT NOT NULL DEFAULT 1,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     -- 人说过不要。**标记而不是删除**：dismiss 从前是 DELETE，下一次抽取遇到
     -- 同一个词原样插回来——用户的「不要」活不过一轮抽取。自动扩本体开着时，
     -- 那等于系统覆盖人的明确决定
-    dismissed_at TIMESTAMPTZ,
-    PRIMARY KEY (kb_id, kind, key)
-);
+    dismissed_at DATETIME(6),
+    CONSTRAINT ontology_misses_pkey PRIMARY KEY (kb_id, kind, `key`),
+    CONSTRAINT ontology_misses_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 本体导入的第一层：原文保真。
 --
@@ -26,25 +27,26 @@ CREATE TABLE ontology_misses (
 -- 原文按内容寻址存进 blob，将来推理机上线或我们补上新消费者时重跑，
 -- 用户什么都不用做。这样"我们表达不了"从能力缺口降级成"投影暂未覆盖"。
 CREATE TABLE ontology_imports (
-    id            UUID PRIMARY KEY,
-    kb_id         UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
     -- blob 的内容指纹；同一份文件重复导入不重复占空间
-    sha256        TEXT NOT NULL,
-    filename      TEXT NOT NULL,
+    sha256 VARCHAR(255) NOT NULL,
+    filename VARCHAR(255) NOT NULL,
     -- turtle | rdfxml
-    format        TEXT NOT NULL,
-    byte_size     BIGINT NOT NULL,
+    format VARCHAR(255) NOT NULL,
+    byte_size BIGINT NOT NULL,
     -- 投影版本：将来投影逻辑变了，据此知道哪些导入该重跑
     projection_version INT NOT NULL DEFAULT 1,
     -- 这次投影做了什么（新建/更新/暂未投影的计数与明细），预览与事后审计共用
-    summary       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    summary JSON NOT NULL,
     -- 谁导的。删号后留 NULL，与审计台账同规矩
-    imported_by   UUID REFERENCES users(id) ON DELETE SET NULL,
-    imported_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+    imported_by BINARY(16),
+    imported_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT ontology_imports_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT ontology_imports_imported_by_fkey FOREIGN KEY (imported_by) REFERENCES users (id) ON DELETE SET NULL
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
-CREATE INDEX ontology_imports_kb_idx ON ontology_imports (kb_id, imported_at DESC);
-
+CREATE INDEX ontology_imports_kb_idx ON ontology_imports (kb_id, imported_at);
 
 -- 本体提案落库。
 --
@@ -58,34 +60,34 @@ CREATE INDEX ontology_imports_kb_idx ON ontology_imports (kb_id, imported_at DES
 -- 哪些说法才被抓出来的**，并且成了"不该全自动归并"的直接证据。能查证的东西不该
 -- 只活在一个页面的生命周期里。
 CREATE TABLE ontology_proposals (
-    id         UUID PRIMARY KEY,
-    kb_id      UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
     -- 提案分档，与接口返回的四个小节同名：
     -- entity_types | relation_types | attribute_types | map_to
-    section    TEXT NOT NULL,
-    key        TEXT NOT NULL,
+    section VARCHAR(64) NOT NULL,
+    `key` VARCHAR(255) NOT NULL,
     -- 那一条提案的原样：label、description、reason、forms、datatype、temporal…
     --
     -- **存 JSONB 而不是拆成列**：四个小节的形状本来就不同（关系有 temporal 与
     -- forms，属性有 datatype，map_to 有目标），拆开要么四张表要么一张稀疏宽表。
     -- 前端消费的也正是这个 JSON，存原样等于不改契约。要查归并了哪些说法仍然
     -- 查得动（`payload->'forms'`）
-    payload    JSONB NOT NULL,
+    payload JSON NOT NULL,
     -- open = 还等着人看；adopted / rejected = 已经有人表过态
-    status     TEXT NOT NULL DEFAULT 'open'
-               CHECK (status IN ('open', 'adopted', 'rejected')),
-    decided_by UUID REFERENCES users(id),
-    decided_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    status VARCHAR(64) NOT NULL DEFAULT 'open'
+ CONSTRAINT ontology_proposals_status_check CHECK (status IN ('open', 'adopted', 'rejected')),
+    decided_by BINARY(16),
+    decided_at DATETIME(6),
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     -- 同一个库里同一档下的同一个 key 只有一条。重跑 Suggest 是刷新它，不是再堆一条
-    UNIQUE (kb_id, section, key)
-);
+    CONSTRAINT ontology_proposals_kb_id_section_key_key UNIQUE (kb_id, section, `key`),
+    CONSTRAINT ontology_proposals_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT ontology_proposals_decided_by_fkey FOREIGN KEY (decided_by) REFERENCES users (id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- "还有多少条等着看"是这张表最常被问的问题（0003 的另一个缺口：关掉自动扩展
 -- 开关之后没有"自上次以来有 N 个新说法"的提醒，信号在面板里但没人主动看）
-CREATE INDEX ontology_proposals_open_idx
-    ON ontology_proposals (kb_id, created_at DESC)
-    WHERE status = 'open';
+CREATE INDEX ontology_proposals_open_idx ON ontology_proposals (status, kb_id, created_at);
 
 -- 人认可过的"粗类 → 细类"配对。认可一次，之后同一对不再进人工。
 --
@@ -97,10 +99,14 @@ CREATE INDEX ontology_proposals_open_idx
 -- 跨轴是 (粗类, 目标类) 这一对的属性，不是实体的属性。人看过一次
 -- "location 下面的东西可以是 city"，第二个城市就不该再问一遍。
 CREATE TABLE type_refinement_pairs (
-    kb_id       uuid NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    from_type_id uuid NOT NULL REFERENCES entity_types(id) ON DELETE CASCADE,
-    to_type_id  uuid NOT NULL REFERENCES entity_types(id) ON DELETE CASCADE,
-    approved_by uuid REFERENCES users(id),
-    approved_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (kb_id, from_type_id, to_type_id)
-);
+    kb_id BINARY(16) NOT NULL,
+    from_type_id BINARY(16) NOT NULL,
+    to_type_id BINARY(16) NOT NULL,
+    approved_by BINARY(16),
+    approved_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT type_refinement_pairs_pkey PRIMARY KEY (kb_id, from_type_id, to_type_id),
+    CONSTRAINT type_refinement_pairs_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT type_refinement_pairs_from_type_id_fkey FOREIGN KEY (from_type_id) REFERENCES entity_types (id) ON DELETE CASCADE,
+    CONSTRAINT type_refinement_pairs_to_type_id_fkey FOREIGN KEY (to_type_id) REFERENCES entity_types (id) ON DELETE CASCADE,
+    CONSTRAINT type_refinement_pairs_approved_by_fkey FOREIGN KEY (approved_by) REFERENCES users (id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

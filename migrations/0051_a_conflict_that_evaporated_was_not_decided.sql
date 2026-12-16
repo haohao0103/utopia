@@ -32,28 +32,29 @@
 --      时刻——那才是这道题消失的时刻，而它就在库里。不是抹成 NULL：抹掉会让
 --      `record_axis` 把这些冲突当成「从来没开过」，那是另一种假话。
 
-ALTER TABLE fact_conflicts DROP CONSTRAINT fact_conflicts_status_check;
+ALTER TABLE fact_conflicts DROP CHECK fact_conflicts_status_check;
+
 ALTER TABLE fact_conflicts ADD CONSTRAINT fact_conflicts_status_check
     CHECK (status IN ('open', 'resolved', 'withdrawn'));
 
 -- 先修数据，再上 resolution 的 CHECK，否则现有的 stale 行会把迁移顶回去
-UPDATE fact_conflicts c
-   SET status = 'withdrawn', resolution = NULL,
-       resolved_at = (SELECT min(f.invalidated_at) FROM facts f
-                       WHERE f.id IN (c.old_fact_id, c.new_fact_id)
-                         AND f.invalidated_at IS NOT NULL)
- WHERE c.resolution = 'stale';
+-- [OB-TODO] UPDATE fact_conflicts c
+-- [OB-TODO]    SET status = 'withdrawn', resolution = NULL,
+-- [OB-TODO]        resolved_at = (SELECT min(f.invalidated_at) FROM facts f
+-- [OB-TODO]                        WHERE f.id IN (c.old_fact_id, c.new_fact_id)
+-- [OB-TODO]                          AND f.invalidated_at IS NOT NULL)
+-- [OB-TODO]  WHERE c.resolution = 'stale'
 
 -- 该退而没退的（这个库的审核页没人打开过）一并退掉，时刻同样取先作废的那一个
-UPDATE fact_conflicts c
-   SET status = 'withdrawn', resolution = NULL,
-       resolved_at = (SELECT min(f.invalidated_at) FROM facts f
-                       WHERE f.id IN (c.old_fact_id, c.new_fact_id)
-                         AND f.invalidated_at IS NOT NULL)
- WHERE c.status = 'open'
-   AND EXISTS (SELECT 1 FROM facts f
-                WHERE f.id IN (c.old_fact_id, c.new_fact_id)
-                  AND f.invalidated_at IS NOT NULL);
+-- [OB-TODO] UPDATE fact_conflicts c
+-- [OB-TODO]    SET status = 'withdrawn', resolution = NULL,
+-- [OB-TODO]        resolved_at = (SELECT min(f.invalidated_at) FROM facts f
+-- [OB-TODO]                        WHERE f.id IN (c.old_fact_id, c.new_fact_id)
+-- [OB-TODO]                          AND f.invalidated_at IS NOT NULL)
+-- [OB-TODO]  WHERE c.status = 'open'
+-- [OB-TODO]    AND EXISTS (SELECT 1 FROM facts f
+-- [OB-TODO]                 WHERE f.id IN (c.old_fact_id, c.new_fact_id)
+-- [OB-TODO]                   AND f.invalidated_at IS NOT NULL)
 
 ALTER TABLE fact_conflicts ADD CONSTRAINT fact_conflicts_resolution_check
     CHECK (resolution IS NULL OR resolution IN ('closed', 'kept_both', 'rejected_new'));
@@ -63,36 +64,38 @@ ALTER TABLE fact_conflicts ADD CONSTRAINT fact_conflicts_resolution_check
 -- `AFTER UPDATE`：反向那一支要查「另一边现在还作废着吗」，得看见更新之后的 facts。
 -- `OF invalidated_at` 加 `WHEN`：事实上的其它更新（改置信度、补结束日期）多得多，
 -- 这个函数不该为它们醒来。
-CREATE FUNCTION fact_conflicts_follow_invalidation() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.invalidated_at IS NOT NULL THEN
-        UPDATE fact_conflicts
-           SET status = 'withdrawn', resolution = NULL, resolved_at = NEW.invalidated_at
-         WHERE status = 'open' AND NEW.id IN (old_fact_id, new_fact_id);
-    ELSE
+-- [OB-TODO] CREATE FUNCTION fact_conflicts_follow_invalidation() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql AS $$
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     IF NEW.invalidated_at IS NOT NULL THEN
+-- [OB-TODO]         UPDATE fact_conflicts
+-- [OB-TODO]            SET status = 'withdrawn', resolution = NULL, resolved_at = NEW.invalidated_at
+-- [OB-TODO]          WHERE status = 'open' AND NEW.id IN (old_fact_id, new_fact_id);
+-- [OB-TODO]     ELSE
         -- 撤销作废：只有**两边都活着**才重新开着。一条边回来了而另一条还作废着，
         -- 这道题仍然无解
-        UPDATE fact_conflicts c
-           SET status = 'open', resolved_at = NULL
-         WHERE c.status = 'withdrawn' AND NEW.id IN (c.old_fact_id, c.new_fact_id)
-           AND NOT EXISTS (SELECT 1 FROM facts f
-                            WHERE f.id IN (c.old_fact_id, c.new_fact_id)
-                              AND f.invalidated_at IS NOT NULL);
-    END IF;
-    RETURN NULL;
-END;
-$$;
+-- [OB-TODO]         UPDATE fact_conflicts c
+-- [OB-TODO]            SET status = 'open', resolved_at = NULL
+-- [OB-TODO]          WHERE c.status = 'withdrawn' AND NEW.id IN (c.old_fact_id, c.new_fact_id)
+-- [OB-TODO]            AND NOT EXISTS (SELECT 1 FROM facts f
+-- [OB-TODO]                             WHERE f.id IN (c.old_fact_id, c.new_fact_id)
+-- [OB-TODO]                               AND f.invalidated_at IS NOT NULL);
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NULL;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER facts_invalidation_follows_through_to_conflicts
-    AFTER UPDATE OF invalidated_at ON facts
-    FOR EACH ROW
-    WHEN (OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at)
-    EXECUTE FUNCTION fact_conflicts_follow_invalidation();
+-- [OB-TODO] CREATE TRIGGER facts_invalidation_follows_through_to_conflicts
+-- [OB-TODO]     AFTER UPDATE OF invalidated_at ON facts
+-- [OB-TODO]     FOR EACH ROW
+-- [OB-TODO]     WHEN (OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at)
+-- [OB-TODO]     EXECUTE FUNCTION fact_conflicts_follow_invalidation()
 
-COMMENT ON COLUMN fact_conflicts.status IS
-    'open = 等人裁；resolved = 人裁了，resolution 说怎么裁的；withdrawn = 有一边作废了，这道题没了（0051）';
-COMMENT ON COLUMN fact_conflicts.resolution IS
-    '只装人的决定：closed | kept_both | rejected_new。withdrawn 的行这一列是 NULL（0051）';
-COMMENT ON COLUMN fact_conflicts.resolved_at IS
-    '这条冲突离开队列的时刻：resolved 时是裁决时刻，withdrawn 时是先作废的那一边的作废时刻（0051）';
+-- [OB-TODO] COMMENT ON COLUMN fact_conflicts.status IS
+-- [OB-TODO]     'open = 等人裁；resolved = 人裁了，resolution 说怎么裁的；withdrawn = 有一边作废了，这道题没了（0051）'
+
+-- [OB-TODO] COMMENT ON COLUMN fact_conflicts.resolution IS
+-- [OB-TODO]     '只装人的决定：closed | kept_both | rejected_new。withdrawn 的行这一列是 NULL（0051）'
+
+-- [OB-TODO] COMMENT ON COLUMN fact_conflicts.resolved_at IS
+-- [OB-TODO]     '这条冲突离开队列的时刻：resolved 时是裁决时刻，withdrawn 时是先作废的那一边的作废时刻（0051）'

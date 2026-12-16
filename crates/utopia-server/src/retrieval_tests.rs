@@ -1,8 +1,8 @@
 //! #515：混合检索的两路各走各的，丢一路是降级不是失败。
 //!
 //! 夹具：一个库、一篇文档、两个分块。A 的正文能被 BM25 命中，B 不能；
-//! 两块各有一个 4 维向量，嵌入端点用 wiremock 假扮，想回什么向量就回什么。
-//! 四件事：
+//! 两块各有一个定维向量（`chunks.embedding VECTOR(1024)`），嵌入端点用 wiremock
+//! 假扮，想回什么向量就回什么。四件事：
 //! 1. **没配嵌入模型也能答**：只剩 BM25 那一路，A 回来，B 不回来。
 //! 2. **嵌入请求失败退化成 BM25**：端点回 500，结果与上一条一样，不是报错。
 //! 3. **两路都在时按 BM25 在前融合**：端点回的向量离 A 最近，A 同时在两路里，排第一；
@@ -10,11 +10,30 @@
 //! 4. **历史过滤先于最终截断**：当时不存在的高排名块不能挤掉已召回的有效块。
 
 use std::sync::Arc;
+use utopia_core::Vector;
 use uuid::Uuid;
 use wiremock::{matchers::method, matchers::path, Mock, MockServer, ResponseTemplate};
 
+/// 列的真实维度（`chunks.embedding VECTOR(1024)`）
+const DIMS: usize = 1024;
+
+/// 第 `axis` 位为 `x`、第 `axis + 1` 位为 `y`，其余为 0 的定维向量
+fn dir(axis: usize, x: f32, y: f32) -> Vector {
+    let mut v = vec![0.0f32; DIMS];
+    v[axis] = x;
+    v[axis + 1] = y;
+    Vector::from(v)
+}
+
+/// 嵌入端点回的「查询向量」：第 0 位为 1
+fn query_embedding() -> serde_json::Value {
+    let mut v = vec![0.0f64; DIMS];
+    v[0] = 1.0;
+    serde_json::json!({ "data": [{ "embedding": v }] })
+}
+
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: crate::state::AppState,
     org: Uuid,
     ws: Uuid,
@@ -29,8 +48,8 @@ async fn fixture() -> anyhow::Result<Option<Fixture>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb, doc, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -39,38 +58,43 @@ async fn fixture() -> anyhow::Result<Option<Fixture>> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'retrieval-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'retrieval-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'retrieval-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'retrieval-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'retrieval-test')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'retrieval-test')")
         .bind(kb)
         .bind(ws)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO documents(id,kb_id,filename,sha256) VALUES($1,$2,'orchard.md',repeat('0',64))",
+        "INSERT INTO documents(id,kb_id,filename,sha256) VALUES(?,?,'orchard.md',repeat('0',64))",
     )
     .bind(doc)
     .bind(kb)
     .execute(&pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES
-         ($1,$3,$4,0,'apple orchard harvest report','[1,0,0,0]'::vector),
-         ($2,$3,$4,1,'bridge concrete inspection','[0,1,0,0]'::vector)",
-    )
-    .bind(a)
-    .bind(b)
-    .bind(kb)
-    .bind(doc)
-    .execute(&pool)
-    .await?;
+    for (id, seq, text, embedding) in [
+        (a, 0, "apple orchard harvest report", dir(0, 1.0, 0.0)),
+        (b, 1, "bridge concrete inspection", dir(0, 0.0, 1.0)),
+    ] {
+        sqlx::query(
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES(?,?,?,?,?,?)",
+        )
+        .bind(id)
+        .bind(kb)
+        .bind(doc)
+        .bind(seq)
+        .bind(text)
+        .bind(embedding)
+        .execute(&pool)
+        .await?;
+    }
 
     let dir = std::env::temp_dir().join(format!("utopia-retrieval-{kb}"));
     let cfg = utopia_core::config::AppConfig {
@@ -123,7 +147,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -176,20 +200,21 @@ async fn both_channels_fuse_with_bm25_first() -> anyhow::Result<()> {
     // 回的向量就是 A 的向量：向量那一路按距离排出 [A, B]，BM25 那一路只有 [A]
     Mock::given(method("POST"))
         .and(path("/embeddings"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": [{ "embedding": [1.0, 0.0, 0.0, 0.0] }]
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(query_embedding()))
         .mount(&server)
         .await;
     f.point_embeddings_at(&server).await?;
     let source = Uuid::now_v7();
-    sqlx::raw_sql(&format!(
-        "INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{}','api','ci');
-         UPDATE documents SET source_id='{source}', external_key='api:obs-7' WHERE id='{}'",
-        f.kb, f.doc
-    ))
-    .execute(&f.pool)
-    .await?;
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'api','ci','{}')")
+        .bind(source)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    sqlx::query("UPDATE documents SET source_id=?, external_key='api:obs-7' WHERE id=?")
+        .bind(source)
+        .bind(f.doc)
+        .execute(&f.pool)
+        .await?;
     let opts = super::SearchOpts {
         top_k: 8,
         offset: 0,
@@ -232,15 +257,15 @@ async fn historical_search_keeps_live_candidates_before_limiting_results() -> an
     let Some(f) = fixture().await? else {
         return Ok(());
     };
-    sqlx::query("UPDATE documents SET created_at='2026-01-01' WHERE id=$1")
+    sqlx::query("UPDATE documents SET created_at='2026-01-01' WHERE id=?")
         .bind(f.doc)
         .execute(&f.pool)
         .await?;
-    sqlx::query("UPDATE chunks SET text='apple harvest', created_at='2026-05-01' WHERE id=$1")
+    sqlx::query("UPDATE chunks SET text='apple harvest', created_at='2026-05-01' WHERE id=?")
         .bind(f.a)
         .execute(&f.pool)
         .await?;
-    sqlx::query("UPDATE chunks SET text='apple orchard bridge inspection', created_at='2026-01-01' WHERE id=$1")
+    sqlx::query("UPDATE chunks SET text='apple orchard bridge inspection', created_at='2026-01-01' WHERE id=?")
         .bind(f.b)
         .execute(&f.pool)
         .await?;
@@ -253,7 +278,7 @@ async fn historical_search_keeps_live_candidates_before_limiting_results() -> an
     ];
     for seq in 2..7 {
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text,created_at) VALUES($1,$2,$3,$4,'apple harvest','2026-05-01')")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text,created_at) VALUES(?,?,?,?,'apple harvest','2026-05-01')")
             .bind(id)
             .bind(f.kb)
             .bind(f.doc)
@@ -307,13 +332,11 @@ async fn seed_ranked_chunks(f: &Fixture, count: usize) -> anyhow::Result<MockSer
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "data": [{ "embedding": [1.0, 0.0, 0.0, 0.0] }]
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(query_embedding()))
         .mount(&server)
         .await;
     f.point_embeddings_at(&server).await?;
-    sqlx::query("DELETE FROM chunks WHERE document_id=$1")
+    sqlx::query("DELETE FROM chunks WHERE document_id=?")
         .bind(f.doc)
         .execute(&f.pool)
         .await?;
@@ -325,15 +348,14 @@ async fn seed_ranked_chunks(f: &Fixture, count: usize) -> anyhow::Result<MockSer
             .collect::<Vec<_>>()
             .join(" ");
         sqlx::query(
-            "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding)
-             VALUES($1,$2,$3,$4,$5,$6::text::vector)",
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES(?,?,?,?,?,?)",
         )
         .bind(id)
         .bind(f.kb)
         .bind(f.doc)
         .bind(seq as i32)
         .bind(&text)
-        .bind(format!("[{},1,0,0]", seq + 1))
+        .bind(dir(0, (seq + 1) as f32, 1.0))
         .execute(&f.pool)
         .await?;
         indexed.push((id.to_string(), text));
@@ -408,12 +430,18 @@ async fn a_source_filter_pages_through_its_six_hits_under_a_hundred_better_ones(
     };
     let _server = seed_ranked_chunks(&f, 100).await?;
     let (source, doc) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::raw_sql(&format!(
-        "INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','api','ci');
-         INSERT INTO documents(id,kb_id,source_id,external_key,filename,sha256)
-             VALUES ('{doc}','{kb}','{source}','api:weak','weak.md','w')",
-        kb = f.kb
-    ))
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'api','ci','{}')")
+        .bind(source)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO documents(id,kb_id,source_id,external_key,filename,sha256)
+         VALUES(?,?,?,'api:weak','weak.md','w')",
+    )
+    .bind(doc)
+    .bind(f.kb)
+    .bind(source)
     .execute(&f.pool)
     .await?;
     let mut weak = Vec::new();
@@ -421,15 +449,14 @@ async fn a_source_filter_pages_through_its_six_hits_under_a_hundred_better_ones(
         let id = Uuid::now_v7();
         let text = format!("apple {}", "pear ".repeat(200 + seq));
         sqlx::query(
-            "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding)
-             VALUES($1,$2,$3,$4,$5,$6::text::vector)",
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES(?,?,?,?,?,?)",
         )
         .bind(id)
         .bind(f.kb)
         .bind(doc)
         .bind(seq as i32)
         .bind(&text)
-        .bind(format!("[{},100,0,0]", seq + 1))
+        .bind(dir(0, (seq + 1) as f32, 100.0))
         .execute(&f.pool)
         .await?;
         weak.push((id.to_string(), text));

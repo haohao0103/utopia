@@ -3,7 +3,7 @@
 //! 实测「澜图数据」在同一秒里建了两个，之后每次提到它都撞上两个候选、再各建一个，
 //! 一篇语料跑完裂成四个。新建按（库，名字）拿咨询锁串行化，锁里再查一次。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -11,28 +11,28 @@ async fn a_name_created_twice_at_once_is_one_entity() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let tag = Uuid::now_v7();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(format!("race-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(format!("race-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(format!("race-{tag}"))
         .execute(&pool)
         .await?;
     let class = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
         .bind(class)
         .bind(kb)
         .bind("company")
@@ -60,7 +60,7 @@ async fn a_name_created_twice_at_once_is_one_entity() -> anyhow::Result<()> {
         "四次并行消解落到同一个实体：{ids:?}"
     );
     let rows: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM entities WHERE kb_id = $1 AND canonical_name = $2 AND merged_into IS NULL",
+        "SELECT count(*) FROM entities WHERE kb_id = ? AND canonical_name = ? AND merged_into IS NULL",
     )
     .bind(kb)
     .bind(&name)
@@ -68,11 +68,11 @@ async fn a_name_created_twice_at_once_is_one_entity() -> anyhow::Result<()> {
     .await?;
     assert_eq!(rows, 1, "库里只有一个这个名字");
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

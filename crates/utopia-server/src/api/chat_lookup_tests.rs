@@ -22,7 +22,7 @@ fn tool_result(request: &serde_json::Value) -> String {
 
 async fn entity(f: &Fx, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES ($1,$2,$3,$4)")
+    sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES (?,?,?,?)")
         .bind(id)
         .bind(f.kb)
         .bind(ty)
@@ -45,7 +45,7 @@ async fn a_name_reaches_the_entity_called_exactly_that() -> anyhow::Result<()> {
     };
     let ty = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,'organization','Organization')",
+        "INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'organization','Organization')",
     )
     .bind(ty)
     .bind(f.kb)
@@ -53,8 +53,8 @@ async fn a_name_reaches_the_entity_called_exactly_that() -> anyhow::Result<()> {
     .await?;
     let located = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO relation_types(id,kb_id,key,label,kind)
-         VALUES ($1,$2,'located_in','located in','relation')",
+        "INSERT INTO relation_types(id,kb_id,`key`,label,kind)
+         VALUES (?,?,'located_in','located in','relation')",
     )
     .bind(located)
     .bind(f.kb)
@@ -67,7 +67,7 @@ async fn a_name_reaches_the_entity_called_exactly_that() -> anyhow::Result<()> {
         let store = entity(&f, ty, &format!("Apple Store {i}")).await?;
         sqlx::query(
             "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,recorded_at)
-             VALUES ($1,$2,$3,$4,$5,now())",
+             VALUES (?,?,?,?,?,now(6))",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)

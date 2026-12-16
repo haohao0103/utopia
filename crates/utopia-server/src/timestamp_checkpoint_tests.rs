@@ -68,24 +68,24 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
         let (org_id, workspace_id, kb_id, source_id) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
         );
-        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'timestamp-test')")
+        sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'timestamp-test')")
             .bind(org_id)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'timestamp-test')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'timestamp-test')")
             .bind(workspace_id)
             .bind(org_id)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'timestamp-test')",
+            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'timestamp-test')",
         )
         .bind(kb_id)
         .bind(workspace_id)
@@ -98,7 +98,7 @@ impl Fixture {
             Provider::Jira => json!({"base_url":server.uri(), "project":"TEST"}),
         };
         sqlx::query(
-            "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,$3,'timestamp-test',$4)",
+            "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,?,'timestamp-test',?)",
         )
         .bind(source_id)
         .bind(kb_id)
@@ -216,16 +216,16 @@ impl Fixture {
 
     async fn counts(&self) -> anyhow::Result<(i64, i64, i64)> {
         Ok(sqlx::query_as("SELECT
-            (SELECT count(*) FROM documents WHERE source_id=$1),
-            (SELECT count(*) FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.source_id=$1),
-            (SELECT count(*) FROM jobs j JOIN documents d ON d.id::text=j.payload->>'document_id' WHERE d.source_id=$1)")
-            .bind(self.source_id).fetch_one(&self.state.pool).await?)
+            (SELECT count(*) FROM documents WHERE source_id=?),
+            (SELECT count(*) FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.source_id=?),
+            (SELECT count(*) FROM jobs j JOIN documents d ON BIN_TO_UUID(d.id)=(CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) WHERE d.source_id=?)")
+            .bind((self.source_id).clone()).bind((self.source_id).clone()).bind((self.source_id).clone()).fetch_one(&self.state.pool).await?)
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE payload->>'document_id' IN (SELECT id::text FROM documents WHERE source_id=$1)")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE source_id=?)")
             .bind(self.source_id).execute(&self.state.pool).await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org_id)
             .execute(&self.state.pool)
             .await?;
@@ -329,7 +329,7 @@ async fn github_failed_discussion_tail_preserves_the_document_and_recovers() -> 
         fixture.set_rows(1, 0);
         fixture.sync().await?;
         let original: String =
-            sqlx::query_scalar("SELECT sha256 FROM documents WHERE source_id=$1")
+            sqlx::query_scalar("SELECT sha256 FROM documents WHERE source_id=?")
                 .bind(fixture.source_id)
                 .fetch_one(&fixture.state.pool)
                 .await?;
@@ -344,7 +344,7 @@ async fn github_failed_discussion_tail_preserves_the_document_and_recovers() -> 
             "failed {endpoint} tail must not replace a document"
         );
         assert_eq!(fixture.checkpoint().await?, Some(time(FIRST)));
-        let current: String = sqlx::query_scalar("SELECT sha256 FROM documents WHERE source_id=$1")
+        let current: String = sqlx::query_scalar("SELECT sha256 FROM documents WHERE source_id=?")
             .bind(fixture.source_id)
             .fetch_one(&fixture.state.pool)
             .await?;
@@ -355,7 +355,7 @@ async fn github_failed_discussion_tail_preserves_the_document_and_recovers() -> 
         assert_eq!(fixture.checkpoint().await?, Some(time(NEXT)));
         assert_eq!(fixture.counts().await?, (2, 3, 3));
         let updated: String = sqlx::query_scalar(
-            "SELECT sha256 FROM documents WHERE source_id=$1 AND external_key='github:test/repo#1'",
+            "SELECT sha256 FROM documents WHERE source_id=? AND external_key='github:test/repo#1'",
         )
         .bind(fixture.source_id)
         .fetch_one(&fixture.state.pool)
@@ -379,7 +379,7 @@ async fn recovery_ignores_old_success_and_retains_history_after_audit_pruning() 
         fixture.set_rows(1, 0);
         fixture.sync().await?;
         let before = fixture.counts().await?;
-        sqlx::query("UPDATE sources SET sync_checkpoint=NULL WHERE id=$1")
+        sqlx::query("UPDATE sources SET sync_checkpoint=NULL WHERE id=?")
             .bind(fixture.source_id)
             .execute(&fixture.state.pool)
             .await?;
@@ -461,7 +461,7 @@ async fn checkpoint_and_run_success_commit_atomically() -> anyhow::Result<()> {
     .await
     .is_err());
     assert_eq!(fixture.checkpoint().await?, Some(time(FIRST)));
-    let status: String = sqlx::query_scalar("SELECT status FROM source_sync_runs WHERE id=$1")
+    let status: String = sqlx::query_scalar("SELECT status FROM source_sync_runs WHERE id=?")
         .bind(stale_run)
         .fetch_one(pool)
         .await?;
@@ -487,8 +487,10 @@ async fn a_document_write_failure_keeps_the_checkpoint_and_retry_deduplicates() 
             Provider::Gitlab => "gitlab:test/repo#2".to_owned(),
             Provider::Jira => "jira:127.0.0.1/TEST-2".to_owned(),
         };
+        // OB 没有 IS DISTINCT FROM，也没有 NOT VALID：NULL 安全不等写成 NOT (a <=> b)，
+        // 加约束时会对全表做一次校验（本夹具的 source_id 独一无二，别人的行不受影响）。
         sqlx::query(&format!("ALTER TABLE documents ADD CONSTRAINT {constraint} CHECK \
-            (source_id IS DISTINCT FROM '{}'::uuid OR external_key IS DISTINCT FROM '{}') NOT VALID",
+            (NOT (source_id <=> UUID_TO_BIN('{}')) OR NOT (external_key <=> '{}'))",
             fixture.source_id, second_key))
             .execute(&fixture.state.pool).await?;
         let failed = fixture.sync().await;

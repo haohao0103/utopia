@@ -9,7 +9,7 @@ use utopia_store::{materialize, phrase_bindings};
 /// 一个库：类 statement、test、other，三个类别词都已绑上；关系 validated_by 声明在
 /// statement → test；一个 `statements` 来源
 struct Rig {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     ws: Uuid,
@@ -27,8 +27,8 @@ impl Rig {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, source, statement, test, other, validated_by) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -40,22 +40,22 @@ impl Rig {
             Uuid::now_v7(),
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','declared-binding');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','declared-binding');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','declared-binding');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','statements','ci');
-             INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-                 ('{statement}','{kb}','statement','Statement','#000','circle'),
-                 ('{test}','{kb}','test','Test','#000','circle'),
-                 ('{other}','{kb}','other','Other','#000','circle');
-             INSERT INTO type_bindings(id,kb_id,kind_word,type_id,status,decided_by) VALUES
-                 ('{}','{kb}','statement','{statement}','bound','person'),
-                 ('{}','{kb}','test','{test}','bound','person'),
-                 ('{}','{kb}','other','{other}','bound','person');
-             INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description) VALUES
-                 ('{validated_by}','{kb}','validated_by','validatedBy','relation','eternal','a test that validates a statement');
-             INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES ('{validated_by}','{statement}');
-             INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES ('{validated_by}','{test}');",
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'declared-binding');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'declared-binding');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'declared-binding');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','ci', CAST('{{}}' AS JSON));
+             INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+                 (UUID_TO_BIN('{statement}'),UUID_TO_BIN('{kb}'),'statement','Statement','#000','circle'),
+                 (UUID_TO_BIN('{test}'),UUID_TO_BIN('{kb}'),'test','Test','#000','circle'),
+                 (UUID_TO_BIN('{other}'),UUID_TO_BIN('{kb}'),'other','Other','#000','circle');
+             INSERT INTO type_bindings(id,kb_id,kind_word,type_id,status,decided_by, words) VALUES
+                 (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'statement',UUID_TO_BIN('{statement}'),'bound','person', CAST('[]' AS JSON)),
+                 (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'test',UUID_TO_BIN('{test}'),'bound','person', CAST('[]' AS JSON)),
+                 (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'other',UUID_TO_BIN('{other}'),'bound','person', CAST('[]' AS JSON));
+             INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description) VALUES
+                 (UUID_TO_BIN('{validated_by}'),UUID_TO_BIN('{kb}'),'validated_by','validatedBy','relation','eternal','a test that validates a statement');
+             INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{validated_by}'),UUID_TO_BIN('{statement}'));
+             INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{validated_by}'),UUID_TO_BIN('{test}'));",
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -97,7 +97,7 @@ impl Rig {
         });
         let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES ($1,$2,$3,$4,$5)",
+            "INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES (?,?,?,?,?)",
         )
         .bind(doc)
         .bind(self.kb)
@@ -106,7 +106,7 @@ impl Rig {
         .bind(self.source)
         .execute(&self.pool)
         .await?;
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ($1,$2,$3,0,$4)")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (?,?,?,0,?)")
             .bind(chunk)
             .bind(self.kb)
             .bind(doc)
@@ -161,7 +161,7 @@ impl Rig {
 
     async fn queued(&self, kind: &str) -> anyhow::Result<i64> {
         Ok(sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind=$1 AND status='queued' AND payload->>'kb_id'=$2",
+            "SELECT count(*) FROM jobs WHERE kind=? AND status='queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(kind)
         .bind(self.kb.to_string())
@@ -171,8 +171,8 @@ impl Rig {
 
     async fn clear_jobs(&self) -> anyhow::Result<()> {
         sqlx::query(
-            "DELETE FROM jobs WHERE payload->>'kb_id'=$1
-                OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)",
+            "DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?
+                OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id=?)",
         )
         .bind(self.kb.to_string())
         .bind(self.kb)
@@ -183,7 +183,7 @@ impl Rig {
 
     async fn cleanup(self) -> anyhow::Result<()> {
         self.clear_jobs().await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -237,13 +237,13 @@ async fn only_a_phrase_naming_one_relation_that_fits_both_ends_binds() -> anyhow
     };
     let (checked_by, reviewed_by) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description) VALUES
-             ('{checked_by}','{kb}','checked_by','checkedBy','relation','eternal',''),
-             ('{reviewed_by}','{kb}','reviewed_by','checked_by','relation','eternal','');
+        "INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description) VALUES
+             (UUID_TO_BIN('{checked_by}'),UUID_TO_BIN('{kb}'),'checked_by','checkedBy','relation','eternal',''),
+             (UUID_TO_BIN('{reviewed_by}'),UUID_TO_BIN('{kb}'),'reviewed_by','checked_by','relation','eternal','');
          INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES
-             ('{checked_by}','{s}'), ('{reviewed_by}','{s}');
+             (UUID_TO_BIN('{checked_by}'),UUID_TO_BIN('{s}')), (UUID_TO_BIN('{reviewed_by}'),UUID_TO_BIN('{s}'));
          INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES
-             ('{checked_by}','{t}'), ('{reviewed_by}','{t}');",
+             (UUID_TO_BIN('{checked_by}'),UUID_TO_BIN('{t}')), (UUID_TO_BIN('{reviewed_by}'),UUID_TO_BIN('{t}'));",
         kb = rig.kb,
         s = rig.statement,
         t = rig.test,
@@ -275,8 +275,12 @@ async fn only_a_phrase_naming_one_relation_that_fits_both_ends_binds() -> anyhow
     rig.cleanup().await
 }
 
-/// 签名都已判过的推送不数库里的签名（#1296）。一条连接的池上 sqlx 缓存它跑过的每条语句，
-/// 没跑的不在 `pg_prepared_statements` 里
+/// 签名都已判过的推送不数库里的签名（#1296）。
+///
+/// PG 上这条测试还查过 `pg_prepared_statements`，断言「数库里签名」那条语句没被这个会话
+/// 跑过。OB 上查不了：没有 `pg_prepared_statements`，`GV$OB_SQL_AUDIT.QUERY_SQL` 在这个
+/// 租户上被抹空（长度 0），会话级状态变量也只剩 `Threads_connected` / `Uptime`。这里留行为
+/// 断言——签名都已判过，这次推送不产生任何绑定。
 #[tokio::test]
 async fn a_push_whose_signatures_are_settled_skips_the_base_signatures() -> anyhow::Result<()> {
     let Some(rig) = Rig::new().await? else {
@@ -287,19 +291,7 @@ async fn a_push_whose_signatures_are_settled_skips_the_base_signatures() -> anyh
     let second = rig
         .push("obs-2", ["S-2", "statement", "validated_by", "T-2", "test"])
         .await?;
-    let one = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with((*rig.pool.connect_options()).clone())
-        .await?;
-    assert_eq!(bind_declared(&one, rig.kb, second).await?, 0);
-    let grouped: Vec<String> = sqlx::query_scalar(
-        "SELECT statement FROM pg_prepared_statements
-         WHERE statement LIKE '%WITH live AS%' AND statement NOT LIKE '%pg_prepared_statements%'",
-    )
-    .fetch_all(&one)
-    .await?;
-    assert_eq!(grouped, Vec::<String>::new());
-    one.close().await;
+    assert_eq!(bind_declared(&rig.pool, rig.kb, second).await?, 0);
     rig.cleanup().await
 }
 
@@ -381,7 +373,7 @@ async fn a_renamed_relation_sends_the_ontology_binding_back_to_the_aligner() -> 
     };
     rig.push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
         .await?;
-    sqlx::query("UPDATE relation_types SET key='verified_by', label='verifiedBy' WHERE id=$1")
+    sqlx::query("UPDATE relation_types SET `key`='verified_by', label='verifiedBy' WHERE id=?")
         .bind(rig.validated_by)
         .execute(&rig.pool)
         .await?;
@@ -402,10 +394,10 @@ async fn a_pushed_phrase_equal_to_a_declared_state_relation_is_left_to_the_align
     };
     let assigned_to = Uuid::now_v7();
     sqlx::raw_sql(&format!(
-        "INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description) VALUES
-             ('{assigned_to}','{kb}','assigned_to','assignedTo','relation','state','');
-         INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES ('{assigned_to}','{s}');
-         INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES ('{assigned_to}','{t}');",
+        "INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description) VALUES
+             (UUID_TO_BIN('{assigned_to}'),UUID_TO_BIN('{kb}'),'assigned_to','assignedTo','relation','state','');
+         INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{assigned_to}'),UUID_TO_BIN('{s}'));
+         INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{assigned_to}'),UUID_TO_BIN('{t}'));",
         kb = rig.kb,
         s = rig.statement,
         t = rig.test,
@@ -441,7 +433,7 @@ async fn an_ontology_binding_is_redecided_once_the_relation_stops_declaring_it(
         .await?;
     materialize::materialize(&rig.pool, rig.kb).await?;
     assert_eq!(materialize::count(&rig.pool, rig.kb).await?, 1);
-    sqlx::query("UPDATE relation_type_domains SET entity_type_id=$1 WHERE relation_type_id=$2")
+    sqlx::query("UPDATE relation_type_domains SET entity_type_id=? WHERE relation_type_id=?")
         .bind(rig.other)
         .bind(rig.validated_by)
         .execute(&rig.pool)
@@ -450,7 +442,7 @@ async fn an_ontology_binding_is_redecided_once_the_relation_stops_declaring_it(
     rig.clear_jobs().await?;
     align_phrases_reasking(&rig.state, rig.kb, 0).await?;
     let found: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT status, decided_by, votes->>'reason' FROM phrase_bindings WHERE kb_id=$1",
+        "SELECT status, decided_by, (CAST(JSON_UNQUOTE(JSON_EXTRACT(votes, '$.reason')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM phrase_bindings WHERE kb_id=?",
     )
     .bind(rig.kb)
     .fetch_all(&rig.pool)

@@ -13,9 +13,9 @@
 //! 什么都不做——已经在库里的那一行，无论 open 还是 resolved，都按原样留着。
 
 use serde_json::json;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{MySqlConnection, MySqlPool, MySql, Transaction};
 use std::collections::{HashMap, HashSet};
-use utopia_core::models::{AxiomViolation, DerivedFactView, OntologyDefect};
+use utopia_core::models::{AxiomViolation, DerivedFactView, OntologyDefect, ViolationFact};
 /// 规则种类的字面量。用 &'static str 而不是枚举:它直接进 SQL 也直接做键
 type RuleKind = &'static str;
 use utopia_core::AppResult;
@@ -60,7 +60,7 @@ const MAX_CLASHES_PER_PREDICATE: usize = 50;
 /// 会跳过），白白占内存。而且这个条数本身有意义——它是「有没有判据」的度量，
 /// 报告里要用。
 #[allow(clippy::type_complexity)]
-async fn axioms(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<HashMap<Uuid, Axioms>> {
+async fn axioms(conn: &mut MySqlConnection, kb_id: Uuid) -> AppResult<HashMap<Uuid, Axioms>> {
     let rows: Vec<(
         Uuid,
         bool,
@@ -75,7 +75,7 @@ async fn axioms(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<HashMap<Uuid,
         "SELECT id, is_transitive, is_symmetric, is_asymmetric, is_irreflexive,
                     functional, inverse_functional, inverse_of, sub_property_of
                FROM relation_types
-              WHERE kb_id = $1
+              WHERE kb_id = ?
                 AND (is_transitive OR is_symmetric OR is_asymmetric OR is_irreflexive
                      OR functional OR inverse_functional
                      OR inverse_of IS NOT NULL OR sub_property_of IS NOT NULL)",
@@ -147,13 +147,13 @@ async fn axioms(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<HashMap<Uuid,
 ///
 /// `only` 给了就只看这些事实（合并之后对搬动过的那几条立刻查）；None 是全量。
 pub async fn signature_breaks(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
     only: Option<&[Uuid]>,
 ) -> AppResult<Vec<Uuid>> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "WITH RECURSIVE anc(type_id, anc_id) AS (
-             SELECT id, id FROM entity_types WHERE kb_id = $1
+             SELECT id, id FROM entity_types WHERE kb_id = ?
              UNION
              SELECT a.type_id, p.parent_id
                FROM anc a JOIN entity_type_parents p ON p.child_id = a.anc_id
@@ -163,8 +163,8 @@ pub async fn signature_breaks(
            JOIN relation_types r ON r.id = f.predicate_id
            JOIN entities s ON s.id = f.subject_id
            JOIN entities o ON o.id = f.object_id
-          WHERE f.kb_id = $1 AND f.invalidated_at IS NULL
-            AND ($2::uuid[] IS NULL OR f.id = ANY($2))
+          WHERE f.kb_id = ? AND f.invalidated_at IS NULL
+            AND (? IS NULL OR f.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j))
             AND (
               (s.type_id IS NOT NULL
                AND EXISTS (SELECT 1 FROM relation_type_domains d WHERE d.relation_type_id = r.id)
@@ -181,7 +181,9 @@ pub async fn signature_breaks(
           ORDER BY f.recorded_at",
     )
     .bind(kb_id)
-    .bind(only)
+    .bind(kb_id)
+    .bind(only.map(crate::json_array))
+    .bind(only.map(crate::json_array))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -190,24 +192,25 @@ pub async fn signature_breaks(
 /// 把签名违规落进 `axiom_violations`（kind = `signature`，left 与 right 同一条事实）。
 /// 幂等：同一条事实重复报不重复入库。返回新插入的条数。
 pub async fn record_signature_breaks(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     facts: &[Uuid],
 ) -> AppResult<usize> {
     let mut inserted = 0usize;
     for fact in facts {
-        let id: Option<(Uuid,)> = sqlx::query_as(
-            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
-             VALUES ($1, $2, 'signature', $3, $3)
-             ON CONFLICT (kb_id, kind, left_fact, right_fact) WHERE kind <> 'cycle' DO NOTHING
-             RETURNING id",
+        // OB 没有 RETURNING，也没有带 WHERE 的 ON CONFLICT：INSERT IGNORE 顶替 DO NOTHING。
+        // kind 是写死的 'signature'，撞不上环那条部分唯一索引
+        let res = sqlx::query(
+            "INSERT IGNORE INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
+             VALUES (?, ?, 'signature', ?, ?)",
         )
         .bind(Uuid::now_v7())
         .bind(kb_id)
         .bind(fact)
-        .fetch_optional(pool)
+        .bind(fact)
+        .execute(pool)
         .await?;
-        if id.is_some() {
+        if res.rows_affected() > 0 {
             inserted += 1;
         }
     }
@@ -235,7 +238,7 @@ struct Detection {
     contradictions_capped: usize,
 }
 
-async fn detect(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Detection> {
+async fn detect(conn: &mut MySqlConnection, kb_id: Uuid) -> AppResult<Detection> {
     // 与 `materialize` 同一次求解：候选里有规则推出的关系边，被拦下的也在——
     // 队列报的正是那边拦下的（0017，0047 决定 3）
     let Resolved {
@@ -269,8 +272,16 @@ async fn detect(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Detection> {
     }
 
     // 第六类（0017）：推出来却落不了地的派生。与 `materialize` 用同一个函数算，
-    // 所以这里报的正是那边拦下的——两边各算一套的话，队列会跟图对不上
-    let names = names_for(conn, &derivation, &clashes).await?;
+    // 所以这里报的正是那边拦下的——两边各算一套的话，队列会跟图对不上。
+    // 没有任何撞法时名字是空集，两条查名字的往返白跑，直接跳过
+    let names = if clashes.with_assertions.is_empty() && clashes.between_derivations.is_empty() {
+        Names {
+            entities: HashMap::new(),
+            predicates: HashMap::new(),
+        }
+    } else {
+        names_for(conn, &derivation, &clashes).await?
+    };
     let mut details: HashMap<(Uuid, Uuid), serde_json::Value> = HashMap::new();
     let mut per_pred: HashMap<Uuid, usize> = HashMap::new();
     let mut contradictions_capped = 0usize;
@@ -360,17 +371,88 @@ fn suppressed(v: &Violation, accepted: &[(String, HashSet<Uuid>)]) -> bool {
             .any(|(k, facts)| k == v.kind.as_str() && v.path.iter().all(|f| facts.contains(f)))
 }
 
+/// 对账表里的一行：id、状态、裁决，以及库里**现在**存着的证据。
+///
+/// 证据留在表里是为了「没变就不必再写一遍」：同一份数据重跑一轮，一千行环原样重写
+/// 是白花的半秒（跨 AZ 上每条语句都是一次往返），而写回去的字节一模一样。
+struct LedgerRow {
+    id: Uuid,
+    status: String,
+    resolution: Option<String>,
+    path: serde_json::Value,
+    detail: serde_json::Value,
+}
+
 /// 一轮检测的落库侧：违规按行键 upsert（证据刷成这一轮的），resolved 的破约行
 /// 重开；**没算出来的 open 行不在这一层处置**——`run` 删掉它们，本体事务里的
 /// 对账把它们分档（0062）。返回「这一轮仍成立」的行 id 与 (新插, 重开) 计数。
+///
+/// **落库按批走，不逐行。** 从前一处违规要三次往返（`SELECT … FOR UPDATE`、
+/// `UPDATE` 或 `INSERT`、破约时再 `UPDATE`）：稠密团一轮能检出上千条环，三千次
+/// 往返在共享库上（实测跨 AZ 往返 54ms）就是十分钟——`a_cycle_search_that_stops_
+/// says_so` 看着像挂死，其实一直在等网络。这里改成一次把这个知识库的违规行全锁
+/// 出来（`kb_id` 是环键与事实对键的首列，范围扫只落在本知识库），在内存里对账，
+/// 再按批落库：一次 SELECT，每 200 行一条 INSERT / UPDATE。
+///
+/// 逐行的两条次序语义原样留着：
+/// - 同一轮里第二条检出撞上第一条刚插的行，那是对它的 `UPDATE` 而不是第二条
+///   `INSERT`——对账表登记新行时就把 id 记进去；
+/// - 同一行只重开一次（重开后状态已是 open）——重开时把对账表里那行改掉。
 async fn settle_violations(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     det: &Detection,
 ) -> AppResult<(Vec<Uuid>, usize, usize)> {
     let mut fresh: Vec<Uuid> = Vec::with_capacity(det.violations.len());
     let mut inserted = 0usize;
     let mut reopened = 0usize;
+
+    // 身份 -> 行。环按整条 path，其余按 `(kind, left_fact, right_fact)`，
+    // 与两条唯一索引同形状（0054）
+    let mut ledger: HashMap<String, LedgerRow> = HashMap::new();
+    let existing: Vec<(
+        Uuid,
+        String,
+        Uuid,
+        Uuid,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, kind, left_fact, right_fact, CAST(path AS CHAR), CAST(detail AS CHAR),
+                status, resolution
+           FROM axiom_violations WHERE kb_id = ? FOR UPDATE",
+    )
+    .bind(kb_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (id, kind, left, right, path, detail, status, resolution) in existing {
+        let parse = |text: &Option<String>| {
+            text.as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        };
+        let stored_path = parse(&path);
+        let identity = match (kind.as_str(), stored_path.as_ref()) {
+            ("cycle", Some(value)) => format!("cycle:{value}"),
+            // path 读不出来的环行：逐行时 `path = CAST(? AS JSON)` 也撞不上它
+            ("cycle", None) => continue,
+            (kind, _) => format!("{kind}|{left}|{right}"),
+        };
+        ledger.entry(identity).or_insert(LedgerRow {
+            id,
+            status,
+            resolution,
+            path: stored_path.unwrap_or(serde_json::Value::Null),
+            detail: parse(&detail).unwrap_or(serde_json::Value::Null),
+        });
+    }
+
+    // 待写的三批：新行、刷证据的行、重开的行
+    let mut inserts: Vec<(Uuid, &str, Uuid, Uuid, String, serde_json::Value)> = Vec::new();
+    let mut updates: HashMap<Uuid, (serde_json::Value, serde_json::Value)> = HashMap::new();
+    let mut reopens: Vec<Uuid> = Vec::new();
+
     for v in &det.violations {
         let Violation {
             kind,
@@ -390,53 +472,59 @@ async fn settle_violations(
         // 地方写 `path` / `detail`——重开那一支也不写。于是一行只要不被删，它带的
         // 证据就永远是**头一次**记下这个键时算出来的那一份：同一处派生矛盾后来经由另一组
         // 前提再被算出来，行上写的还是最早那组。重开时更难看，`detected_at`
-        // 换成 now() 而 path 不动，一行上于是一个新时间戳配一份别的轮次的证据。
+        // 换成 now(6) 而 path 不动，一行上于是一个新时间戳配一份别的轮次的证据。
         //
         // **环不走首尾两条的键**（#641）。两个环共用最小的那条和收尾那条、中间不同，
         // 从前落在同一个键上，后一个覆盖前一个的 path——那不是「同一个环换了证据」，
         // 是另一个环被吞掉了。环就是它的事实集合，按整条 path 定键（0054）。
-        //
-        // 插与更新合成一条语句：从前是插一次再 SELECT 一次，两条语句问的是同一行。
-        // `xmax = 0` 只有真正新插的行才成立——`DO UPDATE` 会让 RETURNING 对更新也
-        // 出一行，不这么分就会把「本来就在」数成「新插的」。
-        //
-        // 无论新插的还是本来就在的，都算「这一轮仍然成立」。
-        // 本来就在而且 resolved 的要再看一眼：`fact_retracted` / `fact_closed` /
-        // `axiom_relaxed` / `criterion_changed` 都是「世界会变」的承诺——事实没了、
-        // 区间闭了、判据换了，违规就不该再算出来。又算出来了，承诺就是没兑现，
-        // 那行回到 open，人再看一次。
-        // `accepted` 是有意并存，重算多少次都沉默（#202）——只要还是认可时那几条。
-        // 互斥的组走到这里说明上面没拦住：同一个键下多了一条，那行也回到 open
-        // 两条部分唯一索引各管一类，冲突目标要把索引的 WHERE 原样写出来才推断得到
-        let upsert = if *kind == Kind::Cycle {
-            "INSERT INTO axiom_violations
-                 (id, kb_id, kind, left_fact, right_fact, path, detail)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (kb_id, path) WHERE kind = 'cycle' DO UPDATE
-                 SET path = EXCLUDED.path, detail = EXCLUDED.detail
-             RETURNING id, status, resolution, xmax = 0"
+        let path_value = serde_json::to_value(path).unwrap_or_else(|_| json!([]));
+        let identity = if *kind == Kind::Cycle {
+            format!("cycle:{path_value}")
         } else {
-            "INSERT INTO axiom_violations
-                 (id, kb_id, kind, left_fact, right_fact, path, detail)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (kb_id, kind, left_fact, right_fact) WHERE kind <> 'cycle' DO UPDATE
-                 SET path = EXCLUDED.path, detail = EXCLUDED.detail
-             RETURNING id, status, resolution, xmax = 0"
+            format!("{}|{}|{}", kind.as_str(), left, right)
         };
-        let (keep, status, resolution, is_new): (Uuid, String, Option<String>, bool) =
-            sqlx::query_as(upsert)
-                .bind(Uuid::now_v7())
-                .bind(kb_id)
-                .bind(kind.as_str())
-                .bind(left)
-                .bind(right)
-                .bind(path)
-                .bind(&detail)
-                .fetch_one(&mut **tx)
-                .await?;
-        if is_new {
-            inserted += 1;
-        }
+        // OB 没有 RETURNING、没有 xmax、也没有带 WHERE 的 ON CONFLICT：先对账出这一行
+        // 在不在（上面已经锁住），在就刷证据（不算新插），不在就插
+        let keep = match ledger.get_mut(&identity) {
+            Some(row) => {
+                // 同一行被这一轮的两条检出撞上两次：后一条的证据作数；证据与库里
+                // 一模一样就不必再写——重跑同一份数据时这一批是空的
+                if row.path != path_value || row.detail != detail {
+                    row.path = path_value.clone();
+                    row.detail = detail.clone();
+                    updates.insert(row.id, (path_value.clone(), detail.clone()));
+                }
+                row.id
+            }
+            None => {
+                let id = Uuid::now_v7();
+                ledger.insert(
+                    identity.clone(),
+                    LedgerRow {
+                        id,
+                        // 新插的行 status 走的是表上的默认值
+                        status: "open".to_string(),
+                        resolution: None,
+                        path: path_value.clone(),
+                        detail: detail.clone(),
+                    },
+                );
+                inserted += 1;
+                inserts.push((
+                    id,
+                    kind.as_str(),
+                    *left,
+                    *right,
+                    path_value.to_string(),
+                    detail.clone(),
+                ));
+                id
+            }
+        };
+        let (status, resolution) = match ledger.get(&identity) {
+            Some(row) => (row.status.clone(), row.resolution.clone()),
+            None => (String::new(), None),
+        };
         let grouped = is_grouped(*kind);
         let broken = match resolution.as_deref() {
             Some("fact_retracted" | "fact_closed" | "axiom_relaxed" | "criterion_changed") => true,
@@ -444,18 +532,77 @@ async fn settle_violations(
             _ => false,
         };
         if status == "resolved" && broken {
-            sqlx::query(
-                "UPDATE axiom_violations
-                    SET status = 'open', resolution = NULL, decided_by = NULL,
-                        decided_at = NULL, detected_at = now()
-                  WHERE id = $1",
-            )
-            .bind(keep)
-            .execute(&mut **tx)
-            .await?;
             reopened += 1;
+            reopens.push(keep);
+            // 重开之后这行已经是 open：同一轮里再撞上它的检出不会重开第二次
+            if let Some(row) = ledger.get_mut(&identity) {
+                row.status = "open".to_string();
+                row.resolution = None;
+            }
         }
         fresh.push(keep);
+    }
+
+    // 新行：一条 INSERT 插一批
+    for chunk in inserts.chunks(200) {
+        let values = vec!["(?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+        let sql = format!(
+            "INSERT INTO axiom_violations
+                 (id, kb_id, kind, left_fact, right_fact, path, detail)
+             VALUES {values}"
+        );
+        let mut q = sqlx::query(&sql);
+        for (id, kind, left, right, path, detail) in chunk {
+            q = q
+                .bind(*id)
+                .bind(kb_id)
+                .bind(*kind)
+                .bind(*left)
+                .bind(*right)
+                .bind(path.as_str())
+                .bind(detail);
+        }
+        q.execute(&mut **tx).await?;
+    }
+
+    // 刷证据：按 id 逐行匹配，一条 UPDATE 改一批（不会碰到别的行）
+    if !updates.is_empty() {
+        let rows: Vec<serde_json::Value> = updates
+            .iter()
+            .map(|(id, (path, detail))| {
+                json!({"id": id.to_string(), "path": path, "detail": detail})
+            })
+            .collect();
+        for chunk in rows.chunks(200) {
+            sqlx::query(
+                "UPDATE axiom_violations v
+                   JOIN JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (
+                          id VARCHAR(36) PATH '$.id',
+                          path JSON PATH '$.path',
+                          detail JSON PATH '$.detail')) j
+                     ON v.id = UUID_TO_BIN(j.id)
+                    SET v.path = j.path, v.detail = j.detail",
+            )
+            .bind(serde_json::Value::Array(chunk.to_vec()).to_string())
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    // 破约重开
+    for chunk in reopens.chunks(500) {
+        let ids = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "UPDATE axiom_violations
+                SET status = 'open', resolution = NULL, decided_by = NULL,
+                    decided_at = NULL, detected_at = now(6)
+              WHERE id IN ({ids})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        q.execute(&mut **tx).await?;
     }
 
     // 环没搜完的谓词，上一轮的 open 环这一轮不清（#642）：没搜到不等于不存在。
@@ -465,11 +612,10 @@ async fn settle_violations(
         let kept: Vec<Uuid> = sqlx::query_scalar(
             "SELECT v.id FROM axiom_violations v
                JOIN facts f ON f.id = v.left_fact
-              WHERE v.kb_id = $1 AND v.kind = 'cycle' AND v.status = 'open'
-                AND f.predicate_id = ANY($2)",
+              WHERE v.kb_id = ? AND v.kind = 'cycle' AND v.status = 'open'
+                AND f.predicate_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
         )
-        .bind(kb_id)
-        .bind(&det.cycles_capped)
+        .bind(kb_id).bind(crate::json_array(&&det.cycles_capped))
         .fetch_all(&mut **tx)
         .await?;
         fresh.extend(kept);
@@ -481,7 +627,7 @@ async fn settle_violations(
 /// 同一对谓词上可能有几种撞法（functional 与 asymmetric 各撞各的），唯一键只到
 /// 谓词对，所以合成一行，几种撞法都写进 detail
 async fn settle_defects(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     det: &Detection,
 ) -> AppResult<()> {
@@ -525,35 +671,44 @@ async fn settle_defects(
             .map(|r| r["count"].as_u64().unwrap_or(0) as usize)
             .sum();
         // 已经有人认可过的那一行保持 resolved，只刷 detail：0017 说认可之后不再报
-        let (id,): (Uuid,) = sqlx::query_as(
+        // OB 没有 RETURNING：upsert 之后按唯一键回查 id（撞键的那行也要拿 id，
+        // 下面要用它挡掉「不在这一轮里的旧行」）
+        sqlx::query(
             "INSERT INTO ontology_defects (id, kb_id, kind, subject, other, path, detail)
-             VALUES ($1, $2, 'rules_disagree', $3, $4, '{}', $5)
-             ON CONFLICT (kb_id, kind, subject, other) DO UPDATE SET detail = EXCLUDED.detail
-             RETURNING id",
+             VALUES (?, ?, 'rules_disagree', ?, ?, '{}', ?)
+             ON DUPLICATE KEY UPDATE detail = VALUES(detail)",
         )
         .bind(Uuid::now_v7())
         .bind(kb_id)
         .bind(key.0)
         .bind(key.1)
         .bind(json!({ "count": count, "rules": rules }))
+        .execute(&mut **tx)
+        .await?;
+        let (id,): (Uuid,) = sqlx::query_as(
+            "SELECT id FROM ontology_defects
+              WHERE kb_id = ? AND kind = 'rules_disagree' AND subject = ? AND other = ?",
+        )
+        .bind(kb_id)
+        .bind(key.0)
+        .bind(key.1)
         .fetch_one(&mut **tx)
         .await?;
         fresh_defects.push(id);
     }
     sqlx::query(
         "DELETE FROM ontology_defects
-          WHERE kb_id = $1 AND kind = 'rules_disagree' AND status = 'open'
-            AND NOT (id = ANY($2))",
+          WHERE kb_id = ? AND kind = 'rules_disagree' AND status = 'open'
+            AND id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_id)
-    .bind(&fresh_defects)
+    .bind(kb_id).bind(crate::json_array(&&fresh_defects))
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
 /// 跑一遍检查，把结果落库。
-pub async fn run(pool: &PgPool, kb_id: Uuid) -> AppResult<Report> {
+pub async fn run(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Report> {
     // 检测与落库进同一条事务：读侧看见的是这条事务启动后每条语句前的最新提交，
     // 与原先池上各取一条连接等价；写侧则没有「插新的」与「清陈旧的」之间的窗口
     let mut tx = pool.begin().await?;
@@ -577,10 +732,9 @@ pub async fn run(pool: &PgPool, kb_id: Uuid) -> AppResult<Report> {
     // resolved 的不动——那是人的决定，不是派生状态
     let cleared = sqlx::query(
         "DELETE FROM axiom_violations
-          WHERE kb_id = $1 AND status = 'open' AND NOT (id = ANY($2))",
+          WHERE kb_id = ? AND status = 'open' AND id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_id)
-    .bind(&fresh)
+    .bind(kb_id).bind(crate::json_array(&&fresh))
     .execute(&mut *tx)
     .await?;
     report.cleared = cleared.rows_affected() as usize;
@@ -617,7 +771,7 @@ fn partition_key(kind: &str, left: Uuid, right: Uuid, path: &[Uuid]) -> Violatio
 /// NOTHING`），所以它不是字面上的只读。改判据的那条事务在动笔之前调它，
 /// 拿到的就是旧本体下的基线。
 pub async fn detection_keys(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
 ) -> AppResult<HashSet<ViolationKey>> {
     let det = detect(conn, kb_id).await?;
@@ -641,24 +795,23 @@ pub async fn detection_keys(
 /// 保住的不变式：`status='open'` 的一行必然已对账于**当前**本体。
 /// 返回这一轮检出的违规数（与 `run` 的 `report.found` 同一口径）
 pub async fn reconcile_ontology(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     was_detected: &HashSet<ViolationKey>,
 ) -> AppResult<usize> {
     let det = detect(tx, kb_id).await?;
     let (fresh, _, _) = settle_violations(tx, kb_id, &det).await?;
-    let stale: Vec<(Uuid, String, Uuid, Uuid, Vec<Uuid>)> = sqlx::query_as(
+    let stale: Vec<(Uuid, String, Uuid, Uuid, sqlx::types::Json<Vec<Uuid>>)> = sqlx::query_as(
         "SELECT id, kind, left_fact, right_fact, path FROM axiom_violations
-          WHERE kb_id = $1 AND status = 'open' AND NOT (id = ANY($2))",
+          WHERE kb_id = ? AND status = 'open' AND id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_id)
-    .bind(&fresh)
+    .bind(kb_id).bind(crate::json_array(&&fresh))
     .fetch_all(&mut **tx)
     .await?;
     let mut disqualified: Vec<Uuid> = Vec::new();
     let mut evaporated: Vec<Uuid> = Vec::new();
     for (id, kind, left, right, path) in stale {
-        if was_detected.contains(&partition_key(&kind, left, right, &path)) {
+        if was_detected.contains(&partition_key(&kind, left, right, &path.0)) {
             disqualified.push(id);
         } else {
             evaporated.push(id);
@@ -668,16 +821,16 @@ pub async fn reconcile_ontology(
         sqlx::query(
             "UPDATE axiom_violations
                 SET status = 'resolved', resolution = 'criterion_changed',
-                    decided_by = NULL, decided_at = now()
-              WHERE id = ANY($1)",
+                    decided_by = NULL, decided_at = now(6)
+              WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
         )
-        .bind(&disqualified)
+        .bind(crate::json_array(&&disqualified))
         .execute(&mut **tx)
         .await?;
     }
     if !evaporated.is_empty() {
-        sqlx::query("DELETE FROM axiom_violations WHERE id = ANY($1)")
-            .bind(&evaporated)
+        sqlx::query("DELETE FROM axiom_violations WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(crate::json_array(&&evaporated))
             .execute(&mut **tx)
             .await?;
     }
@@ -698,12 +851,12 @@ fn is_grouped(kind: Kind) -> bool {
 /// 认可说的是「这几条可以同时成立」，所以按事实集合比，不按键比——组里撤掉一条，
 /// 剩下的首尾换了、键也换了，那句认可照样管着它们（#624）。
 async fn accepted_groups(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
 ) -> AppResult<Vec<(String, HashSet<Uuid>)>> {
-    let rows: Vec<(String, Uuid, Uuid, Vec<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(String, Uuid, Uuid, sqlx::types::Json<Vec<Uuid>>)> = sqlx::query_as(
         "SELECT kind, left_fact, right_fact, path FROM axiom_violations
-          WHERE kb_id = $1 AND status = 'resolved' AND resolution = 'accepted'
+          WHERE kb_id = ? AND status = 'resolved' AND resolution = 'accepted'
             AND kind IN ('asymmetry', 'functional', 'inverse_functional')",
     )
     .bind(kb_id)
@@ -712,7 +865,7 @@ async fn accepted_groups(
     Ok(rows
         .into_iter()
         .map(|(kind, left, right, path)| {
-            let mut facts: HashSet<Uuid> = path.into_iter().collect();
+            let mut facts: HashSet<Uuid> = path.0.into_iter().collect();
             // 首尾本来就在 path 里；0053 之前记下的一对 path 是空的，靠这两列
             facts.insert(left);
             facts.insert(right);
@@ -743,7 +896,7 @@ impl Names {
 }
 
 async fn names_for(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     derivation: &Derivation,
     clashes: &Contradictions,
 ) -> AppResult<Names> {
@@ -772,13 +925,13 @@ async fn names_for(
     let ents: Vec<Uuid> = ents.into_iter().collect();
     let preds: Vec<Uuid> = preds.into_iter().collect();
     let entities: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, canonical_name FROM entities WHERE id = ANY($1)")
-            .bind(&ents)
+        sqlx::query_as("SELECT id, canonical_name FROM entities WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(crate::json_array(&&ents))
             .fetch_all(&mut *conn)
             .await?;
     let predicates: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, label FROM relation_types WHERE id = ANY($1)")
-            .bind(&preds)
+        sqlx::query_as("SELECT id, label FROM relation_types WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(crate::json_array(&&preds))
             .fetch_all(&mut *conn)
             .await?;
     Ok(Names {
@@ -793,35 +946,36 @@ async fn names_for(
 /// 分开查就是上百次往返。谓词用 `fact_surface_predicate` 兜底——本体里没有
 /// 对应关系的事实拿原文说法显示(见 `facts.predicate_id`)。
 pub async fn open_violations(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<AxiomViolation>> {
     // 让路径按事实 ID 查三元组，避免每条路径都扫描物化后的全库三元组。
+    // OB 没有 PG 的 `NOT MATERIALIZED`（1064），CTE 按派生表走
     Ok(sqlx::query_as(&format!(
-        "WITH triple AS NOT MATERIALIZED (
+        "WITH triple AS (
              SELECT f.id,
-                    s.canonical_name || ' · '
-                      || COALESCE(r.label, fact_surface_predicate(f.id), '?') || ' · '
-                      || COALESCE(o.canonical_name, f.object_value ->> 'summary',
-                                  f.object_value #>> '{{}}', '?') AS text,
+                    CONCAT(s.canonical_name, ' · ',
+                      COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs), '?'), ' · ',
+                      COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.summary')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                  (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?')) AS text,
                     r.label AS predicate
                FROM facts f
                JOIN entities s ON s.id = f.subject_id
                LEFT JOIN relation_types r ON r.id = f.predicate_id
                LEFT JOIN entities o ON o.id = f.object_id
-              WHERE f.kb_id = $1
+              WHERE f.kb_id = ?
          )
          SELECT v.id, v.kind, l.predicate,
                 v.left_fact, l.text AS left_text,
                 v.right_fact, rt.text AS right_text,
-                coalesce(array_length(v.path, 1), 0) AS path_len,
+                coalesce(JSON_LENGTH(v.path), 0) AS path_len,
                 v.detected_at, v.detail,
-                COALESCE((SELECT jsonb_agg(jsonb_build_object('id', x.id, 'text', pt.text)
-                                           ORDER BY x.ord)
-                            FROM unnest(v.path) WITH ORDINALITY AS x(id, ord)
-                            JOIN triple pt ON pt.id = x.id), '[]'::jsonb) AS path,
+                COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT('id', x.v, 'ord', x.ord, 'text', pt.text))
+                            FROM JSON_TABLE(v.path, '$[*]'
+                                 COLUMNS (ord FOR ORDINALITY, v VARCHAR(36) PATH '$')) x
+                            JOIN triple pt ON pt.id = UUID_TO_BIN(x.v)), CAST('[]' AS JSON)) AS path,
                 {left_holds_to} IS NULL AS left_open,
                 lf.confidence AS left_confidence,
                 -- 先按主键拿到两个实体，再各自问一句「同库里还有同名的吗」（走
@@ -841,14 +995,15 @@ pub async fn open_violations(
            JOIN triple l  ON l.id  = v.left_fact
            JOIN triple rt ON rt.id = v.right_fact
            JOIN facts lf ON lf.id = v.left_fact
-          WHERE v.kb_id = $1 AND v.status = 'open'
+          WHERE v.kb_id = ? AND v.status = 'open'
           -- id 做第二键（#646）：一轮检查插下的行 detected_at 全都相同，只按它排，
           -- 翻页时每一页的先后可以不同——有的行出现两次，有的一次也不出现
           ORDER BY v.detected_at DESC, v.id DESC
-          LIMIT $2 OFFSET $3",
+          LIMIT ? OFFSET ?",
         // 「左边还开着」按读出来的终点判（0022）：结束了不知哪天的不算开着
         left_holds_to = crate::world_axis::facts_holds_to("lf"),
     ))
+    .bind(kb_id)
     .bind(kb_id)
     .bind(limit)
     .bind(offset)
@@ -873,7 +1028,19 @@ pub async fn open_violations(
             detected_at: r.detected_at,
             detail: r.detail,
             hint,
-            path: serde_json::from_value(r.path).unwrap_or_default(),
+            path: {
+                // JSON_ARRAYAGG 不保序：按 ord 还原路径顺序再取文本
+                let mut items = r.path.as_array().cloned().unwrap_or_default();
+                items.sort_by_key(|v| v["ord"].as_i64().unwrap_or(i64::MAX));
+                items
+                    .into_iter()
+                    .filter_map(|v| {
+                        let id = v.get("id").and_then(|t| t.as_str())?.parse().ok()?;
+                        let text = v.get("text").and_then(|t| t.as_str())?.to_string();
+                        Some(ViolationFact { id, text })
+                    })
+                    .collect()
+            },
         }
     })
     .collect())
@@ -946,15 +1113,15 @@ pub fn pick_retraction(
 /// 违规既没消失也不再出现。撤走的是 `reject_fact` 那条路——`invalidated_at`，
 /// 证据不动，账本留痕。回撤掉的那条 id，调用方据此记审计
 pub async fn retract_from_violation(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     violation_id: Uuid,
     requested: Option<Uuid>,
     actor: Uuid,
 ) -> AppResult<Uuid> {
-    let row: Option<(Uuid, Uuid, Vec<Uuid>)> = sqlx::query_as(
+    let row: Option<(Uuid, Uuid, sqlx::types::Json<Vec<Uuid>>)> = sqlx::query_as(
         "SELECT left_fact, right_fact, path FROM axiom_violations
-          WHERE id = $1 AND kb_id = $2 AND status = 'open'",
+          WHERE id = ? AND kb_id = ? AND status = 'open'",
     )
     .bind(violation_id)
     .bind(kb_id)
@@ -963,7 +1130,7 @@ pub async fn retract_from_violation(
     let Some((left, right, path)) = row else {
         return Err(utopia_core::AppError::NotFound);
     };
-    let Some(target) = pick_retraction(left, right, &path, requested) else {
+    let Some(target) = pick_retraction(left, right, &path.0, requested) else {
         return Err(utopia_core::AppError::invalid(
             "fact_required",
             "这处违规涉及多条事实，要说撤哪一条，且只能是它列出的那几条",
@@ -975,7 +1142,7 @@ pub async fn retract_from_violation(
 }
 
 pub async fn decide(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     violation_id: Uuid,
     resolution: &str,
@@ -983,13 +1150,10 @@ pub async fn decide(
 ) -> AppResult<()> {
     let res = sqlx::query(
         "UPDATE axiom_violations
-            SET status = 'resolved', resolution = $3, decided_by = $4, decided_at = now()
-          WHERE id = $2 AND kb_id = $1 AND status = 'open'",
+            SET status = 'resolved', resolution = ?, decided_by = ?, decided_at = now(6)
+          WHERE id = ? AND kb_id = ? AND status = 'open'",
     )
-    .bind(kb_id)
-    .bind(violation_id)
-    .bind(resolution)
-    .bind(actor)
+    .bind(resolution).bind(actor).bind(violation_id).bind(kb_id)
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
@@ -1013,22 +1177,22 @@ pub struct OntologyReport {
 ///
 /// 与 [`run`] 同一套重跑规矩：`open` 是派生状态、可以被重算掉，`resolved`
 /// 是人的决定、一行不动。
-pub async fn check_ontology(pool: &PgPool, kb_id: Uuid) -> AppResult<OntologyReport> {
+pub async fn check_ontology(pool: &MySqlPool, kb_id: Uuid) -> AppResult<OntologyReport> {
     let ax = axioms(&mut *pool.acquire().await?, kb_id).await?;
     let parents: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT child_id, parent_id FROM entity_type_parents p
                           JOIN entity_types t ON t.id = p.child_id
-                         WHERE t.kb_id = $1",
+                         WHERE t.kb_id = ?",
     )
     .bind(kb_id)
     .fetch_all(pool)
     .await?;
     let disjoint: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT a_id, b_id FROM entity_type_disjoint WHERE kb_id = $1")
+        sqlx::query_as("SELECT a_id, b_id FROM entity_type_disjoint WHERE kb_id = ?")
             .bind(kb_id)
             .fetch_all(pool)
             .await?;
-    let classes: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_types WHERE kb_id = $1")
+    let classes: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_types WHERE kb_id = ?")
         .bind(kb_id)
         .fetch_one(pool)
         .await?;
@@ -1045,8 +1209,8 @@ pub async fn check_ontology(pool: &PgPool, kb_id: Uuid) -> AppResult<OntologyRep
     for d in &defects {
         let existing: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM ontology_defects
-              WHERE kb_id = $1 AND kind = $2 AND subject = $3
-                AND other IS NOT DISTINCT FROM $4",
+              WHERE kb_id = ? AND kind = ? AND subject = ?
+                AND (other <=> ?)",
         )
         .bind(kb_id)
         .bind(d.kind.as_str())
@@ -1059,15 +1223,15 @@ pub async fn check_ontology(pool: &PgPool, kb_id: Uuid) -> AppResult<OntologyRep
             None => {
                 let id = Uuid::now_v7();
                 sqlx::query(
-                    "INSERT INTO ontology_defects (id, kb_id, kind, subject, other, path)
-                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    "INSERT INTO ontology_defects (id, kb_id, kind, subject, other, path, detail)
+                     VALUES (?, ?, ?, ?, ?, ?, CAST('{}' AS JSON))",
                 )
                 .bind(id)
                 .bind(kb_id)
                 .bind(d.kind.as_str())
                 .bind(d.subject)
                 .bind(d.other)
-                .bind(&d.path)
+                .bind(crate::json_array(&d.path))
                 .execute(&mut *tx)
                 .await?;
                 report.inserted += 1;
@@ -1078,11 +1242,10 @@ pub async fn check_ontology(pool: &PgPool, kb_id: Uuid) -> AppResult<OntologyRep
     }
     let cleared = sqlx::query(
         "DELETE FROM ontology_defects
-          WHERE kb_id = $1 AND status = 'open' AND kind <> 'rules_disagree'
-            AND NOT (id = ANY($2))",
+          WHERE kb_id = ? AND status = 'open' AND kind <> 'rules_disagree'
+            AND id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_id)
-    .bind(&fresh)
+    .bind(kb_id).bind(crate::json_array(&&fresh))
     .execute(&mut *tx)
     .await?;
     report.cleared = cleared.rows_affected() as usize;
@@ -1287,7 +1450,7 @@ fn read_span(
     (f, t, from_anchored, to_anchored)
 }
 
-async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdges> {
+async fn timed_edges(conn: &mut MySqlConnection, kb_id: Uuid) -> AppResult<TimedEdges> {
     // 输入**只有断言**。派生住在另一张表，所以这里连过滤都不必写——那正是
     // 分表买到的东西：忘了排除的后果是推不出东西，不是把自己的输出喂回自己
     let rows: Vec<EdgeRow> = sqlx::query_as(
@@ -1295,7 +1458,7 @@ async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdg
                 valid_from, valid_to, valid_from_precision, valid_to_precision, confidence,
                 attested_from, attested_to
            FROM facts
-          WHERE kb_id = $1
+          WHERE kb_id = ?
             AND invalidated_at IS NULL
             AND predicate_id IS NOT NULL
             AND object_id IS NOT NULL",
@@ -1305,7 +1468,7 @@ async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdg
     .await?;
     // 谓词的时间语义（0031）：事件按它的桶读，恒常两端开放。一次取全，按谓词查
     let temporal_of: HashMap<Uuid, crate::graph::Temporal> = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, temporal FROM relation_types WHERE kb_id = $1",
+        "SELECT id, temporal FROM relation_types WHERE kb_id = ?",
     )
     .bind(kb_id)
     .fetch_all(&mut *conn)
@@ -1349,12 +1512,12 @@ async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdg
 
 /// 人认可过并存的（派生三元组, 断言）对：这些派生下一轮照常落地（0017 §2）。
 async fn accepted_clashes(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
 ) -> AppResult<HashSet<(Uuid, Uuid, Uuid, Uuid)>> {
     let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
         "SELECT left_fact, detail FROM axiom_violations
-          WHERE kb_id = $1 AND kind = 'derived_contradiction' AND resolution = 'accepted'",
+          WHERE kb_id = ? AND kind = 'derived_contradiction' AND resolution = 'accepted'",
     )
     .bind(kb_id)
     .fetch_all(&mut *conn)
@@ -1481,15 +1644,15 @@ fn axiom_rule_keys(ax: &HashMap<Uuid, Axioms>) -> Vec<(Uuid, RuleKind)> {
 /// 需要它还在；而它不再出现在返回值里，据它推出来的事实由下面的对账作废。
 /// 规则一个库也就几条，留着不占地方。
 async fn compile_rules(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
     ax: &HashMap<Uuid, Axioms>,
 ) -> AppResult<HashMap<(Uuid, RuleKind), Uuid>> {
     let mut out = HashMap::new();
     for (pred, kind) in axiom_rule_keys(ax) {
         sqlx::query(
-            "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (kb_id, predicate_id, kind) DO NOTHING",
+            "INSERT IGNORE INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, ?)
+             ",
         )
         .bind(Uuid::now_v7())
         .bind(kb_id)
@@ -1498,7 +1661,7 @@ async fn compile_rules(
         .execute(&mut *conn)
         .await?;
         let (id,): (Uuid,) = sqlx::query_as(
-            "SELECT id FROM rules WHERE kb_id = $1 AND predicate_id = $2 AND kind = $3",
+            "SELECT id FROM rules WHERE kb_id = ? AND predicate_id = ? AND kind = ?",
         )
         .bind(kb_id)
         .bind(pred)
@@ -1518,11 +1681,11 @@ pub struct AxiomRule {
 
 /// 读编译器采用的声明，包含补齐的逆关系对。
 /// 已存规则还保留撤销的声明，新声明则可能尚未编译；列出它们不能物化或写规则。
-pub async fn active_axiom_rules(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<AxiomRule>> {
+pub async fn active_axiom_rules(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<AxiomRule>> {
     let mut conn = pool.acquire().await?;
     let ax = axioms(&mut conn, kb_id).await?;
     let names: HashMap<Uuid, String> =
-        sqlx::query_as("SELECT id, key FROM relation_types WHERE kb_id=$1")
+        sqlx::query_as("SELECT id, `key` FROM relation_types WHERE kb_id=?")
             .bind(kb_id)
             .fetch_all(&mut *conn)
             .await?
@@ -1619,7 +1782,7 @@ type RuleDefRow = (
 
 /// 取业务规则。条件形状不合法的规则**整条跳过而不是报错退出**——一条写坏的
 /// 规则不该让整轮物化停摆，而它不产出这件事在报告的条数里看得见。
-async fn attribute_rules(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<LoadedRules> {
+async fn attribute_rules(conn: &mut MySqlConnection, kb_id: Uuid) -> AppResult<LoadedRules> {
     use utopia_reason::rules::{BusinessRule, Conclusion, Condition, Op};
 
     // **按 id 排序**：规则之间撞上同一个结论时留下的是先到的那条证明，而
@@ -1633,7 +1796,7 @@ async fn attribute_rules(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Load
                   WHERE v.rule_id = r.id AND v.superseded_at IS NULL) AS version_id
            FROM attribute_rules r
            LEFT JOIN entity_types ct ON ct.id = r.conclude_type_id
-          WHERE r.kb_id = $1 AND r.enabled
+          WHERE r.kb_id = ? AND r.enabled
           ORDER BY r.id",
     )
     .bind(kb_id)
@@ -1650,7 +1813,7 @@ async fn attribute_rules(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Load
     // 类名 ↔ 类 id，两个方向各一份：归类结论按名字记（改标签不该让已推出的结论
     // 变成另一条，0021 决策 2），而主类范围与实体的类都是 id
     let type_rows: Vec<(Uuid, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT id, iri, key FROM entity_types WHERE kb_id = $1")
+        sqlx::query_as("SELECT id, iri, `key` FROM entity_types WHERE kb_id = ?")
             .bind(kb_id)
             .fetch_all(&mut *conn)
             .await?;
@@ -1665,7 +1828,7 @@ async fn attribute_rules(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Load
     // 归类结论要落在内建 `is_a` 上。规则存在就意味着它已经被建出来了
     // （建规则那一步负责），这里取不到就说明库被手改过——跳过而不是造一个
     let is_a: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = $1 AND key = 'is_a'")
+        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = ? AND `key` = 'is_a'")
             .bind(kb_id)
             .fetch_optional(&mut *conn)
             .await?;
@@ -1675,10 +1838,10 @@ async fn attribute_rules(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Load
     let conds: Vec<(Uuid, i32, Uuid, String, Option<serde_json::Value>, String)> = sqlx::query_as(
         "SELECT rule_id, group_seq, predicate_id, op, operand, subject_side
            FROM attribute_rule_conditions
-          WHERE rule_id = ANY($1)
+          WHERE rule_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
           ORDER BY rule_id, group_seq, seq",
     )
-    .bind(&ids)
+    .bind(crate::json_array(&&ids))
     .fetch_all(&mut *conn)
     .await?;
     let mut by_rule: HashMap<Uuid, Vec<Condition>> = HashMap::new();
@@ -1835,17 +1998,16 @@ fn parse_operand(
 }
 
 /// 一个类连同它的全部子类。规则写在 `Well` 上，`HorizontalWell` 的实体也该被看。
-async fn descendants_of(conn: &mut PgConnection, kb_id: Uuid, root: Uuid) -> AppResult<Vec<Uuid>> {
+async fn descendants_of(conn: &mut MySqlConnection, kb_id: Uuid, root: Uuid) -> AppResult<Vec<Uuid>> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "WITH RECURSIVE sub AS (
-             SELECT id FROM entity_types WHERE id = $2 AND kb_id = $1
+             SELECT id FROM entity_types WHERE id = ? AND kb_id = ?
              UNION
              SELECT p.child_id FROM entity_type_parents p JOIN sub ON p.parent_id = sub.id
          )
          SELECT id FROM sub",
     )
-    .bind(kb_id)
-    .bind(root)
+    .bind(root).bind(kb_id)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -1871,7 +2033,7 @@ type AttrFactRow = (
 /// 与 `timed_edges` 是对偶的一份——那边取 `object_id IS NOT NULL` 的边，
 /// 这边取 `object_value IS NOT NULL` 的字面值。两边都只看断言。
 async fn attribute_facts(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
 ) -> AppResult<(
     Vec<utopia_reason::rules::AttrFact>,
@@ -1884,7 +2046,7 @@ async fn attribute_facts(
                 f.confidence, f.attested_from, f.attested_to
            FROM facts f
            JOIN entities e ON e.id = f.subject_id
-          WHERE f.kb_id = $1
+          WHERE f.kb_id = ?
             AND f.invalidated_at IS NULL
             AND f.predicate_id IS NOT NULL
             AND f.object_value IS NOT NULL
@@ -2112,7 +2274,7 @@ struct Resolved {
     rule_rounds_capped: bool,
 }
 
-async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
+async fn resolve(conn: &mut MySqlConnection, kb_id: Uuid) -> AppResult<Resolved> {
     let axioms = axioms(&mut *conn, kb_id).await?;
     let rules = compile_rules(&mut *conn, kb_id, &axioms).await?;
     let (edges, mut spans, mut meta) = timed_edges(&mut *conn, kb_id).await?;
@@ -2135,7 +2297,7 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
         // 只读 Y 的连接规则不要求 X 有属性；主类范围必须独立从实体读取。
         let entity_types: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT id, type_id FROM entities
-              WHERE kb_id = $1 AND merged_into IS NULL AND type_id IS NOT NULL",
+              WHERE kb_id = ? AND merged_into IS NULL AND type_id IS NOT NULL",
         )
         .bind(kb_id)
         .fetch_all(&mut *conn)
@@ -2454,7 +2616,7 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     })
 }
 
-pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
+pub async fn materialize(pool: &MySqlPool, kb_id: Uuid) -> AppResult<DeriveReport> {
     let Resolved {
         edges,
         spans,
@@ -2537,9 +2699,8 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
         // 展不完的组合数按规则写回：这个数字在表里常驻，而不只在「跑完那一刻」
         // 的提示里闪一下。取最后一轮的数——那一轮扫的是最全的池子
         let capped = capped_by_rule.get(&lr.rule.id).copied().unwrap_or(0);
-        sqlx::query("UPDATE attribute_rules SET capped_at_last_run = $2 WHERE id = $1")
-            .bind(lr.rule.id)
-            .bind(capped as i32)
+        sqlx::query("UPDATE attribute_rules SET capped_at_last_run = ? WHERE id = ?")
+            .bind(capped as i32).bind(lr.rule.id)
             .execute(pool)
             .await?;
         report.rule_capped += capped;
@@ -2549,7 +2710,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
     let live: Vec<LiveRow> = sqlx::query_as(
         "SELECT id, subject_id, predicate_id, object_id, object_value, valid_from, valid_to
            FROM derived_facts
-          WHERE kb_id = $1 AND invalidated_at IS NULL",
+          WHERE kb_id = ? AND invalidated_at IS NULL",
     )
     .bind(kb_id)
     .fetch_all(&mut *tx)
@@ -2583,8 +2744,8 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
     // 完全同构，记录轴上留下「我们曾据此推出，后来前提没了」，实体历史页面
     // 直接就能展示（0002 第 3 节）
     if !stale.is_empty() {
-        sqlx::query("UPDATE derived_facts SET invalidated_at = now() WHERE id = ANY($1)")
-            .bind(&stale)
+        sqlx::query("UPDATE derived_facts SET invalidated_at = now(6) WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(crate::json_array(&&stale))
             .execute(&mut *tx)
             .await?;
         report.invalidated = stale.len();
@@ -2621,7 +2782,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
                                         valid_from_precision, valid_to_precision,
                                         confidence, rule_id, attribute_rule_id,
                                         attribute_rule_version_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb_id)
@@ -2649,11 +2810,10 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
             continue;
         };
         let res = sqlx::query(
-            "UPDATE derived_facts SET attribute_rule_version_id = $2
-              WHERE id = $1 AND attribute_rule_version_id IS DISTINCT FROM $2",
+            "UPDATE derived_facts SET attribute_rule_version_id = ?
+              WHERE id = ? AND NOT (attribute_rule_version_id <=> ?)",
         )
-        .bind(id)
-        .bind(version)
+        .bind((version).clone()).bind(id).bind((version).clone())
         .execute(&mut *tx)
         .await?;
         report.redefined += res.rows_affected() as usize;
@@ -2668,10 +2828,10 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
     if !kept_ids.is_empty() {
         let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
             "SELECT derived_fact_id, premise_fact_id, premise_derived_id
-               FROM fact_derivations WHERE derived_fact_id = ANY($1)
+               FROM fact_derivations WHERE derived_fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
               ORDER BY derived_fact_id, seq",
         )
-        .bind(&kept_ids)
+        .bind(crate::json_array(&&kept_ids))
         .fetch_all(&mut *tx)
         .await?;
         for (d, f, dv) in rows {
@@ -2696,7 +2856,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
         reproved.push((*id, want));
     }
     for (id, want) in &reproved {
-        sqlx::query("DELETE FROM fact_derivations WHERE derived_fact_id = $1")
+        sqlx::query("DELETE FROM fact_derivations WHERE derived_fact_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -2704,7 +2864,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
             sqlx::query(
                 "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id,
                                                premise_derived_id, seq)
-                 VALUES ($1, $2, $3, $4)",
+                 VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(f)
@@ -2727,7 +2887,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
             sqlx::query(
                 "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id,
                                                premise_derived_id, seq)
-                 VALUES ($1, $2, $3, $4)",
+                 VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(derived_premise.is_none().then_some(*premise))
@@ -2751,20 +2911,31 @@ fn stamp(secs: i64) -> chrono::DateTime<chrono::Utc> {
 /// 分开查就要先按 kind 分组、再发两批查询，而一次 LEFT JOIN 两张表就够——
 /// 一个 id 只可能命中其中一张。
 pub async fn open_defects(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<OntologyDefect>> {
-    Ok(sqlx::query_as(
+    // OB 没有 array_agg ORDER BY / unnest WITH ORDINALITY：JSON_TABLE 按 FOR ORDINALITY
+    // 展开环上的 id，聚成 [{ord,label}] 再在 Rust 侧按 ord 还原顺序（同 axiom 违规的取法）
+    let rows: Vec<(
+        Uuid,
+        String,
+        serde_json::Value,
+        Option<String>,
+        Option<String>,
+        serde_json::Value,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
         "SELECT d.id, d.kind, d.detail,
                 COALESCE(st.label, sr.label) AS subject_label,
                 COALESCE(ot.label, orr.label) AS other_label,
                 COALESCE(
-                    (SELECT array_agg(t.label ORDER BY x.ord)
-                       FROM unnest(d.path) WITH ORDINALITY AS x(id, ord)
-                       JOIN entity_types t ON t.id = x.id),
-                    ARRAY[]::text[]
+                    (SELECT JSON_ARRAYAGG(JSON_OBJECT('ord', x.ord, 'label', t.label))
+                       FROM JSON_TABLE(d.path, '$[*]'
+                                COLUMNS (ord FOR ORDINALITY, id VARCHAR(36) PATH '$')) x
+                       JOIN entity_types t ON t.id = UUID_TO_BIN(x.id)),
+                    JSON_ARRAY()
                 ) AS path_labels,
                 d.detected_at
            FROM ontology_defects d
@@ -2772,15 +2943,34 @@ pub async fn open_defects(
            LEFT JOIN relation_types sr ON sr.id = d.subject
            LEFT JOIN entity_types   ot ON ot.id = d.other
            LEFT JOIN relation_types orr ON orr.id = d.other
-          WHERE d.kb_id = $1 AND d.status = 'open'
+          WHERE d.kb_id = ? AND d.status = 'open'
           ORDER BY d.detected_at DESC, d.id DESC
-          LIMIT $2 OFFSET $3",
+          LIMIT ? OFFSET ?",
     )
     .bind(kb_id)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
-    .await?)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, detail, subject_label, other_label, labels, detected_at)| {
+            let mut items = labels.as_array().cloned().unwrap_or_default();
+            items.sort_by_key(|v| v["ord"].as_i64().unwrap_or(i64::MAX));
+            OntologyDefect {
+                id,
+                kind,
+                detail,
+                subject_label,
+                other_label,
+                path_labels: items
+                    .iter()
+                    .filter_map(|v| v.get("label").and_then(|t| t.as_str()).map(String::from))
+                    .collect(),
+                detected_at,
+            }
+        })
+        .collect())
 }
 
 /// 人对一处本体缺陷表态。
@@ -2788,7 +2978,7 @@ pub async fn open_defects(
 /// 两个出路而不是三个：本体缺陷没有「数据错了」这一条——它压根没看数据。
 /// `fixed` 是「我去改了本体」，`accepted` 是「看过，不必改」。
 pub async fn decide_defect(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     defect_id: Uuid,
     resolution: &str,
@@ -2796,13 +2986,10 @@ pub async fn decide_defect(
 ) -> AppResult<()> {
     let res = sqlx::query(
         "UPDATE ontology_defects
-            SET status = 'resolved', resolution = $3, decided_by = $4, decided_at = now()
-          WHERE id = $2 AND kb_id = $1 AND status = 'open'",
+            SET status = 'resolved', resolution = ?, decided_by = ?, decided_at = now(6)
+          WHERE id = ? AND kb_id = ? AND status = 'open'",
     )
-    .bind(kb_id)
-    .bind(defect_id)
-    .bind(resolution)
-    .bind(actor)
+    .bind(resolution).bind(actor).bind(defect_id).bind(kb_id)
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
@@ -2815,13 +3002,13 @@ pub async fn decide_defect(
 ///
 /// 与来源同步同一个形状：一个间隔 + 一个上次时间。**从没推过的算到期**——
 /// 刚打开开关的库不该等一个周期才第一次推。
-pub async fn due_for_inference(pool: &PgPool) -> AppResult<Vec<Uuid>> {
+pub async fn due_for_inference(pool: &MySqlPool) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM knowledge_bases
           WHERE materialize_inferences
             AND (last_inference_at IS NULL
-                 OR last_inference_at < now()
-                    - make_interval(mins => inference_interval_minutes))",
+                 OR last_inference_at < now(6)
+                    - INTERVAL inference_interval_minutes MINUTE)",
     )
     .fetch_all(pool)
     .await?)
@@ -2832,7 +3019,7 @@ pub async fn due_for_inference(pool: &PgPool) -> AppResult<Vec<Uuid>> {
 /// 只跳过排着的就够（#1304）：处理器先 `mark_inference_ran` 再推，任务一开始跑这个库就
 /// 不再到期；还到期的只有任务排着、`last_inference_at` 还没动的那段，而那段正是这里挡住的。
 /// 一个库排不进去不拦着别的库
-pub async fn queue_due_inferences(pool: &PgPool) -> AppResult<()> {
+pub async fn queue_due_inferences(pool: &MySqlPool) -> AppResult<()> {
     for kb_id in due_for_inference(pool).await? {
         if let Err(e) = crate::jobs::enqueue_unless_queued(
             pool,
@@ -2851,8 +3038,8 @@ pub async fn queue_due_inferences(pool: &PgPool) -> AppResult<()> {
 ///
 /// **推完就记，哪怕什么都没变**：这一列答的是「上次看过没有」，不是「上次改过
 /// 没有」。不记的话没变化的库会每分钟被扫起来重算一遍。
-pub async fn mark_inference_ran(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE knowledge_bases SET last_inference_at = now() WHERE id = $1")
+pub async fn mark_inference_ran(pool: &MySqlPool, kb_id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE knowledge_bases SET last_inference_at = now(6) WHERE id = ?")
         .bind(kb_id)
         .execute(pool)
         .await?;
@@ -2868,7 +3055,7 @@ pub async fn mark_inference_ran(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
 ///
 /// 派生已失效或不存在时回 None——不是错误，界面据此收起。
 pub async fn proof(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     derived_id: Uuid,
 ) -> AppResult<Option<utopia_core::models::Proof>> {
@@ -2884,7 +3071,7 @@ pub async fn proof(
 /// 深度上限与推理是同一条 `MAX_DEPTH`：链最长这么长，证明也就最深这么深。
 /// 到底了就停在那一步上——它自己的三元组还是列出来的，只是不再往下问。
 fn premise_steps<'a>(
-    pool: &'a PgPool,
+    pool: &'a MySqlPool,
     kb_id: Uuid,
     derived_id: Uuid,
     depth: usize,
@@ -2898,7 +3085,7 @@ fn premise_steps<'a>(
     Box::pin(async move {
         let rows: Vec<(i32, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
             "SELECT seq, premise_fact_id, premise_derived_id
-               FROM fact_derivations WHERE derived_fact_id = $1 ORDER BY seq",
+               FROM fact_derivations WHERE derived_fact_id = ? ORDER BY seq",
         )
         .bind(derived_id)
         .fetch_all(pool)
@@ -2939,7 +3126,7 @@ fn premise_steps<'a>(
 /// 关心的是「这一句成不成立」，而不是它从哪张表来；`derived` 那一格答的是
 /// 后者，也是「还能不能再往下点一层」的依据。
 async fn derived_step(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
 ) -> AppResult<Option<utopia_core::models::ProofStep>> {
     #[allow(clippy::type_complexity)]
@@ -2959,8 +3146,8 @@ async fn derived_step(
         "SELECT d.id, d.subject_id, s.canonical_name,
                 d.predicate_id, r.label, d.object_id,
                 COALESCE(o.canonical_name, ct.label,
-                         d.object_value ->> 'class',
-                         d.object_value #>> '{value}'),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)),
                 d.valid_from, d.valid_to, d.confidence,
                 d.invalidated_at IS NOT NULL
            FROM derived_facts d
@@ -2969,7 +3156,7 @@ async fn derived_step(
            LEFT JOIN entities o ON o.id = d.object_id
            LEFT JOIN attribute_rules ar ON ar.id = d.attribute_rule_id
            LEFT JOIN entity_types ct ON ct.id = ar.conclude_type_id
-          WHERE d.id = $1",
+          WHERE d.id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -3013,7 +3200,7 @@ async fn derived_step(
 /// 落了地的派生（`fact_derivations`）与没落地的（`axiom_violations.path`）都从这里
 /// 走——前提是同一种东西，证明链没有理由长两个样
 async fn steps_for(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     premises: &[Uuid],
 ) -> AppResult<Vec<utopia_core::models::ProofStep>> {
@@ -3036,14 +3223,15 @@ async fn steps_for(
                 f.predicate_id, r.label, f.object_id, o.canonical_name,
                 f.valid_from, f.valid_to, f.confidence,
                 f.invalidated_at IS NOT NULL
-           FROM unnest($1::uuid[]) WITH ORDINALITY AS x(id, ord)
+           FROM (SELECT UUID_TO_BIN(_j.v) AS id, _j.ord
+                   FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (ord FOR ORDINALITY, v VARCHAR(36) PATH '$')) _j) x
            JOIN facts f ON f.id = x.id
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN relation_types r ON r.id = f.predicate_id
            LEFT JOIN entities o ON o.id = f.object_id
           ORDER BY x.ord",
     )
-    .bind(premises)
+    .bind(crate::json_array(premises))
     .fetch_all(pool)
     .await?;
     let mut steps = Vec::with_capacity(rows.len());
@@ -3095,53 +3283,54 @@ async fn steps_for(
 ///
 /// 写路径不走这里（`decide_violation` 等）。
 pub async fn blocked_for_entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<utopia_core::models::BlockedDerivation>> {
-    let violation_open = crate::record_axis::violation_open_at("v", as_of.map(|_| 3));
+    let violation_open = crate::record_axis::violation_open_at("v", as_of);
     Ok(sqlx::query_as(&format!(
         "SELECT v.id AS violation_id,
-                (v.detail->>'subject_id')::uuid AS subject_id,
-                COALESCE(v.detail->>'subject', '?') AS subject,
-                (v.detail->>'object_id')::uuid AS object_id,
-                COALESCE(v.detail->>'object', '?') AS object,
-                COALESCE(v.detail->>'predicate', '?') AS predicate,
-                COALESCE(v.detail->>'rule', '?') AS rule,
-                COALESCE(v.detail->>'via_label', '?') AS via_label,
-                (v.detail->>'valid_from')::timestamptz AS valid_from,
-                (v.detail->>'valid_to')::timestamptz AS valid_to,
+                UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS subject_id,
+                COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?') AS subject,
+                UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object_id,
+                COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?') AS object,
+                COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?') AS predicate,
+                COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.rule')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?') AS rule,
+                COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.via_label')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?') AS via_label,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_from')) AS DATETIME(6)) AS valid_from,
+                CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.valid_to')) AS DATETIME(6)) AS valid_to,
                 v.left_fact AS against_fact,
-                s.canonical_name || ' · '
-                  || COALESCE(r.label, fact_surface_predicate(f.id), '?') || ' · '
-                  || COALESCE(o.canonical_name, '?') AS against_text,
+                CONCAT(s.canonical_name, ' · ',
+                       COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs), '?'), ' · ',
+                       COALESCE(o.canonical_name, '?')) AS against_text,
                 v.path AS premises
            FROM axiom_violations v
            JOIN facts f ON f.id = v.left_fact
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN relation_types r ON r.id = f.predicate_id
            LEFT JOIN entities o ON o.id = f.object_id
-          WHERE v.kb_id = $1 AND v.kind = 'derived_contradiction' AND {violation_open}
-            AND (v.detail->>'subject_id' = $2::text OR v.detail->>'object_id' = $2::text)
+          WHERE v.kb_id = ? AND v.kind = 'derived_contradiction' AND {violation_open}
+            AND (UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.subject_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = ?
+                 OR UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.object_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = ?)
           ORDER BY v.detected_at DESC",
     ))
     .bind(kb_id)
     .bind(entity_id)
-    .bind(as_of)
+    .bind(entity_id)
     .fetch_all(pool)
     .await?)
 }
 
 /// 没落地的派生的证明链：它的前提就在违规的 `path` 里。找不到那条违规时 `None`
 pub async fn blocked_proof(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     violation_id: Uuid,
 ) -> AppResult<Option<Vec<utopia_core::models::ProofStep>>> {
-    let path: Option<(Vec<Uuid>,)> = sqlx::query_as(
+    let path: Option<(sqlx::types::Json<Vec<Uuid>>,)> = sqlx::query_as(
         "SELECT path FROM axiom_violations
-          WHERE id = $1 AND kb_id = $2 AND kind = 'derived_contradiction'",
+          WHERE id = ? AND kb_id = ? AND kind = 'derived_contradiction'",
     )
     .bind(violation_id)
     .bind(kb_id)
@@ -3149,14 +3338,14 @@ pub async fn blocked_proof(
     .await?;
     match path {
         None => Ok(None),
-        Some((p,)) => Ok(Some(steps_for(pool, kb_id, &p).await?)),
+        Some((p,)) => Ok(Some(steps_for(pool, kb_id, &p.0).await?)),
     }
 }
 
 /// 按 id 取一条派生（失效的也取：证明要能回看）。
 /// 公理名字取声明它的谓词，不取结论谓词；撤销的公理也仍要能解释历史事实。
 async fn derived_one(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     derived_id: Uuid,
 ) -> AppResult<Option<DerivedFactView>> {
@@ -3166,29 +3355,30 @@ async fn derived_one(
                 d.subject_id, s.canonical_name AS subject,
                 d.object_id,
                 COALESCE(o.canonical_name, ct.label,
-                         d.object_value ->> 'class',
-                         d.object_value #>> '{value}',
-                         d.object_value #>> '{}') AS object,
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object,
                 r.label AS predicate,
                 COALESCE(ru.kind, 'business') AS rule,
-                COALESCE(ar.name, ru.kind || ' of ' || rp.key) AS rule_name,
+                COALESCE(ar.name, CONCAT(ru.kind, ' of ', rp.key)) AS rule_name,
                 v.seq AS rule_version, v.definition AS rule_definition,
                 d.valid_from, d.valid_to, d.confidence, d.derived_at,
+                -- OB 的 JSON_ARRAYAGG 不支持 ORDER BY：先按 seq 排好再聚
                 COALESCE(
-                    (SELECT array_agg(
-                                ps.canonical_name || ' · '
-                                || COALESCE(pr.label, '?') || ' · '
-                                || COALESCE(po.canonical_name,
-                                            fd.object_value #>> '{value}',
-                                            fd.object_value #>> '{class}',
-                                            '?')
-                                ORDER BY fd.seq)
-                       FROM derivation_premises fd
-                       JOIN entities ps    ON ps.id = fd.subject_id
-                       LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
-                       LEFT JOIN entities po ON po.id = fd.object_id
-                      WHERE fd.derived_fact_id = d.id),
-                    ARRAY[]::text[]
+                    (SELECT JSON_ARRAYAGG(p.txt) FROM
+                        (SELECT CONCAT(ps.canonical_name, ' · ',
+                                       COALESCE(pr.label, '?'), ' · ',
+                                       COALESCE(po.canonical_name,
+                                                (CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                                (CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                                '?')) AS txt
+                           FROM derivation_premises fd
+                           JOIN entities ps    ON ps.id = fd.subject_id
+                           LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
+                           LEFT JOIN entities po ON po.id = fd.object_id
+                          WHERE fd.derived_fact_id = d.id
+                          ORDER BY fd.seq) p),
+                    CAST('[]' AS JSON)
                 ) AS premises
            FROM derived_facts d
            JOIN entities s ON s.id = d.subject_id
@@ -3200,7 +3390,7 @@ async fn derived_one(
            LEFT JOIN attribute_rules ar ON ar.id = d.attribute_rule_id
            LEFT JOIN attribute_rule_versions v ON v.id = d.attribute_rule_version_id
            LEFT JOIN entity_types ct ON ct.id = ar.conclude_type_id
-          WHERE d.kb_id = $1 AND d.id = $2",
+          WHERE d.kb_id = ? AND d.id = ?",
     )
     .bind(kb_id)
     .bind(derived_id)
@@ -3213,7 +3403,7 @@ async fn derived_one(
 /// **证明一起取回来**：这一档存在的理由就是「这条边不是谁说的，是这么推出来的」，
 /// 而不给出前提的话它跟一条普通的边看不出区别——那正是用户担心的污染。
 pub async fn derived_for_entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     at: Option<chrono::DateTime<chrono::Utc>>,
@@ -3235,29 +3425,30 @@ pub async fn derived_for_entity(
                 d.object_id,
                 COALESCE(o.canonical_name,
                          ct.label,
-                         d.object_value ->> 'class',
-                         d.object_value #>> '{{value}}',
-                         d.object_value #>> '{{}}') AS object,
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS object,
                 r.label AS predicate,
                 COALESCE(ru.kind, 'business') AS rule,
-                COALESCE(ar.name, ru.kind || ' of ' || rp.key) AS rule_name,
+                COALESCE(ar.name, CONCAT(ru.kind, ' of ', rp.key)) AS rule_name,
                 v.seq AS rule_version, v.definition AS rule_definition,
                 d.valid_from, d.valid_to, d.confidence, d.derived_at,
+                -- OB 的 JSON_ARRAYAGG 不支持 ORDER BY：先按 seq 排好再聚
                 COALESCE(
-                    (SELECT array_agg(
-                                ps.canonical_name || ' · '
-                                || COALESCE(pr.label, '?') || ' · '
-                                || COALESCE(po.canonical_name,
-                                            fd.object_value #>> '{{value}}',
-                                            fd.object_value #>> '{{class}}',
-                                            '?')
-                                ORDER BY fd.seq)
-                       FROM derivation_premises fd
-                       JOIN entities ps    ON ps.id = fd.subject_id
-                       LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
-                       LEFT JOIN entities po ON po.id = fd.object_id
-                      WHERE fd.derived_fact_id = d.id),
-                    ARRAY[]::text[]
+                    (SELECT JSON_ARRAYAGG(p.txt) FROM
+                        (SELECT CONCAT(ps.canonical_name, ' · ',
+                                       COALESCE(pr.label, '?'), ' · ',
+                                       COALESCE(po.canonical_name,
+                                                (CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                                (CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                                '?')) AS txt
+                           FROM derivation_premises fd
+                           JOIN entities ps    ON ps.id = fd.subject_id
+                           LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
+                           LEFT JOIN entities po ON po.id = fd.object_id
+                          WHERE fd.derived_fact_id = d.id
+                          ORDER BY fd.seq) p),
+                    CAST('[]' AS JSON)
                 ) AS premises
            FROM derived_facts d
            JOIN entities s ON s.id = d.subject_id
@@ -3269,17 +3460,17 @@ pub async fn derived_for_entity(
            LEFT JOIN attribute_rules ar ON ar.id = d.attribute_rule_id
            LEFT JOIN attribute_rule_versions v ON v.id = d.attribute_rule_version_id
            LEFT JOIN entity_types ct ON ct.id = ar.conclude_type_id
-          WHERE d.kb_id = $1 AND {derived_held}
-            AND (d.subject_id = $2 OR d.object_id = $2)
+          WHERE d.kb_id = ? AND {derived_held}
+            AND (d.subject_id = ? OR d.object_id = ?)
             AND {derived_hold}
           ORDER BY d.derived_at DESC",
-        derived_hold = crate::world_axis::derived_hold_at("d", 3),
-        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 4)),
+        derived_hold = crate::world_axis::derived_hold_at("d", at),
+        derived_held = crate::record_axis::derived_held_at("d", as_of),
     ))
+    // 轴函数把时间直接拼进 SQL，不占参数位
     .bind(kb_id)
     .bind(entity_id)
-    .bind(at)
-    .bind(as_of)
+    .bind(entity_id)
     .fetch_all(pool)
     .await?)
 }

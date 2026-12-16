@@ -12,7 +12,7 @@
 //! 读者是传文档的人；这边答「这一轮看见了多大的东西、覆盖了多少」，读者是
 //! 管数据源的人，动作是给列加注释或者再跑一轮。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::ExplorationRun;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -40,9 +40,9 @@ pub mod drop_reason {
 
 /// 开一轮。**先开行再干活**，跑挂了那一轮也有账可查——
 /// 失败与「跑了但什么都没提」在页面上从前都是「没有新提议」。
-pub async fn start(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
+pub async fn start(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO mapping_exploration_runs (id, kb_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO mapping_exploration_runs (id, kb_id, dropped, sources, tables_covered) VALUES (?, ?, CAST('{}' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON))")
         .bind(id)
         .bind(kb_id)
         .execute(pool)
@@ -53,7 +53,7 @@ pub async fn start(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
 /// 读完 schema、还没问模型时先记下规模。**问模型可能要一分钟**，
 /// 这期间页面上该看得见「正在扫的是多大的东西」。
 pub async fn scanned(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     sources: &[String],
     tables: i32,
@@ -63,16 +63,11 @@ pub async fn scanned(
 ) -> AppResult<()> {
     sqlx::query(
         "UPDATE mapping_exploration_runs
-            SET sources = $2, tables_scanned = $3, columns_scanned = $4,
-                schema_truncated = $5, cap = $6
-          WHERE id = $1",
+            SET sources = ?, tables_scanned = ?, columns_scanned = ?,
+                schema_truncated = ?, cap = ?
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(sources)
-    .bind(tables)
-    .bind(columns)
-    .bind(truncated)
-    .bind(cap)
+    .bind(crate::json_array(sources)).bind(tables).bind(columns).bind(truncated).bind(cap).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -83,7 +78,7 @@ pub async fn scanned(
 /// 「十二条源名对不上」要配上「模型说的是 tpch，挂的是 tpch-2026-09-08」
 /// 才知道该改什么。
 pub async fn finish(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     returned: i32,
     accepted: i32,
@@ -92,15 +87,11 @@ pub async fn finish(
 ) -> AppResult<()> {
     sqlx::query(
         "UPDATE mapping_exploration_runs
-            SET finished_at = now(), returned = $2, accepted = $3,
-                dropped = $4, tables_covered = $5
-          WHERE id = $1",
+            SET finished_at = now(6), returned = ?, accepted = ?,
+                dropped = ?, tables_covered = ?
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(returned)
-    .bind(accepted)
-    .bind(dropped)
-    .bind(tables_covered)
+    .bind(returned).bind(accepted).bind(dropped).bind(crate::json_array(tables_covered)).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -108,27 +99,26 @@ pub async fn finish(
 
 /// 这一轮挂了。记下来就收摊——**报错路径上的失败不该淹掉它要报的那件事**，
 /// 调用方一律 `let _ =`（与 `extraction_drops` 同一约定）。
-pub async fn fail(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
+pub async fn fail(pool: &MySqlPool, id: Uuid, error: &str) -> AppResult<()> {
     sqlx::query(
         "UPDATE mapping_exploration_runs
-            SET finished_at = now(), error = left($2, 500) WHERE id = $1",
+            SET finished_at = now(6), error = left(?, 500) WHERE id = ?",
     )
-    .bind(id)
-    .bind(error)
+    .bind(error).bind(id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
 /// 最近几轮，新的在前。数据映射页读它。
-pub async fn recent(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<ExplorationRun>> {
+pub async fn recent(pool: &MySqlPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<ExplorationRun>> {
     Ok(sqlx::query_as(
         "SELECT id, started_at, finished_at, sources, tables_scanned, columns_scanned,
                 schema_truncated, cap, returned, accepted, dropped, tables_covered, error
            FROM mapping_exploration_runs
-          WHERE kb_id = $1
+          WHERE kb_id = ?
           ORDER BY started_at DESC
-          LIMIT $2",
+          LIMIT ?",
     )
     .bind(kb_id)
     .bind(limit)

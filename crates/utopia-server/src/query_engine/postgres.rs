@@ -172,6 +172,18 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
+    /// 对着真服务器跑的那一档：没有 `UTOPIA_TEST_POSTGRES_URL` 就跳过。
+    ///
+    /// 这个引擎连的是**外部**数据源，而测试库现在是 OceanBase（MySQL 协议）——
+    /// 拿它当 PG 连，握手直接被拒（`unexpected response from SSLRequest`）。
+    /// 与 `mysql.rs` / `trino.rs` / `clickhouse.rs` 同一条约定：外部引擎的测试
+    /// 只在给了那台服务器时才跑。
+    fn live_url() -> Option<String> {
+        std::env::var("UTOPIA_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+    }
+
     /// 每个测试自己的 schema，名字带随机后缀：并行跑不撞，也不碰库里已有的表。
     /// 测完 `DROP SCHEMA ... CASCADE`
     struct Fx {
@@ -182,7 +194,7 @@ mod tests {
 
     impl Fx {
         async fn new(schemas: usize) -> Option<Self> {
-            let url = utopia_store::test_db::url()?;
+            let url = live_url()?;
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(&url)

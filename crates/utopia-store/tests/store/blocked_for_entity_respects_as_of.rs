@@ -13,7 +13,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -25,7 +25,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, user, person_type, works_at) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -43,17 +43,17 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     let still_open_violation = Uuid::now_v7();
     let resolved_violation = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'as-of-blocked-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'as-of-blocked-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'as-of-blocked-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'as-of-blocked-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'as-of-blocked-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'as-of-blocked-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -61,7 +61,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Blocked Tester', 'x')",
+         VALUES (?, ?, ?, 'Blocked Tester', 'x')",
     )
     .bind(user)
     .bind(org)
@@ -69,7 +69,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
     )
     .bind(person_type)
     .bind(kb)
@@ -77,8 +77,8 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     .await?;
     for (id, name) in [(mira, "Mira"), (acme, "Acme")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, canonical_name, created_at, attrs)
+             VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -88,14 +88,14 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'works_at', 'works at')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'works_at', 'works at')",
     )
     .bind(works_at)
     .bind(kb)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'ceo_of', 'ceo of')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'ceo_of', 'ceo of')",
     )
     .bind(ceo_of)
     .bind(kb)
@@ -104,7 +104,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     // Mira 上的断言事实：被两条违规拿来当 left_fact
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(works_at_fact)
     .bind(kb)
@@ -116,7 +116,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     // 派生事实：被两条违规拿来当 right_fact（得是事实才能填 FK）
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(ceo_fact_a)
     .bind(kb)
@@ -127,7 +127,7 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(ceo_fact_b)
     .bind(kb)
@@ -139,11 +139,11 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     // 「现在还开着」：3 月检测至今未裁
     sqlx::query(
         "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, status,
-                                      detail, detected_at)
-         VALUES ($1, $2, 'derived_contradiction', $3, $4, 'open',
-                 jsonb_build_object('subject_id', $5::text, 'object_id', $6::text,
+                                      detail, detected_at, path)
+         VALUES (?, ?, 'derived_contradiction', ?, ?, 'open',
+                 JSON_OBJECT('subject_id', BIN_TO_UUID(?), 'object_id', BIN_TO_UUID(?),
                                     'predicate', 'works at'),
-                 $7)",
+                 ?, CAST('[]' AS JSON))",
     )
     .bind(still_open_violation)
     .bind(kb)
@@ -158,21 +158,14 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, status,
                                       resolution, decided_at,
-                                      detail, detected_at)
-         VALUES ($1, $2, 'derived_contradiction', $3, $4, 'resolved',
-                 'fact_retracted', $7,
-                 jsonb_build_object('subject_id', $5::text, 'object_id', $6::text,
+                                      detail, detected_at, path)
+         VALUES (?, ?, 'derived_contradiction', ?, ?, 'resolved',
+                 'fact_retracted', ?,
+                 JSON_OBJECT('subject_id', BIN_TO_UUID(?), 'object_id', BIN_TO_UUID(?),
                                     'predicate', 'works at'),
-                 $8)",
+                 ?, CAST('[]' AS JSON))",
     )
-    .bind(resolved_violation)
-    .bind(kb)
-    .bind(works_at_fact)
-    .bind(ceo_fact_b)
-    .bind(mira)
-    .bind(acme)
-    .bind(t("2026-04-15T00:00:00Z"))
-    .bind(t("2026-03-20T00:00:00Z"))
+    .bind(resolved_violation).bind(kb).bind(works_at_fact).bind(ceo_fact_b).bind(t("2026-04-15T00:00:00Z")).bind(mira).bind(acme).bind(t("2026-03-20T00:00:00Z"))
     .execute(&pool)
     .await?;
 
@@ -218,11 +211,11 @@ async fn blocked_for_entity_respects_as_of() -> anyhow::Result<()> {
         "5 月：resolved 已裁、still_open 还在"
     );
 
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

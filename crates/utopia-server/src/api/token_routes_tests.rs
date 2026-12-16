@@ -73,8 +73,8 @@ async fn issue_route_validates_expiration_before_writing_tokens_or_success_audit
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let org_id = Uuid::now_v7();
     let user_id = Uuid::now_v7();
     let directory = tempfile::tempdir()?;
@@ -90,13 +90,13 @@ async fn issue_route_validates_expiration_before_writing_tokens_or_success_audit
     let app = crate::api::router(state, &config);
 
     let result = async {
-        sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'token-expiry-test')")
+        sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'token-expiry-test')")
             .bind(org_id)
             .execute(&pool)
             .await?;
         sqlx::query(
             "INSERT INTO users (id, org_id, email, password_hash, display_name)
-             VALUES ($1, $2, $3, 'unused', 'Token Expiry Test')",
+             VALUES (?, ?, ?, 'unused', 'Token Expiry Test')",
         )
         .bind(user_id)
         .bind(org_id)
@@ -165,12 +165,12 @@ async fn issue_route_validates_expiration_before_writing_tokens_or_success_audit
             }
 
             let token_count: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM personal_tokens WHERE user_id = $1")
+                sqlx::query_scalar("SELECT count(*) FROM personal_tokens WHERE user_id = ?")
                     .bind(user_id)
                     .fetch_one(&pool)
                     .await?;
             let audit_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM audit_events WHERE actor_id = $1 AND action = 'token.issued'",
+                "SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'token.issued'",
             )
             .bind(user_id)
             .fetch_one(&pool)
@@ -189,7 +189,7 @@ async fn issue_route_validates_expiration_before_writing_tokens_or_success_audit
     .await;
 
     // 审计只追加，保留在专用测试库中；随机用户 ID 隔离每次运行的计数。
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org_id)
         .execute(&pool)
         .await?;

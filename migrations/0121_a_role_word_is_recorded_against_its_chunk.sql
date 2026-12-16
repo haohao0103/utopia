@@ -20,106 +20,115 @@
 -- `chunk_id` 是一条新的出处边（0048）：触发器同时查块与事实同库，导出体检扫它。
 
 -- §0 前置检查：活着的事实有角色词却没有证据 → 中止
-DO $$
-DECLARE
-    orphans bigint;
-BEGIN
-    SELECT COUNT(DISTINCT q.fact_id) INTO orphans
-      FROM public.statement_qualifiers q
-      JOIN public.facts f ON f.id = q.fact_id
-     WHERE f.invalidated_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM public.fact_evidence e WHERE e.fact_id = q.fact_id);
-    IF orphans > 0 THEN
-        RAISE EXCEPTION 'live facts with role words and no evidence (x%) — repair the ledger before role words can move onto chunks', orphans;
-    END IF;
-END;
-$$;
+-- [OB-TODO] DO $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     orphans bigint;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT COUNT(DISTINCT q.fact_id) INTO orphans
+-- [OB-TODO]       FROM public.statement_qualifiers q
+-- [OB-TODO]       JOIN public.facts f ON f.id = q.fact_id
+-- [OB-TODO]      WHERE f.invalidated_at IS NULL
+-- [OB-TODO]        AND NOT EXISTS (SELECT 1 FROM public.fact_evidence e WHERE e.fact_id = q.fact_id);
+-- [OB-TODO]     IF orphans > 0 THEN
+-- [OB-TODO]         RAISE EXCEPTION 'live facts with role words and no evidence (x%) — repair the ledger before role words can move onto chunks', orphans;
+-- [OB-TODO]     END IF;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-DROP TRIGGER statement_qualifiers_same_kb ON public.statement_qualifiers;
+-- [OB] 去掉：DROP TRIGGER statement_qualifiers_same_kb ON public.statement_qualifiers
 
-ALTER TABLE public.statement_qualifiers
-    ADD COLUMN chunk_id uuid,
-    DROP CONSTRAINT statement_qualifiers_pkey;
+ALTER TABLE statement_qualifiers ADD COLUMN chunk_id BINARY(16) ;
 
-INSERT INTO public.statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+ALTER TABLE statement_qualifiers DROP FOREIGN KEY statement_qualifiers_fact_id_fkey;
+
+ALTER TABLE statement_qualifiers DROP FOREIGN KEY statement_qualifiers_entity_id_fkey;
+
+ALTER TABLE statement_qualifiers DROP PRIMARY KEY;
+
+ALTER TABLE statement_qualifiers ADD CONSTRAINT statement_qualifiers_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE;
+
+ALTER TABLE statement_qualifiers ADD CONSTRAINT statement_qualifiers_entity_id_fkey FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE;
+
+INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
 SELECT q.fact_id, q.role, q.value, q.entity_id, e.chunk_id
-  FROM public.statement_qualifiers q
-  JOIN public.facts f ON f.id = q.fact_id AND f.layer = 'open'
-  JOIN public.fact_evidence e ON e.fact_id = q.fact_id
+  FROM statement_qualifiers q
+  JOIN facts f ON f.id = q.fact_id AND f.layer = 'open'
+  JOIN fact_evidence e ON e.fact_id = q.fact_id
  WHERE q.chunk_id IS NULL;
 
 -- 两条来源陈述在同一块上说了同一个值时只留一行
-INSERT INTO public.statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
 SELECT DISTINCT q.fact_id, q.role, q.value, q.entity_id, s.chunk_id
-  FROM public.statement_qualifiers q
-  JOIN (SELECT fact_id, statement_id FROM public.typed_fact_sources
+  FROM statement_qualifiers q
+  JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
         UNION
-        SELECT fact_id, statement_id FROM public.implied_fact_sources
+        SELECT fact_id, statement_id FROM implied_fact_sources
          WHERE statement_id IS NOT NULL) src ON src.fact_id = q.fact_id
-  JOIN public.statement_qualifiers s
+  JOIN statement_qualifiers s
     ON s.fact_id = src.statement_id AND s.role = q.role AND s.chunk_id IS NOT NULL
-   AND s.value IS NOT DISTINCT FROM q.value AND s.entity_id IS NOT DISTINCT FROM q.entity_id
-  JOIN public.fact_evidence e ON e.fact_id = q.fact_id AND e.chunk_id = s.chunk_id
+   AND (s.value <=> q.value) AND (s.entity_id <=> q.entity_id)
+  JOIN fact_evidence e ON e.fact_id = q.fact_id AND e.chunk_id = s.chunk_id
  WHERE q.chunk_id IS NULL;
 
-INSERT INTO public.statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
 SELECT q.fact_id, q.role, q.value, q.entity_id, e.chunk_id
-  FROM public.statement_qualifiers q
-  JOIN public.fact_evidence e ON e.fact_id = q.fact_id
+  FROM statement_qualifiers q
+  JOIN fact_evidence e ON e.fact_id = q.fact_id
  WHERE q.chunk_id IS NULL
-   AND NOT EXISTS (SELECT 1 FROM public.statement_qualifiers n
+   AND NOT EXISTS (SELECT 1 FROM statement_qualifiers n
                     WHERE n.fact_id = q.fact_id AND n.role = q.role AND n.chunk_id IS NOT NULL);
 
-DO $$
-DECLARE
-    dropped bigint;
-BEGIN
-    DELETE FROM public.statement_qualifiers q
-     WHERE q.chunk_id IS NULL
-       AND NOT EXISTS (SELECT 1 FROM public.fact_evidence e WHERE e.fact_id = q.fact_id);
-    GET DIAGNOSTICS dropped = ROW_COUNT;
-    RAISE NOTICE 'dropped % role words on facts with no evidence', dropped;
-END;
-$$;
+-- [OB-TODO] DO $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     dropped bigint;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     DELETE FROM public.statement_qualifiers q
+-- [OB-TODO]      WHERE q.chunk_id IS NULL
+-- [OB-TODO]        AND NOT EXISTS (SELECT 1 FROM public.fact_evidence e WHERE e.fact_id = q.fact_id);
+-- [OB-TODO]     GET DIAGNOSTICS dropped = ROW_COUNT;
+-- [OB-TODO]     RAISE NOTICE 'dropped % role words on facts with no evidence', dropped;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-DELETE FROM public.statement_qualifiers WHERE chunk_id IS NULL;
+DELETE FROM statement_qualifiers WHERE chunk_id IS NULL;
 
-ALTER TABLE public.statement_qualifiers
-    ALTER COLUMN chunk_id SET NOT NULL,
-    ADD CONSTRAINT statement_qualifiers_chunk_id_fkey
-        FOREIGN KEY (chunk_id) REFERENCES public.chunks(id) ON DELETE CASCADE,
-    ADD PRIMARY KEY (fact_id, role, chunk_id);
+ALTER TABLE statement_qualifiers MODIFY COLUMN chunk_id BINARY(16) NOT NULL;
+
+ALTER TABLE statement_qualifiers ADD CONSTRAINT statement_qualifiers_chunk_id_fkey
+        FOREIGN KEY (chunk_id) REFERENCES chunks(id) ON DELETE CASCADE;
+
+ALTER TABLE statement_qualifiers ADD CONSTRAINT statement_qualifiers_pkey1 PRIMARY KEY (fact_id, role, chunk_id);
 
 -- 删块时级联要按块找
-CREATE INDEX statement_qualifiers_chunk_fk_idx ON public.statement_qualifiers (chunk_id);
+CREATE INDEX statement_qualifiers_chunk_fk_idx ON statement_qualifiers (chunk_id);
 
 -- 实体值与块都必须与所属事实同库
-CREATE OR REPLACE FUNCTION public.squalifier_stays_inside_its_facts_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    fact_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
-    IF fact_kb IS NULL THEN
-        RETURN NEW;
-    END IF;
-    SELECT kb_id INTO ref_kb FROM public.chunks WHERE id = NEW.chunk_id;
-    IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-        RAISE EXCEPTION 'statement qualifier chunk % cannot live outside the fact''s knowledge base',
-            NEW.chunk_id;
-    END IF;
-    IF NEW.entity_id IS NOT NULL THEN
-        SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
-        IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-            RAISE EXCEPTION 'statement qualifier entity % cannot live outside the fact''s knowledge base',
-                NEW.entity_id;
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE OR REPLACE FUNCTION public.squalifier_stays_inside_its_facts_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     fact_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
+-- [OB-TODO]     IF fact_kb IS NULL THEN
+-- [OB-TODO]         RETURN NEW;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.chunks WHERE id = NEW.chunk_id;
+-- [OB-TODO]     IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'statement qualifier chunk % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]             NEW.chunk_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     IF NEW.entity_id IS NOT NULL THEN
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
+-- [OB-TODO]         IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]             RAISE EXCEPTION 'statement qualifier entity % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]                 NEW.entity_id;
+-- [OB-TODO]         END IF;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER statement_qualifiers_same_kb
-    BEFORE INSERT OR UPDATE OF fact_id, entity_id, chunk_id ON public.statement_qualifiers
-    FOR EACH ROW EXECUTE FUNCTION public.squalifier_stays_inside_its_facts_kb();
+-- [OB-TODO] CREATE TRIGGER statement_qualifiers_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF fact_id, entity_id, chunk_id ON public.statement_qualifiers
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.squalifier_stays_inside_its_facts_kb()

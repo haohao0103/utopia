@@ -9,12 +9,12 @@ async fn a_build_finishes_with_only_one_connection_available() -> anyhow::Result
     };
     // Two is the application's supported minimum. The timeout only bounds a
     // broken nested acquire; no assertion depends on index-building latency.
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = utopia_store::test_db::options()
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(2))
         .connect(&url)
         .await?;
-    utopia_store::db::migrate(&pool).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     for (target, dims) in [(Target::Chunks, 17), (Target::EntityProfiles, 18)] {
         vector_index::drop(&pool, target, dims).await?;
         // Stand in for another request holding one connection. This makes the

@@ -14,7 +14,7 @@
 //! 除非引入时钟或者成功信号。漏报比行数贵得多，所以宁可多写行，
 //! 靠 [`purge_older_than`] 收尾。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::{Role, User};
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -86,12 +86,12 @@ pub struct NewAlert<'a> {
 }
 
 /// 记一次故障。就是一条 INSERT，没有冲突处理，没有回读。
-pub async fn raise(pool: &PgPool, a: NewAlert<'_>) -> AppResult<Uuid> {
+pub async fn raise(pool: &MySqlPool, a: NewAlert<'_>) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO alerts
              (id, kb_id, severity, kind, min_role, subject_type, subject_id, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(a.kb_id)
@@ -110,8 +110,8 @@ pub async fn raise(pool: &PgPool, a: NewAlert<'_>) -> AppResult<Uuid> {
 /// 一天写 24 行；不清理这张表会长成第二个日志文件。
 ///
 /// 一并删掉已读记录（外键 CASCADE）。
-pub async fn purge_older_than(pool: &PgPool, days: i32) -> AppResult<u64> {
-    let n = sqlx::query("DELETE FROM alerts WHERE created_at < now() - make_interval(days => $1)")
+pub async fn purge_older_than(pool: &MySqlPool, days: i32) -> AppResult<u64> {
+    let n = sqlx::query("DELETE FROM alerts WHERE created_at < now(6) - INTERVAL ? DAY")
         .bind(days)
         .execute(pool)
         .await?;
@@ -121,14 +121,16 @@ pub async fn purge_older_than(pool: &PgPool, days: i32) -> AppResult<u64> {
 /// 可见性谓词，**只写这一份**。列表、未读数、全部已读各查各的，
 /// 但"谁能看见什么"是同一条规则；抄三遍迟早会漂。
 ///
-/// `$1` = user_id、`$2` = is_admin、`$3` = 可见 kb 数组、`$4` = 对应角色的秩。
+/// 绑定顺序：`is_admin`、可见 kb 与角色秩的 JSON 数组（`[{"k":"<uuid>","r":<秩>}]`）。
+/// OB 没有 `unnest(a, b)` 的双列展开，元组数组改走 `JSON_TABLE`。
 const VISIBLE: &str = "
     CASE
-        WHEN a.kb_id IS NULL THEN $2::bool
+        WHEN a.kb_id IS NULL THEN ?
         ELSE EXISTS (
-            SELECT 1 FROM unnest($3::uuid[], $4::int[]) AS v(kb, rank)
-            WHERE v.kb = a.kb_id
-              AND v.rank >= CASE a.min_role
+            SELECT 1 FROM JSON_TABLE(CAST(? AS JSON), '$[*]'
+                        COLUMNS (kb VARCHAR(36) PATH '$.k', rank INT PATH '$.r')) _v
+            WHERE UUID_TO_BIN(_v.kb) = a.kb_id
+              AND _v.rank >= CASE a.min_role
                     WHEN 'viewer' THEN 0
                     WHEN 'editor' THEN 1
                     WHEN 'admin'  THEN 2
@@ -141,10 +143,10 @@ const VISIBLE: &str = "
 /// 这不是将就：人会去搜的是来源名、库名、报错原文——那些语言中立、
 /// 而且就在 detail 里。按类别找东西该用筛选，不是搜索框。
 const SEARCH: &str = "
-    ($5::text IS NULL
-     OR a.kind ILIKE '%' || $5 || '%'
-     OR COALESCE(k.name, '') ILIKE '%' || $5 || '%'
-     OR a.detail::text ILIKE '%' || $5 || '%')";
+    (CAST(? AS CHAR) IS NULL
+     OR a.kind LIKE CONCAT('%', CONCAT(?, '%'))
+     OR COALESCE(k.name, '') LIKE CONCAT('%', CONCAT(?, '%'))
+     OR CAST(a.detail AS CHAR) LIKE CONCAT('%', CONCAT(?, '%')))";
 
 /// 一组：**连着的**、同 `(kb, kind)` 的几次故障。
 ///
@@ -166,8 +168,11 @@ pub struct AlertGroup {
     /// 一组可能有几百条
     pub latest_at: chrono::DateTime<chrono::Utc>,
     pub earliest_at: chrono::DateTime<chrono::Utc>,
-    /// 明细，最多 [`GROUP_LINES`] 条，新的在前
-    pub lines: Vec<serde_json::Value>,
+    /// 明细，最多 [`GROUP_LINES`] 条，新的在前。
+    ///
+    /// 原始 `GROUP_CONCAT` 串，段间用 `\x1f` 分隔——OB 没有 `array_agg` 也没有
+    /// 切片下标，取前 N 条在 Rust 侧做（[`split_lines`]）。
+    pub lines_raw: Option<String>,
 }
 
 /// 一组里最多带回几条明细。面板里列不下更多，而一组可能有几百条——
@@ -194,22 +199,23 @@ const ISLANDS: &str = "
 
 /// 这个人能看见的告警，**按组分页**，时间倒序。
 pub async fn list_groups(
-    pool: &PgPool,
+    pool: &MySqlPool,
     user: &User,
     q: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> AppResult<GroupPage> {
     let (kb_ids, kb_roles) = visible(pool, user).await?;
+    let visible_json = visible_json(&kb_ids, &kb_roles);
     // 空串当没搜：前端清空搜索框时不该变成"搜一个空字符串"
     let q = q.map(str::trim).filter(|s| !s.is_empty());
     let base = format!(
         "WITH v AS (
              SELECT a.id, a.kb_id, k.name AS kb_name, a.severity, a.kind,
-                    a.detail, a.created_at, (r.user_id IS NOT NULL) AS read
+                    a.detail, a.created_at, (r.user_id IS NOT NULL) AS `read`
              FROM alerts a
              LEFT JOIN knowledge_bases k ON k.id = a.kb_id
-             LEFT JOIN alert_reads r ON r.alert_id = a.id AND r.user_id = $1
+             LEFT JOIN alert_reads r ON r.alert_id = a.id AND r.user_id = ?
              WHERE ({VISIBLE}) AND ({SEARCH})
          ),
          isl AS ({ISLANDS})"
@@ -221,20 +227,24 @@ pub async fn list_groups(
                 CASE max(CASE severity WHEN 'error' THEN 3 WHEN 'warning' THEN 2 ELSE 1 END)
                     WHEN 3 THEN 'error' WHEN 2 THEN 'warning' ELSE 'info' END AS severity,
                 count(*) AS count,
-                count(*) FILTER (WHERE NOT read) AS unread,
+                -- OB 没有 `count(*) FILTER (WHERE …)`
+                SUM(CASE WHEN NOT `read` THEN 1 ELSE 0 END) AS unread,
                 max(created_at) AS latest_at,
                 min(created_at) AS earliest_at,
-                (array_agg(detail ORDER BY created_at DESC))[1:{GROUP_LINES}] AS lines
+                GROUP_CONCAT(CAST(detail AS CHAR) ORDER BY created_at DESC
+                             SEPARATOR '\x1f') AS lines_raw
          FROM isl
          GROUP BY kb_id, kind, grp
          ORDER BY max(created_at) DESC, kb_id, kind, grp
-         LIMIT $6 OFFSET $7"
+         LIMIT ? OFFSET ?"
     );
     let items: Vec<AlertGroup> = sqlx::query_as(&sql)
         .bind(user.id)
         .bind(user.is_admin)
-        .bind(&kb_ids)
-        .bind(&kb_roles)
+        .bind(&visible_json)
+        .bind(q)
+        .bind(q)
+        .bind(q)
         .bind(q)
         .bind(limit)
         .bind(offset)
@@ -246,12 +256,25 @@ pub async fn list_groups(
     let (total,): (i64,) = sqlx::query_as(&count_sql)
         .bind(user.id)
         .bind(user.is_admin)
-        .bind(&kb_ids)
-        .bind(&kb_roles)
+        .bind(&visible_json)
+        .bind(q)
+        .bind(q)
+        .bind(q)
         .bind(q)
         .fetch_one(pool)
         .await?;
     Ok(GroupPage { items, total })
+}
+
+/// 把 `GROUP_CONCAT` 的原始串拆成前 [`GROUP_LINES`] 条明细 JSON。
+pub fn split_lines(raw: Option<&str>) -> Vec<serde_json::Value> {
+    raw.map(|s| {
+        s.split('\x1f')
+            .take(GROUP_LINES as usize)
+            .map(|seg| serde_json::from_str(seg).unwrap_or(serde_json::Value::Null))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// 把一整组标已读。**按时间区间圈**，不按 id 列表——一组可能有几百条，
@@ -259,7 +282,7 @@ pub async fn list_groups(
 ///
 /// 可见性照查：不能让人靠猜 kind 把看不见的告警标掉。
 pub async fn mark_group_read(
-    pool: &PgPool,
+    pool: &MySqlPool,
     user: &User,
     kb_id: Option<Uuid>,
     kind: &str,
@@ -267,21 +290,21 @@ pub async fn mark_group_read(
     to: chrono::DateTime<chrono::Utc>,
 ) -> AppResult<u64> {
     let (kb_ids, kb_roles) = visible(pool, user).await?;
+    let visible_json = visible_json(&kb_ids, &kb_roles);
     let sql = format!(
-        "INSERT INTO alert_reads (alert_id, user_id)
-         SELECT a.id, $1 FROM alerts a
+        "INSERT IGNORE INTO alert_reads (alert_id, user_id)
+         SELECT a.id, ? FROM alerts a
          WHERE ({VISIBLE})
-           AND a.kind = $5
-           -- IS NOT DISTINCT FROM：系统级告警的 kb_id 是 NULL，= 比不出来
-           AND a.kb_id IS NOT DISTINCT FROM $6
-           AND a.created_at BETWEEN $7 AND $8
-         ON CONFLICT DO NOTHING"
+           AND a.kind = ?
+           -- `<=>`：系统级告警的 kb_id 是 NULL，= 比不出来
+           AND (a.kb_id <=> ?)
+           AND a.created_at BETWEEN ? AND ?
+         "
     );
     let n = sqlx::query(&sql)
         .bind(user.id)
         .bind(user.is_admin)
-        .bind(&kb_ids)
-        .bind(&kb_roles)
+        .bind(&visible_json)
         .bind(kind)
         .bind(kb_id)
         .bind(from)
@@ -292,18 +315,18 @@ pub async fn mark_group_read(
 }
 
 /// 我的未读数。
-pub async fn unread_count(pool: &PgPool, user: &User) -> AppResult<i64> {
+pub async fn unread_count(pool: &MySqlPool, user: &User) -> AppResult<i64> {
     let (kb_ids, kb_roles) = visible(pool, user).await?;
+    let visible_json = visible_json(&kb_ids, &kb_roles);
     let sql = format!(
         "SELECT count(*) FROM alerts a
-         LEFT JOIN alert_reads r ON r.alert_id = a.id AND r.user_id = $1
+         LEFT JOIN alert_reads r ON r.alert_id = a.id AND r.user_id = ?
          WHERE ({VISIBLE}) AND r.user_id IS NULL"
     );
     let (n,): (i64,) = sqlx::query_as(&sql)
         .bind(user.id)
         .bind(user.is_admin)
-        .bind(&kb_ids)
-        .bind(&kb_roles)
+        .bind(&visible_json)
         .fetch_one(pool)
         .await?;
     Ok(n)
@@ -313,29 +336,39 @@ pub async fn unread_count(pool: &PgPool, user: &User) -> AppResult<i64> {
 ///
 /// 一条 SQL 而不是逐条 insert：逐条要先把列表取回来，而"能看见什么"
 /// 已经在 [`VISIBLE`] 里写过一遍了，取回来再遍历等于把同一条规则用两次。
-pub async fn mark_all_read(pool: &PgPool, user: &User) -> AppResult<u64> {
+pub async fn mark_all_read(pool: &MySqlPool, user: &User) -> AppResult<u64> {
     let (kb_ids, kb_roles) = visible(pool, user).await?;
+    let visible_json = visible_json(&kb_ids, &kb_roles);
     let sql = format!(
-        "INSERT INTO alert_reads (alert_id, user_id)
-         SELECT a.id, $1 FROM alerts a
+        "INSERT IGNORE INTO alert_reads (alert_id, user_id)
+         SELECT a.id, ? FROM alerts a
          WHERE ({VISIBLE})
-         ON CONFLICT DO NOTHING"
+         "
     );
     let n = sqlx::query(&sql)
         .bind(user.id)
         .bind(user.is_admin)
-        .bind(&kb_ids)
-        .bind(&kb_roles)
+        .bind(&visible_json)
         .execute(pool)
         .await?;
     Ok(n.rows_affected())
 }
 
-/// 可见 KB 拆成两个平行数组：Postgres 没有元组数组的方便写法，
-/// `unnest(a, b)` 两列并排展开是标准做法。
-async fn visible(pool: &PgPool, user: &User) -> AppResult<(Vec<Uuid>, Vec<i32>)> {
+/// 可见 KB 拆成两个平行数组：SQL 侧 `JSON_TABLE` 的 COLUMNS 需要各自一条 PATH，
+/// 元组得先在 Rust 侧配对成对象数组。
+async fn visible(pool: &MySqlPool, user: &User) -> AppResult<(Vec<Uuid>, Vec<i32>)> {
     let roles = crate::access::visible_kb_roles(pool, user).await?;
     Ok(roles.into_iter().map(|(id, r)| (id, rank(r))).unzip())
+}
+
+/// 把两个平行数组配成 `[{"k":"<uuid>","r":<秩>}]`，给 [`VISIBLE`] 的 `JSON_TABLE` 用。
+fn visible_json(kb_ids: &[Uuid], kb_roles: &[i32]) -> String {
+    let pairs: Vec<serde_json::Value> = kb_ids
+        .iter()
+        .zip(kb_roles.iter())
+        .map(|(id, r)| serde_json::json!({ "k": id, "r": r }))
+        .collect();
+    serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// 角色的序，用来跟 `alerts.min_role` 比大小。

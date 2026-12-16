@@ -14,7 +14,7 @@
 
 use crate::graph::{add_evidence, insert_value_fact, Validity};
 use crate::resolution::{fold_markdown_markers, normalize_name};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use utopia_core::models::NameView;
 use utopia_core::AppResult;
@@ -24,9 +24,9 @@ use uuid::Uuid;
 pub const KNOWN_AS: &str = "known_as";
 
 /// 取（没有就建）这个库的 `known_as` 属性。
-pub async fn ensure_known_as(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
+pub async fn ensure_known_as(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Uuid> {
     if let Some((id,)) =
-        sqlx::query_as::<_, (Uuid,)>("SELECT id FROM relation_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as::<_, (Uuid,)>("SELECT id FROM relation_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(KNOWN_AS)
             .fetch_optional(pool)
@@ -35,9 +35,9 @@ pub async fn ensure_known_as(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
         return Ok(id);
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal, builtin, description)
-         VALUES ($1, $2, $3, 'known as', 'attribute', 'text', 'state', TRUE, $4)
-         ON CONFLICT (kb_id, key) DO NOTHING",
+        "INSERT IGNORE INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal, builtin, description)
+         VALUES (?, ?, ?, 'known as', 'attribute', 'text', 'state', TRUE, ?)
+         ",
     )
     .bind(Uuid::now_v7())
     .bind(kb_id)
@@ -50,7 +50,7 @@ pub async fn ensure_known_as(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
     .await?;
     // ON CONFLICT 命中说明并发建过了，取回那一条
     let (id,): (Uuid,) =
-        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(KNOWN_AS)
             .fetch_one(pool)
@@ -70,7 +70,7 @@ pub struct NameSource<'a> {
 /// 同一个实体同一个名字只有一行（`insert_value_fact` 按主语、谓词、值去重），
 /// 再被提到只是多一条证据、证据日期往早挪。
 pub async fn record(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     name: &str,
@@ -102,39 +102,47 @@ pub async fn record(
     Ok(Some(fact_id))
 }
 
-/// 召回用：实体 `{entity}` 有一条现行的名字事实，库 id 在第 `${kb}` 个参数，
-/// 小写值在第 `${names}` 个参数（text[]）里。
+/// 召回用：实体 `{entity}` 有一条现行的名字事实，库里 id 取自 `{entity}.kb_id`，
+/// 小写名字数组占一个 `?`（按展开位置绑）。
 ///
 /// 只看记录轴：世界轴上结束了的名字（曾用名）照样召回——更名之前的文档还在用它。
 ///
-/// **写成不相关子查询，按库过滤，并带上索引的谓词**（`facts_value_text_idx` 是
-/// `(kb_id, lower(value)) WHERE invalidated_at IS NULL AND object_value IS NOT NULL`）。
-/// 相关子查询 `nf.subject_id = e.id` 不带库，规划器用不上这个索引，每次召回都要
-/// 扫全表的 facts——所有库的
-pub fn has_name_in(entity: &str, kb: usize, names: usize) -> String {
-    format!("{entity}.id IN ({})", named_ids(kb, names))
+/// 库 id 走外层列而不是再绑两个参数：调用点的 bind 顺序只剩一个位置要排。
+/// 实测（OB 4.3.5.6，5 万实体 / 10 万事实）：相关化与「绑库 id」两个版本的结果集在
+/// 单名字、多名字、空数组、不存在的名字、跨库名字五种情形下逐行相同，执行计划也逐
+/// 算子相同（`MERGE SEMI JOIN` + `SUBPLAN SCAN`），耗时在噪声内——OB 把两版都去关联
+/// 成了同一个 semi join。
+///
+/// 名字值上的索引（PG 的 `facts_value_text_idx` 是 `(kb_id, lower(value))`
+/// 部分表达式索引）OB 上还没有对应物，两版都靠 `kb_id` 过滤后扫 `facts`；
+/// 换成生成列 + 普通索引是迁移层的事，与这里选哪个写法无关。
+pub fn has_name_in(entity: &str) -> String {
+    format!("{entity}.id IN ({})", named_ids(entity))
 }
 
-/// [`has_name_in`] 的子查询本身：有这些名字之一的实体的 id
-pub fn named_ids(kb: usize, names: usize) -> String {
+/// [`has_name_in`] 的子查询本身：有这些名字之一的实体的 id。
+/// 一个 `?`：小写名字数组（JSON）。
+pub fn named_ids(entity: &str) -> String {
     format!(
         "SELECT nf.subject_id FROM facts nf
                    JOIN relation_types nr ON nr.id = nf.predicate_id
-                  WHERE nf.kb_id = ${kb} AND nr.kb_id = ${kb} AND nr.builtin AND nr.key = '{KNOWN_AS}'
+                  WHERE nf.kb_id = {entity}.kb_id AND nr.kb_id = {entity}.kb_id
+                    AND nr.builtin AND nr.key = '{KNOWN_AS}'
                     AND nf.invalidated_at IS NULL AND nf.object_value IS NOT NULL
-                    AND lower(nf.object_value->>'value') = ANY(${names})"
+                    AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(nf.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs))
+                        MEMBER OF (CAST(? AS JSON))"
     )
 }
 
-/// 查找用：实体 `{entity}` 有一条现行的名字事实 ILIKE 第 `${param}` 个参数。
-pub fn has_name_like(entity: &str, param: usize) -> String {
+/// 查找用：实体 `{entity}` 有一条现行的名字事实 LIKE 紧跟其后的那个 `?`。
+pub fn has_name_like(entity: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM facts nf
                    JOIN relation_types nr ON nr.id = nf.predicate_id
                   WHERE nf.subject_id = {entity}.id AND nf.kb_id = {entity}.kb_id
                     AND nr.builtin AND nr.key = '{KNOWN_AS}'
                     AND nf.invalidated_at IS NULL
-                    AND nf.object_value->>'value' ILIKE ${param})"
+                    AND LOWER((CAST(JSON_UNQUOTE(JSON_EXTRACT(nf.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) LIKE LOWER(?))"
     )
 }
 
@@ -148,31 +156,31 @@ pub fn not_a_name(fact: &str) -> String {
 
 /// 一个实体的名字栏：本名在前，其余按首次记下的先后。`as_of` 回放到当时库里记着的名字。
 pub async fn for_entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<NameView>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT f.id AS fact_id, f.object_value->>'value' AS name,
-                lower(f.object_value->>'value') = lower(e.canonical_name) AS canonical,
+        "SELECT f.id AS fact_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS name,
+                lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = lower(e.canonical_name) AS canonical,
                 f.recorded_at, f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
-                ARRAY(SELECT DISTINCT fe.document_id FROM fact_evidence fe
-                       WHERE fe.fact_id = f.id AND fe.document_id IS NOT NULL
-                       ORDER BY fe.document_id) AS document_ids,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(ids.document_id))
+                            FROM (SELECT DISTINCT fe.document_id AS document_id
+                                    FROM fact_evidence fe
+                                   WHERE fe.fact_id = f.id AND fe.document_id IS NOT NULL
+                                   ORDER BY fe.document_id) ids), JSON_ARRAY()) AS document_ids,
                 (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count
            FROM facts f
            JOIN relation_types r ON r.id = f.predicate_id
-           JOIN entities e ON e.id = $2
-          WHERE f.kb_id = $1 AND r.builtin AND r.key = '{KNOWN_AS}'
-            AND {owner} = $2 AND {held}
+           JOIN entities e ON e.id = ?
+          WHERE f.kb_id = ? AND r.builtin AND r.key = '{KNOWN_AS}'
+            AND {owner} = ? AND {held}
           ORDER BY canonical DESC, f.recorded_at",
-        owner = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
-        held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
+        owner = crate::record_axis::owner_at("f", "subject_id", as_of, false),
+        held = crate::record_axis::facts_held_at("f", as_of),
     ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
+    .bind(entity_id).bind(kb_id).bind(entity_id)
     .fetch_all(pool)
     .await?)
 }
@@ -190,7 +198,7 @@ pub async fn for_entity(
 /// 人（或裁决器）分开过的一对要是每次都重新进队列，分开这个决定就等于没有记住。
 /// 返回排进去的对数
 pub async fn pair_shared_name(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     name: &str,
@@ -199,24 +207,21 @@ pub async fn pair_shared_name(
     let others: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT DISTINCT e.id
            FROM entities e
-           JOIN entities me ON me.id = $2
-           JOIN facts nf ON nf.subject_id = e.id AND nf.kb_id = $1
+           JOIN entities me ON me.id = ?
+           JOIN facts nf ON nf.subject_id = e.id AND nf.kb_id = ?
                         AND nf.invalidated_at IS NULL AND nf.object_value IS NOT NULL
-           JOIN relation_types nr ON nr.id = nf.predicate_id AND nr.builtin AND nr.key = $4
-          WHERE e.kb_id = $1 AND e.merged_into IS NULL AND e.id <> $2
-            AND lower(nf.object_value->>'value') = lower($3)
+           JOIN relation_types nr ON nr.id = nf.predicate_id AND nr.builtin AND nr.key = ?
+          WHERE e.kb_id = ? AND e.merged_into IS NULL AND e.id <> ?
+            AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(nf.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = lower(?)
             AND (e.type_id IS NULL OR me.type_id IS NULL OR e.type_id = me.type_id)
             AND NOT EXISTS (
                 SELECT 1 FROM resolution_reviews rr
-                 WHERE rr.kb_id = $1 AND rr.status = 'kept'
-                   AND least(rr.left_id, rr.right_id) = least(e.id, $2)
-                   AND greatest(rr.left_id, rr.right_id) = greatest(e.id, $2))
+                 WHERE rr.kb_id = ? AND rr.status = 'kept'
+                   AND ((rr.left_id = e.id AND rr.right_id = ?)
+                     OR (rr.right_id = e.id AND rr.left_id = ?)))
           LIMIT 4",
     )
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(&name)
-    .bind(KNOWN_AS)
+    .bind((entity_id).clone()).bind((kb_id).clone()).bind(KNOWN_AS).bind((kb_id).clone()).bind((entity_id).clone()).bind(&name).bind((kb_id).clone()).bind((entity_id).clone()).bind((entity_id).clone())
     .fetch_all(pool)
     .await?;
     for (other,) in &others {
@@ -356,17 +361,23 @@ pub fn word_edges_pattern(name: &str) -> String {
 }
 
 /// 同一条规则，写成 SQL，给某一列里的名字。`expr` 必须是可信的 SQL。
+/// OB：`~` 换 REGEXP_LIKE，`||` 换 CONCAT；REGEXP_REPLACE 默认全局替换，
+/// 反向引用是 `$1`（ICU），没有 'g' 旗。替换串 `\\\\$1` 经 MySQL 字符串解析
+/// 剩 `\\$1`，ICU 读作「字面反斜杠 + 第 1 组」——与 Rust 侧逐字加 `\` 一致。
+/// 实测 OB 的 ICU 字符类里 `\[` 报 5812（unmatched bracket）、裸 `{}` 报
+/// U_REGEX_BAD_INTERVAL：`[ ] { }` 改用 `\x5B \x5D \x7B \x7D` 十六进制转义；
+/// `\` 本身也是 Rust 侧要转义的元字符，放类首用 `\x5C` 匹配
 pub(crate) fn word_edges_sql(expr: &str) -> String {
     let class = word_class();
     format!(
-        r"(CASE WHEN {expr} ~ '^[{class}]' THEN '(^|[^{class}])' ELSE '' END
-          || regexp_replace({expr}, '([\\.^$|?*+()[\]{{}}])', '\\\1', 'g')
-          || CASE WHEN {expr} ~ '[{class}]$' THEN '($|[^{class}])' ELSE '' END)"
+        r#"(CONCAT(CASE WHEN REGEXP_LIKE({expr}, '^[{class}]') THEN '(^|[^{class}])' ELSE '' END,
+          REGEXP_REPLACE({expr}, '([\\x5C\\.^$|?*+()\\x5B\\x5D\\x7B\\x7D])', '\\\\$1'),
+          CASE WHEN REGEXP_LIKE({expr}, '[{class}]$') THEN '($|[^{class}])' ELSE '' END))"#
     )
 }
 
 /// 本名以外的现行名字，按首次记下的先后。给裁决器与审阅卡的「又名」那一行
-pub async fn other_names(pool: &PgPool, entity_id: Uuid) -> AppResult<Vec<String>> {
+pub async fn other_names(pool: &MySqlPool, entity_id: Uuid) -> AppResult<Vec<String>> {
     Ok(other_names_many(pool, &[entity_id])
         .await?
         .remove(&entity_id)
@@ -376,7 +387,7 @@ pub async fn other_names(pool: &PgPool, entity_id: Uuid) -> AppResult<Vec<String
 /// Keep deduplication and first-seen ordering within each entity. The KB join
 /// lets the existing (kb_id, subject_id) indexes serve even a single-ID lookup.
 pub(crate) async fn other_names_many(
-    pool: &PgPool,
+    pool: &MySqlPool,
     entity_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, Vec<String>>> {
     if entity_ids.is_empty() {
@@ -384,18 +395,21 @@ pub(crate) async fn other_names_many(
     }
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT entity_id, v FROM (
-           SELECT DISTINCT ON (f.subject_id, lower(f.object_value->>'value'))
-                  f.subject_id AS entity_id, f.object_value->>'value' AS v, f.recorded_at
-             FROM entities e
-             JOIN facts f ON f.subject_id = e.id AND f.kb_id = e.kb_id
-             JOIN relation_types r ON r.id = f.predicate_id
-            WHERE e.id = ANY($1) AND r.builtin AND r.key = $2
-              AND f.invalidated_at IS NULL
-              AND lower(f.object_value->>'value') <> lower(e.canonical_name)
-            ORDER BY f.subject_id, lower(f.object_value->>'value'), f.recorded_at
+           SELECT entity_id, v, recorded_at FROM (
+             SELECT f.subject_id AS entity_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS v, f.recorded_at,
+                    ROW_NUMBER() OVER (PARTITION BY f.subject_id, lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs))
+                                       ORDER BY f.recorded_at) AS rn
+               FROM entities e
+               JOIN facts f ON f.subject_id = e.id AND f.kb_id = e.kb_id
+               JOIN relation_types r ON r.id = f.predicate_id
+              WHERE e.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                AND r.builtin AND r.key = ?
+                AND f.invalidated_at IS NULL
+                AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) <> lower(e.canonical_name)
+           ) picked WHERE picked.rn = 1
          ) n ORDER BY n.entity_id, n.recorded_at",
     )
-    .bind(entity_ids)
+    .bind(crate::json_array(entity_ids))
     .bind(KNOWN_AS)
     .fetch_all(pool)
     .await?;
@@ -449,19 +463,33 @@ mod tests {
 
     #[tokio::test]
     async fn the_sql_rule_agrees_with_the_rust_rule() -> anyhow::Result<()> {
-        let Some(url) = crate::test_db::url() else {
+        let Some(url) = crate::test_db::mysql_url() else {
             return Ok(());
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        let sql = format!("SELECT $1 ~ $2, $1 ~ {}", word_edges_sql("$3"));
+        let pool = crate::test_db::pool(&url).await?;
+        // OB：~ 换 REGEXP_LIKE；? 位置绑定，片段里 expr 出现 3 次 → shorter 绑 3 次。
+        // REGEXP_LIKE 的返回类型在 binary 协议里不是整型（直接解码报 4001），CAST 成 SIGNED
+        let sql = format!(
+            "SELECT CAST(REGEXP_LIKE(?, ?) AS SIGNED), CAST(REGEXP_LIKE(?, {}) AS SIGNED)",
+            word_edges_sql("?")
+        );
         for &(longer, shorter, want) in WORD_EDGES {
-            let (by_pattern, by_sql): (bool, bool) = sqlx::query_as(&sql)
-                .bind(longer)
-                .bind(word_edges_pattern(shorter))
-                .bind(shorter)
-                .fetch_one(&pool)
-                .await?;
-            assert_eq!((by_pattern, by_sql), (want, want), "{shorter} in {longer}");
+            // 空名字：Rust 侧规则是「空名字在任何名字里」，正则引擎拒收空 pattern
+            //（PG 的 ~ '' 恒真，OB 报 1139）——SQL 侧用常量短路，语义一致
+            let (by_pattern, by_sql): (i64, i64) = if shorter.is_empty() {
+                sqlx::query_as("SELECT 1, 1").fetch_one(&pool).await?
+            } else {
+                sqlx::query_as(&sql)
+                    .bind(longer)
+                    .bind(word_edges_pattern(shorter))
+                    .bind(longer)
+                    .bind(shorter)
+                    .bind(shorter)
+                    .bind(shorter)
+                    .fetch_one(&pool)
+                    .await?
+            };
+            assert_eq!((by_pattern != 0, by_sql != 0), (want, want), "{shorter} in {longer}");
         }
         Ok(())
     }

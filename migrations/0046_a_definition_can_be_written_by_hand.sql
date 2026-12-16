@@ -6,5 +6,6 @@
 --
 -- 记下是谁写的。探索提的 `written_by` 为空，人写的记人；页面据此标「人写」还是
 -- 「探索提的」。`decided_by` 分不出这件事：探索提的经人确认之后同样有 decided_by。
-ALTER TABLE concept_mappings
-    ADD COLUMN written_by UUID REFERENCES users(id);
+ALTER TABLE concept_mappings ADD COLUMN written_by BINARY(16);
+
+ALTER TABLE concept_mappings ADD CONSTRAINT concept_mappings_written_by_fkey FOREIGN KEY (written_by) REFERENCES users (id);

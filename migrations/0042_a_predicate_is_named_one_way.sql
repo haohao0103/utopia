@@ -29,19 +29,19 @@
 -- 是那份词表自己不一致（同一个命名空间里 `brandName` 又是小驼峰）。这里有意
 -- 偏离它的局部名，因为 `iri` 把真身留住了。
 
-UPDATE relation_types
-SET label = (
-    SELECT string_agg(
-             CASE WHEN i = 1
-                  THEN lower(left(p, 1)) || substr(p, 2)
-                  ELSE upper(left(p, 1)) || substr(p, 2)
-             END, '' ORDER BY i)
-    FROM unnest(regexp_split_to_array(btrim(label), '[ _-]+'))
-         WITH ORDINALITY AS t(p, i)
-    WHERE p <> ''
-)
-WHERE label ~ '[ _-]';
+-- [OB-TODO] UPDATE relation_types
+-- [OB-TODO] SET label = (
+-- [OB-TODO]     SELECT string_agg(
+-- [OB-TODO]              CASE WHEN i = 1
+-- [OB-TODO]                   THEN lower(left(p, 1)) || substr(p, 2)
+-- [OB-TODO]                   ELSE upper(left(p, 1)) || substr(p, 2)
+-- [OB-TODO]              END, '' ORDER BY i)
+-- [OB-TODO]     FROM unnest(regexp_split_to_array(btrim(label), '[ _-]+'))
+-- [OB-TODO]          WITH ORDINALITY AS t(p, i)
+-- [OB-TODO]     WHERE p <> ''
+-- [OB-TODO] )
+-- [OB-TODO] WHERE label ~ '[ _-]'
 
 UPDATE relation_types
-SET label = lower(left(label, 1)) || substr(label, 2)
-WHERE label ~ '^[A-Z]';
+SET label = CONCAT(lower(left(label, 1)), substr(label, 2))
+WHERE REGEXP_LIKE(label, '^[A-Z]', 'c');

@@ -6,5 +6,4 @@
 --
 -- `id` 列让索引按谓词定位之后仍按 id 排好，`ORDER BY f.id LIMIT` 顺着走、不用排序，只读这个库
 -- 的名字事实。谓词在查询里是一个子查询的值，见 `pending` 上的说明。
-CREATE INDEX IF NOT EXISTS facts_live_predicate_idx ON facts (kb_id, predicate_id, id)
-  WHERE invalidated_at IS NULL;
+CREATE INDEX facts_live_predicate_idx ON facts (kb_id, predicate_id, id, invalidated_at);

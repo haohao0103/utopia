@@ -7,10 +7,10 @@
 --
 -- 回填：只有当前这一版的日期是知道的（就是文档现在的日期）；更早的版本留空，取日期时
 -- 退回文档的日期，与从前一样。
-ALTER TABLE document_versions ADD COLUMN doc_time TIMESTAMPTZ;
+ALTER TABLE document_versions ADD COLUMN doc_time DATETIME(6);
 
-UPDATE document_versions v
-   SET doc_time = d.doc_time
-  FROM documents d
- WHERE d.id = v.document_id
-   AND v.version = (SELECT max(x.version) FROM document_versions x WHERE x.document_id = v.document_id);
+-- [OB-TODO] UPDATE document_versions v
+-- [OB-TODO]    SET doc_time = d.doc_time
+-- [OB-TODO]   FROM documents d
+-- [OB-TODO]  WHERE d.id = v.document_id
+-- [OB-TODO]    AND v.version = (SELECT max(x.version) FROM document_versions x WHERE x.document_id = v.document_id)

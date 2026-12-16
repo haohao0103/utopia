@@ -14,7 +14,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ struct Fixture {
     reports_to: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb, etype) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -38,24 +38,24 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
     let (salary, leads, reports_to) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'clash-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'clash-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'clash-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'clash-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'clash-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'clash-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
@@ -68,15 +68,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO relation_types
-                 (id, kb_id, key, label, temporal, functional, inverse_functional, is_asymmetric)
-             VALUES ($1, $2, $3, $3, 'state', $4, $5, $6)",
+                 (id, kb_id, `key`, label, temporal, functional, inverse_functional, is_asymmetric)
+             VALUES (?, ?, ?, ?, 'state', ?, ?, ?)",
         )
-        .bind(id)
-        .bind(kb)
-        .bind(key)
-        .bind(functional)
-        .bind(inverse)
-        .bind(asymmetric)
+        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(functional).bind(inverse).bind(asymmetric)
         .execute(pool)
         .await?;
     }
@@ -90,10 +85,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -106,7 +101,7 @@ async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> 
 
 /// 一条关系事实，区间 `[from, to)`，按天。两端都不给就是「从证据那天起一直成立」
 async fn fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     (s, p, o): (Uuid, Uuid, Uuid),
     from: Option<&str>,
@@ -123,27 +118,24 @@ async fn fact(
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                             valid_from, valid_from_precision, valid_to, valid_to_precision)
-         VALUES ($1, $2, $3, $4, $5,
-                 $6, CASE WHEN $6 IS NULL THEN NULL ELSE 'day' END,
-                 $7, CASE WHEN $7 IS NULL THEN NULL ELSE 'day' END)",
+         VALUES (?, ?, ?, ?, ?,
+                 ?, CASE WHEN ? IS NULL THEN NULL ELSE 'day' END,
+                 ?, CASE WHEN ? IS NULL THEN NULL ELSE 'day' END)",
     )
-    .bind(id)
-    .bind(f.kb)
-    .bind(s)
-    .bind(p)
-    .bind(o)
-    .bind(day(from))
-    .bind(day(to))
+    .bind(id).bind(f.kb).bind(s).bind(p).bind(o).bind((day(from)).clone()).bind((day(from)).clone()).bind((day(to)).clone()).bind((day(to)).clone())
     .execute(pool)
     .await?;
     Ok(id)
 }
 
 /// open 的违规：(kind, left, right, path)
-async fn open(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<(String, Uuid, Uuid, Vec<Uuid>)>> {
+async fn open(
+    pool: &MySqlPool,
+    f: &Fixture,
+) -> anyhow::Result<Vec<(String, Uuid, Uuid, sqlx::types::Json<Vec<Uuid>>)>> {
     Ok(sqlx::query_as(
         "SELECT kind, left_fact, right_fact, path FROM axiom_violations
-          WHERE kb_id = $1 AND status = 'open' ORDER BY kind, left_fact",
+          WHERE kb_id = ? AND status = 'open' ORDER BY kind, left_fact",
     )
     .bind(f.kb)
     .fetch_all(pool)
@@ -155,8 +147,8 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -168,7 +160,7 @@ async fn a_succession_stays_out_of_review_and_an_overlap_comes_in() -> anyhow::R
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -237,13 +229,13 @@ async fn a_succession_stays_out_of_review_and_an_overlap_comes_in() -> anyhow::R
             (pair[0], pair[1]),
             "首尾是组里最小与最大的 id"
         );
-        assert_eq!(func.3, pair, "path 是整组，按 id 排序");
+        assert_eq!(func.3.0, pair, "path 是整组，按 id 排序");
 
         let inv = rows
             .iter()
             .find(|r| r.0 == "inverse_functional")
             .expect("宾语侧违规记成 inverse_functional，不冒充 functional");
-        assert_eq!(inv.3, sorted(vec![took_over, second_lead]));
+        assert_eq!(inv.3.0, sorted(vec![took_over, second_lead]));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -256,7 +248,7 @@ async fn a_decision_follows_the_clash_not_the_scan_order() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -268,7 +260,7 @@ async fn a_decision_follows_the_clash_not_the_scan_order() -> anyhow::Result<()>
         assert_eq!(r.inserted, 1);
         sqlx::query(
             "UPDATE axiom_violations SET status = 'resolved', resolution = 'axiom_relaxed'
-              WHERE kb_id = $1 AND kind = 'asymmetry'",
+              WHERE kb_id = ? AND kind = 'asymmetry'",
         )
         .bind(f.kb)
         .execute(&pool)
@@ -277,7 +269,7 @@ async fn a_decision_follows_the_clash_not_the_scan_order() -> anyhow::Result<()>
         // 公理没放宽、事实没动，只把先读到的那条挪到堆的后面：一次什么都不改的
         // UPDATE 会写一个新的行版本，顺序扫描于是先读到另一条。从前这就换了键——
         // 插一行新的 open，裁过的那行不重开（#624 的复现序列）
-        sqlx::query("UPDATE facts SET confidence = confidence WHERE id = $1")
+        sqlx::query("UPDATE facts SET confidence = confidence WHERE id = ?")
             .bind(ab)
             .execute(&pool)
             .await?;
@@ -290,7 +282,7 @@ async fn a_decision_follows_the_clash_not_the_scan_order() -> anyhow::Result<()>
         assert_eq!(again.reopened, 1, "放宽公理的承诺没兑现，那一行回到 open");
         let rows = open(&pool, &f).await?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].3, sorted(vec![ab, ba]));
+        assert_eq!(rows[0].3.0, sorted(vec![ab, ba]));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -303,7 +295,7 @@ async fn an_acceptance_covers_the_facts_it_saw() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -318,7 +310,7 @@ async fn an_acceptance_covers_the_facts_it_saw() -> anyhow::Result<()> {
         reasoning::run(&pool, f.kb).await?;
         sqlx::query(
             "UPDATE axiom_violations SET status = 'resolved', resolution = 'accepted'
-              WHERE kb_id = $1 AND kind = 'functional'",
+              WHERE kb_id = ? AND kind = 'functional'",
         )
         .bind(f.kb)
         .execute(&pool)
@@ -337,11 +329,11 @@ async fn an_acceptance_covers_the_facts_it_saw() -> anyhow::Result<()> {
         reasoning::run(&pool, f.kb).await?;
         let rows = open(&pool, &f).await?;
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].3, sorted(vec![p, q, r]));
+        assert_eq!(rows[0].3.0, sorted(vec![p, q, r]));
 
         // ---- 那条撤了：剩下的仍是认可过的那两条。组的首尾可能已经换了，键跟着换，
         // 认可照样管着——按事实比，不按键比
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(r)
             .execute(&pool)
             .await?;
@@ -353,7 +345,7 @@ async fn an_acceptance_covers_the_facts_it_saw() -> anyhow::Result<()> {
         assert_eq!(settled.inserted, 0);
         let accepted: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM axiom_violations
-              WHERE kb_id = $1 AND status = 'resolved' AND resolution = 'accepted'",
+              WHERE kb_id = ? AND status = 'resolved' AND resolution = 'accepted'",
         )
         .bind(f.kb)
         .fetch_one(&pool)

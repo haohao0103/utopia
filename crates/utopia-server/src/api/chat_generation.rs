@@ -26,7 +26,7 @@ pub(super) struct Answer {
 }
 
 pub(super) async fn run(
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     conversation_id: Uuid,
     handle: Handle,
     producer: impl Stream<Item = ProducerEvent>,
@@ -125,7 +125,7 @@ async fn collect(
 }
 
 async fn save(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     conversation_id: Uuid,
     handle: &Handle,
     answer: Answer,

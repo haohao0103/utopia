@@ -13,7 +13,7 @@ async fn intake_runs_while_model_work_holds_every_slot() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let mark = uuid::Uuid::now_v7().to_string();
     let (started, mut extracting) = tokio::sync::mpsc::unbounded_channel();
     let (finished, mut ran) = tokio::sync::mpsc::unbounded_channel();
@@ -40,7 +40,7 @@ async fn intake_runs_while_model_work_holds_every_slot() -> anyhow::Result<()> {
     ));
     let queue = |kind: &'static str| {
         // 放在一百年前，排在同优先级里库里别的一切前面
-        sqlx::query("INSERT INTO jobs (kind, payload, run_at) VALUES ($1, $2, now() - interval '100 years')")
+        sqlx::query("INSERT INTO jobs (kind, payload, run_at) VALUES (?, ?, now(6) - INTERVAL 100 YEAR)")
             .bind(kind)
             .bind(serde_json::json!({ "lane_test": mark }))
             .execute(&pool)
@@ -64,7 +64,7 @@ async fn intake_runs_while_model_work_holds_every_slot() -> anyhow::Result<()> {
     .await;
     worker.abort();
     let _ = worker.await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'lane_test' = $1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.lane_test')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(&mark)
         .execute(&pool)
         .await?;

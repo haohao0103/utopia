@@ -19,40 +19,70 @@
 -- 它的终点是不是推出来的也看得到。从每一条审计的那一行顺着 supersedes 往下走，修正行和
 -- 它之后改写出来的每一行都算上这一次改了哪端，几次取并集。只填还空着的行，再跑一遍什么
 -- 都不改。
-ALTER TABLE facts ADD COLUMN IF NOT EXISTS corrected_ends TEXT
-    CHECK (corrected_ends IN ('start', 'end', 'both'));
+-- OB 没有 `ADD COLUMN IF NOT EXISTS`，迁移又要能重放（测试跑两遍，第二遍什么都不改）：
+-- 用 information_schema 挑出该跑的那条语句，再交给预处理语句执行。
+SET @sql := (SELECT IF(COUNT(*) = 0,
+                      'ALTER TABLE facts ADD COLUMN corrected_ends VARCHAR(255)',
+                      'DO 0')
+               FROM information_schema.columns
+              WHERE table_schema = DATABASE() AND table_name = 'facts'
+                AND column_name = 'corrected_ends');
+PREPARE add_corrected_ends FROM @sql;
+EXECUTE add_corrected_ends;
+DEALLOCATE PREPARE add_corrected_ends;
 
-WITH RECURSIVE down (fact_id, audit_id) AS (
-    SELECT f.id, a.id
-      FROM audit_events a
-      JOIN facts f ON f.supersedes = a.target_id
-     WHERE a.action = 'fact.time_corrected' AND a.target_id IS NOT NULL
-    UNION
-    SELECT f.id, down.audit_id
-      FROM facts f
-      JOIN down ON f.supersedes = down.fact_id
-),
-changed AS (
-    SELECT down.fact_id,
-           bool_or(a.detail->'from' IS NULL OR a.detail->'to' IS NULL
-                   OR a.detail->'from'->'valid_from' IS DISTINCT FROM a.detail->'to'->'valid_from'
-                   OR a.detail->'from'->'valid_from_precision'
-                      IS DISTINCT FROM a.detail->'to'->'valid_from_precision') AS start_changed,
-           bool_or(a.detail->'from' IS NULL OR a.detail->'to' IS NULL
-                   OR a.detail->'from'->'valid_to' IS DISTINCT FROM a.detail->'to'->'valid_to'
-                   OR a.detail->'from'->'valid_to_precision'
-                      IS DISTINCT FROM a.detail->'to'->'valid_to_precision'
-                   OR COALESCE(t.end_derived, false)) AS end_changed
-      FROM down
-      JOIN audit_events a ON a.id = down.audit_id
-      LEFT JOIN facts t ON t.id = a.target_id
-     GROUP BY down.fact_id
-)
+SET @sql := (SELECT IF(COUNT(*) = 0,
+                      'ALTER TABLE facts ADD CONSTRAINT facts_corrected_ends_check CHECK (corrected_ends IN (''start'', ''end'', ''both''))',
+                      'DO 0')
+               FROM information_schema.table_constraints
+              WHERE table_schema = DATABASE() AND table_name = 'facts'
+                AND constraint_name = 'facts_corrected_ends_check');
+PREPARE add_corrected_ends_check FROM @sql;
+EXECUTE add_corrected_ends_check;
+DEALLOCATE PREPARE add_corrected_ends_check;
+
+-- 回填。审计记在被改的那一行上，从那一行顺着 supersedes 往下走，修正行和它之后改写出来的
+-- 每一行都算上这一次改了哪端（`bool_or` 写成 MAX(CASE ...)，`IS DISTINCT FROM` 写成
+-- `NOT (a <=> b)`）。递归的部分先落进派生表，再与 facts 多表 UPDATE——OB 不允许临时表
+-- （obproxy 1235），也不能边改边读同一张表。
 UPDATE facts f
-   SET corrected_ends = CASE WHEN c.start_changed AND c.end_changed THEN 'both'
-                             WHEN c.start_changed THEN 'start'
-                             ELSE 'end' END
-  FROM changed c
- WHERE f.id = c.fact_id
-   AND f.corrected_ends IS NULL
-   AND (c.start_changed OR c.end_changed);
+JOIN (
+    WITH RECURSIVE down (fact_id, audit_id) AS (
+        SELECT r.id, a.id
+          FROM audit_events a
+          JOIN facts r ON r.supersedes = a.target_id
+         WHERE a.action = 'fact.time_corrected' AND a.target_id IS NOT NULL
+        UNION
+        SELECT r.id, down.audit_id
+          FROM facts r
+          JOIN down ON r.supersedes = down.fact_id
+    ),
+    changed AS (
+        SELECT down.fact_id,
+               MAX(CASE WHEN JSON_EXTRACT(a.detail, '$.from') IS NULL
+                          OR JSON_EXTRACT(a.detail, '$.to') IS NULL
+                          OR NOT (JSON_EXTRACT(a.detail, '$.from.valid_from')
+                                  <=> JSON_EXTRACT(a.detail, '$.to.valid_from'))
+                          OR NOT (JSON_EXTRACT(a.detail, '$.from.valid_from_precision')
+                                  <=> JSON_EXTRACT(a.detail, '$.to.valid_from_precision'))
+                        THEN 1 ELSE 0 END) AS start_changed,
+               MAX(CASE WHEN JSON_EXTRACT(a.detail, '$.from') IS NULL
+                          OR JSON_EXTRACT(a.detail, '$.to') IS NULL
+                          OR NOT (JSON_EXTRACT(a.detail, '$.from.valid_to')
+                                  <=> JSON_EXTRACT(a.detail, '$.to.valid_to'))
+                          OR NOT (JSON_EXTRACT(a.detail, '$.from.valid_to_precision')
+                                  <=> JSON_EXTRACT(a.detail, '$.to.valid_to_precision'))
+                          OR COALESCE(t.end_derived, 0)
+                        THEN 1 ELSE 0 END) AS end_changed
+          FROM down
+          JOIN audit_events a ON a.id = down.audit_id
+          LEFT JOIN facts t ON t.id = a.target_id
+         GROUP BY down.fact_id
+    )
+    SELECT fact_id, start_changed, end_changed FROM changed
+) c ON f.id = c.fact_id
+   SET f.corrected_ends = CASE WHEN c.start_changed = 1 AND c.end_changed = 1 THEN 'both'
+                               WHEN c.start_changed = 1 THEN 'start'
+                               ELSE 'end' END
+ WHERE f.corrected_ends IS NULL
+   AND (c.start_changed = 1 OR c.end_changed = 1);

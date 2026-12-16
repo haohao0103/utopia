@@ -11,7 +11,7 @@ async fn decide_pair(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let server = MockServer::start().await;
     let verdict = if same { "same" } else { "different" };
     Mock::given(method("POST"))
@@ -48,20 +48,20 @@ async fn decide_pair(
             json!({})
         };
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','identity-merge');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','identity-merge');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'identity-merge');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'identity-merge');
              INSERT INTO knowledge_bases(id,workspace_id,name,governance)
-                 VALUES ('{kb}','{ws}','identity-merge',{governance});
+                 VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'identity-merge',{governance});
              INSERT INTO sources(id,kb_id,kind,name,config)
-                 VALUES ('{source}','{kb}','statements','identities',$${config}$$::jsonb);
+                 VALUES (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','identities',CAST('{config}' AS JSON));
              INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES
-                 ('{doc}','{kb}','records.json','{doc}','{source}'),
-                 ('{prose}','{kb}','notes.md','{prose}',NULL);
+                 (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'records.json','{doc}',UUID_TO_BIN('{source}')),
+                 (UUID_TO_BIN('{prose}'),UUID_TO_BIN('{kb}'),'notes.md','{prose}',NULL);
              INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-                 ('{chunk}','{kb}','{doc}',0,'billing/export'),
-                 ('{prose_chunk}','{kb}','{prose}',0,'billing/export');
+                 (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'billing/export'),
+                 (UUID_TO_BIN('{prose_chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{prose}'),0,'billing/export');
              INSERT INTO entities(id,kb_id,canonical_name) VALUES
-                 ('{left}','{kb}','InvoiceExporter'),('{right}','{kb}','{right_name}');"
+                 (UUID_TO_BIN('{left}'),UUID_TO_BIN('{kb}'),'InvoiceExporter'),(UUID_TO_BIN('{right}'),UUID_TO_BIN('{kb}'),'{right_name}');"
         ))
         .execute(&pool)
         .await?;
@@ -119,7 +119,7 @@ async fn decide_pair(
             adjudicate_entities(&state, kb).await?;
         }
         let (review, status, stage, reason): (Uuid, String, String, String) = sqlx::query_as(
-            "SELECT id, status, stage, reason FROM resolution_reviews WHERE kb_id=$1",
+            "SELECT id, status, stage, reason FROM resolution_reviews WHERE kb_id=?",
         )
         .bind(kb)
         .fetch_one(&pool)
@@ -140,7 +140,7 @@ async fn decide_pair(
             assert_eq!(reason, "escalate_identity");
         }
         let live: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM entities WHERE kb_id=$1 AND merged_into IS NULL",
+            "SELECT count(*) FROM entities WHERE kb_id=? AND merged_into IS NULL",
         )
         .bind(kb)
         .fetch_one(&pool)
@@ -151,7 +151,7 @@ async fn decide_pair(
         assert_eq!(calls, if second_look { 2 } else { 1 });
         if governance || second_look {
             let (action, status, merge_id, reason): (String, String, Option<Uuid>, Option<String>) =
-                sqlx::query_as("SELECT action, status, merge_id, reason FROM agent_decisions WHERE kb_id=$1")
+                sqlx::query_as("SELECT action, status, merge_id, reason FROM agent_decisions WHERE kb_id=?")
                     .bind(kb)
                     .fetch_one(&pool)
                     .await?;
@@ -169,13 +169,13 @@ async fn decide_pair(
         }
         if held && !governance {
             // 缓存的模型判决重放时也得再查一次来源，不能直接沿用
-            sqlx::query("UPDATE resolution_reviews SET stage='adjudicating' WHERE id=$1")
+            sqlx::query("UPDATE resolution_reviews SET stage='adjudicating' WHERE id=?")
                 .bind(review)
                 .execute(&pool)
                 .await?;
             adjudicate_entities(&state, kb).await?;
             let replay: (String, String, String) =
-                sqlx::query_as("SELECT status, stage, reason FROM resolution_reviews WHERE id=$1")
+                sqlx::query_as("SELECT status, stage, reason FROM resolution_reviews WHERE id=?")
                     .bind(review)
                     .fetch_one(&pool)
                     .await?;
@@ -186,23 +186,23 @@ async fn decide_pair(
             assert_eq!(server.received_requests().await.unwrap().len(), calls);
 
             // 关掉声明后，缓存的判决直接放行，不再调用模型
-            sqlx::query("UPDATE sources SET config='{}'::jsonb WHERE id=$1")
+            sqlx::query("UPDATE sources SET config=CAST('{}' AS JSON) WHERE id=?")
                 .bind(source)
                 .execute(&pool)
                 .await?;
-            sqlx::query("UPDATE resolution_reviews SET stage='adjudicating' WHERE id=$1")
+            sqlx::query("UPDATE resolution_reviews SET stage='adjudicating' WHERE id=?")
                 .bind(review)
                 .execute(&pool)
                 .await?;
             adjudicate_entities(&state, kb).await?;
             let status: String =
-                sqlx::query_scalar("SELECT status FROM resolution_reviews WHERE id=$1")
+                sqlx::query_scalar("SELECT status FROM resolution_reviews WHERE id=?")
                     .bind(review)
                     .fetch_one(&pool)
                     .await?;
             assert_eq!(status, "merged");
             let live: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM entities WHERE kb_id=$1 AND merged_into IS NULL",
+                "SELECT count(*) FROM entities WHERE kb_id=? AND merged_into IS NULL",
             )
             .bind(kb)
             .fetch_one(&pool)
@@ -213,11 +213,11 @@ async fn decide_pair(
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

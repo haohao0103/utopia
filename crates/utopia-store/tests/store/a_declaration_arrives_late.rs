@@ -10,7 +10,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆。
 
 use chrono::{DateTime, TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::temporal;
 use uuid::Uuid;
 
@@ -32,7 +32,7 @@ fn day(y: i32, m: u32, d: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap()
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let (leads, salary) = (Uuid::now_v7(), Uuid::now_v7());
@@ -43,41 +43,41 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'late-declaration-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'late-declaration-test')")
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'late-declaration-test')",
+        "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'late-declaration-test')",
     )
     .bind(ws)
     .bind(org)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'late-declaration-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'late-declaration-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'leads', 'leads')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'leads', 'leads')",
     )
     .bind(leads)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, unit)
-         VALUES ($1, $2, 'salary', 'salary', 'attribute', 'number', 'CNY')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, unit)
+         VALUES (?, ?, 'salary', 'salary', 'attribute', 'number', 'CNY')",
     )
     .bind(salary)
     .bind(kb)
@@ -91,7 +91,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (lin, "Lin Zhao"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -115,7 +115,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 
 /// 一条开放的关系事实，起点按天。
 async fn edge(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     s: Uuid,
     p: Uuid,
@@ -125,7 +125,7 @@ async fn edge(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, valid_from, valid_from_precision)
-         VALUES ($1, $2, $3, $4, $5, $6, 'day')",
+         VALUES (?, ?, ?, ?, ?, ?, 'day')",
     )
     .bind(id)
     .bind(kb)
@@ -140,7 +140,7 @@ async fn edge(
 
 /// 一条开放的属性事实，值走 `object_value`。
 async fn attr(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     s: Uuid,
     p: Uuid,
@@ -150,7 +150,7 @@ async fn attr(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value, valid_from, valid_from_precision)
-         VALUES ($1, $2, $3, $4, $5, $6, 'day')",
+         VALUES (?, ?, ?, ?, ?, ?, 'day')",
     )
     .bind(id)
     .bind(kb)
@@ -165,14 +165,14 @@ async fn attr(
 
 /// 一条谓词上还活着的事实：(主语名, 起点, 终点)，按起点排。
 async fn live(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     p: Uuid,
 ) -> anyhow::Result<Vec<(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>> {
     Ok(sqlx::query_as(
         "SELECT e.canonical_name, f.valid_from, f.valid_to
          FROM facts f JOIN entities e ON e.id = f.subject_id
-         WHERE f.kb_id = $1 AND f.predicate_id = $2 AND f.invalidated_at IS NULL
+         WHERE f.kb_id = ? AND f.predicate_id = ? AND f.invalidated_at IS NULL
          ORDER BY f.valid_from",
     )
     .bind(kb)
@@ -186,7 +186,7 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -245,7 +245,7 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
         assert_eq!(live(&pool, f.kb, f.leads).await?.len(), 3);
 
         // —— 声明宾语侧唯一，对账 ——
-        sqlx::query("UPDATE relation_types SET inverse_functional = TRUE WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET inverse_functional = 1 WHERE id = ?")
             .bind(f.leads)
             .execute(&pool)
             .await?;
@@ -262,7 +262,7 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
         );
         // 被改写的原行还在，记录轴倒回去看得见
         let invalidated: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM facts WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NOT NULL",
+            "SELECT count(*) FROM facts WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NOT NULL",
         )
         .bind(f.kb)
         .bind(f.leads)
@@ -279,7 +279,7 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
             .all(|c| c.predicate_id != f.leads));
 
         // —— 属性走主语侧 ——
-        sqlx::query("UPDATE relation_types SET functional = TRUE WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET functional = 1 WHERE id = ?")
             .bind(f.salary)
             .execute(&pool)
             .await?;
@@ -287,8 +287,8 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
         assert_eq!((r.corrected.len(), r.conflicts), (1, 0));
         let closed: Option<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT valid_to FROM facts
-             WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NULL
-               AND object_value->>'value' = '28000'",
+             WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NULL
+               AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = '28000'",
         )
         .bind(f.kb)
         .bind(f.salary)
@@ -300,11 +300,11 @@ async fn a_succession_closes_once_someone_declares_it() -> anyhow::Result<()> {
     .await;
 
     // 先删库再删 org：pending_facts.proposed_by 之类不级联到 org
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

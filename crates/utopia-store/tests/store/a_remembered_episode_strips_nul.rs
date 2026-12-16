@@ -6,7 +6,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -14,19 +14,19 @@ async fn a_nul_in_a_remembered_episode_is_stripped_before_chunks_text() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     for (q, vals) in [
         (
-            "INSERT INTO organizations (id, name) VALUES ($1, 'remember-nul-test')",
+            "INSERT INTO organizations (id, name) VALUES (?, 'remember-nul-test')",
             vec![org],
         ),
         (
-            "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'remember-nul-test')",
+            "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'remember-nul-test')",
             vec![ws, org],
         ),
         (
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'remember-nul-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'remember-nul-test')",
             vec![kb, ws],
         ),
     ] {
@@ -44,7 +44,7 @@ async fn a_nul_in_a_remembered_episode_is_stripped_before_chunks_text() -> anyho
         utopia_store::memory::append_episode(&pool, kb, raw, chrono::Utc::now()).await?;
 
     let (text, char_end): (String, i32) =
-        sqlx::query_as("SELECT text, char_end FROM chunks WHERE id = $1")
+        sqlx::query_as("SELECT text, char_end FROM chunks WHERE id = ?")
             .bind(chunk)
             .fetch_one(&pool)
             .await?;
@@ -63,7 +63,7 @@ async fn a_nul_in_a_remembered_episode_is_stripped_before_chunks_text() -> anyho
         "char_end 用的是剥完的那份，不是入库前的那份"
     );
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -8,7 +8,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject};
 use utopia_store::time_mentions;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ struct Fixture {
     chunk_b: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (acme, beta, carol) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (src, doc, chunk_a, chunk_b) = (
@@ -36,39 +36,39 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(ORG)
         .execute(pool)
         .await?;
     for (id, name) in [(acme, "Acme"), (beta, "Beta"), (carol, "Carol")] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name, attrs) VALUES (?, ?, ?, CAST('{}' AS JSON))")
             .bind(id)
             .bind(kb)
             .bind(name)
             .execute(pool)
             .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, '临时来源')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, '临时来源', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'deal.md', 'timeresolution', 'ready')",
+         VALUES (?, ?, ?, 'deal.md', 'timeresolution', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -77,7 +77,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, seq, text) in [(chunk_a, 0i32, TEXT_A), (chunk_b, 1i32, TEXT_B)] {
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -116,10 +116,10 @@ struct Span {
     valid_to_precision: Option<String>,
 }
 
-async fn span_of(pool: &PgPool, fact: Uuid) -> anyhow::Result<Span> {
+async fn span_of(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<Span> {
     Ok(sqlx::query_as(
         "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision
-         FROM facts WHERE id = $1",
+         FROM facts WHERE id = ?",
     )
     .bind(fact)
     .fetch_one(pool)
@@ -131,8 +131,8 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -235,7 +235,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
         );
 
         // 作废的陈述不在等着读的名单里
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(founded)
             .execute(&pool)
             .await?;
@@ -311,7 +311,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
             (Some(day(2019, 1, 1)), Some("year"))
         );
         let resolved_at: Vec<Option<DateTime<Utc>>> =
-            sqlx::query_scalar("SELECT resolved_at FROM time_mentions WHERE fact_id = $1")
+            sqlx::query_scalar("SELECT resolved_at FROM time_mentions WHERE fact_id = ?")
                 .bind(fact)
                 .fetch_all(&pool)
                 .await?;
@@ -408,7 +408,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
         // 这篇文档没说自己是哪天的，陈述没有见证（0064 决定 5），锚点取账本记下它的那一刻
         let anchored: (bool,) = sqlx::query_as(
             "SELECT attested_to IS NOT NULL AND attested_to = COALESCE(attested_from, recorded_at)
-             FROM facts WHERE id = $1",
+             FROM facts WHERE id = ?",
         )
         .bind(fact)
         .fetch_one(&pool)
@@ -429,7 +429,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
             }
         );
         let anchored: (bool,) =
-            sqlx::query_as("SELECT attested_to IS NOT NULL FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT attested_to IS NOT NULL FROM facts WHERE id = ?")
                 .bind(fact)
                 .fetch_one(&pool)
                 .await?;
@@ -437,7 +437,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
 
         // 4. 类型化的行不归它写：一行不改
         let typed = Uuid::now_v7();
-        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id) VALUES (?, ?, ?, ?)")
             .bind(typed)
             .bind(f.kb)
             .bind(f.acme)
@@ -480,7 +480,7 @@ async fn a_mention_is_read_then_computed_then_written_to_the_open_row() -> anyho
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;

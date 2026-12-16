@@ -4,7 +4,7 @@ use axum::{
     Router,
 };
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::sync::Arc;
 use tower::ServiceExt;
 use utopia_store::graph;
@@ -50,8 +50,8 @@ async fn editor_adds_regression_case_while_viewer_and_cross_kb_statement_are_rej
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, workspace, kb, foreign_kb, editor, viewer, subject, object, foreign_entity, property) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -67,21 +67,21 @@ async fn editor_adds_regression_case_while_viewer_and_cross_kb_statement_are_rej
     // Only locally generated UUIDs are interpolated into this fixture.
     sqlx::raw_sql(&format!(
         r#"
-        INSERT INTO organizations(id,name) VALUES ('{org}','case-route-test');
-        INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','case-route-test');
+        INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'case-route-test');
+        INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{workspace}'),UUID_TO_BIN('{org}'),'case-route-test');
         INSERT INTO knowledge_bases(id,workspace_id,name,visibility) VALUES
-            ('{kb}','{workspace}','case-route-test','restricted'),
-            ('{foreign_kb}','{workspace}','foreign-case-route-test','restricted');
+            (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{workspace}'),'case-route-test','restricted'),
+            (UUID_TO_BIN('{foreign_kb}'),UUID_TO_BIN('{workspace}'),'foreign-case-route-test','restricted');
         INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES
-            ('{editor}','{org}','{editor}@example.test','unused','Editor'),
-            ('{viewer}','{org}','{viewer}@example.test','unused','Viewer');
+            (UUID_TO_BIN('{editor}'),UUID_TO_BIN('{org}'),'{editor}@example.test','unused','Editor'),
+            (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{org}'),'{viewer}@example.test','unused','Viewer');
         INSERT INTO kb_members(kb_id,user_id,role) VALUES
-            ('{kb}','{editor}','editor'), ('{kb}','{viewer}','viewer');
+            (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{editor}'),'editor'), (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{viewer}'),'viewer');
         INSERT INTO entities(id,kb_id,canonical_name) VALUES
-            ('{subject}','{kb}','Alice'), ('{object}','{kb}','Acme'),
-            ('{foreign_entity}','{foreign_kb}','Foreign entity');
-        INSERT INTO relation_types(id,kb_id,key,label,kind) VALUES
-            ('{property}','{kb}','worksFor','works for','relation');
+            (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'Alice'), (UUID_TO_BIN('{object}'),UUID_TO_BIN('{kb}'),'Acme'),
+            (UUID_TO_BIN('{foreign_entity}'),UUID_TO_BIN('{foreign_kb}'),'Foreign entity');
+        INSERT INTO relation_types(id,kb_id,`key`,label,kind) VALUES
+            (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'worksFor','works for','relation');
         "#
     ))
     .execute(&pool)
@@ -128,9 +128,9 @@ async fn editor_adds_regression_case_while_viewer_and_cross_kb_statement_are_rej
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
         let id: Uuid = serde_json::from_value(body["id"].clone())?;
         let saved: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ontology_regression_cases WHERE id=$1 AND kb_id=$2
-             AND statement_id=$3 AND expected_property_id=$4 AND expected_direction='forward'
-             AND created_by=$5 AND origin='person')",
+            "SELECT EXISTS(SELECT 1 FROM ontology_regression_cases WHERE id=? AND kb_id=?
+             AND statement_id=? AND expected_property_id=? AND expected_direction='forward'
+             AND created_by=? AND origin='person')",
         )
         .bind(id)
         .bind(kb)
@@ -282,7 +282,7 @@ async fn editor_adds_regression_case_while_viewer_and_cross_kb_statement_are_rej
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -294,8 +294,8 @@ async fn viewer_reads_only_live_cases_in_the_authorized_kb() -> anyhow::Result<(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (
         org,
         workspace,
@@ -319,19 +319,19 @@ async fn viewer_reads_only_live_cases_in_the_authorized_kb() -> anyhow::Result<(
     );
     sqlx::raw_sql(&format!(
         r#"
-        INSERT INTO organizations(id,name) VALUES ('{org}','case-list-test');
-        INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','case-list-test');
+        INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'case-list-test');
+        INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{workspace}'),UUID_TO_BIN('{org}'),'case-list-test');
         INSERT INTO knowledge_bases(id,workspace_id,name,visibility) VALUES
-            ('{kb}','{workspace}','case-list-test','restricted'),
-            ('{foreign_kb}','{workspace}','foreign-case-list-test','restricted');
+            (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{workspace}'),'case-list-test','restricted'),
+            (UUID_TO_BIN('{foreign_kb}'),UUID_TO_BIN('{workspace}'),'foreign-case-list-test','restricted');
         INSERT INTO users(id,org_id,email,password_hash,display_name)
-            VALUES ('{viewer}','{org}','{viewer}@example.test','unused','Viewer');
-        INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{viewer}','viewer');
+            VALUES (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{org}'),'{viewer}@example.test','unused','Viewer');
+        INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{viewer}'),'viewer');
         INSERT INTO entities(id,kb_id,canonical_name) VALUES
-            ('{subject}','{kb}','Alice'), ('{foreign_subject}','{foreign_kb}','Foreign');
-        INSERT INTO relation_types(id,kb_id,key,label,kind) VALUES
-            ('{property}','{kb}','knows','knows','relation'),
-            ('{foreign_property}','{foreign_kb}','foreign','foreign','relation');
+            (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'Alice'), (UUID_TO_BIN('{foreign_subject}'),UUID_TO_BIN('{foreign_kb}'),'Foreign');
+        INSERT INTO relation_types(id,kb_id,`key`,label,kind) VALUES
+            (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'knows','knows','relation'),
+            (UUID_TO_BIN('{foreign_property}'),UUID_TO_BIN('{foreign_kb}'),'foreign','foreign','relation');
         "#
     ))
     .execute(&pool)
@@ -357,10 +357,10 @@ async fn viewer_reads_only_live_cases_in_the_authorized_kb() -> anyhow::Result<(
         }
         let cached = json!({"passed": true, "human_bound": true, "actual_property_id": property,
             "actual_direction": "forward", "status": "bound"});
-        sqlx::query("UPDATE ontology_regression_cases SET last_result=$2,last_checked_at=now() WHERE kb_id=$1")
-            .bind(kb).bind(&cached).execute(&pool).await?;
+        sqlx::query("UPDATE ontology_regression_cases SET last_result=?,last_checked_at=now(6) WHERE kb_id=?")
+            .bind(&cached).bind(kb).execute(&pool).await?;
         let checked_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "SELECT last_checked_at FROM ontology_regression_cases WHERE kb_id=$1",
+            "SELECT last_checked_at FROM ontology_regression_cases WHERE kb_id=?",
         ).bind(kb).fetch_one(&pool).await?;
         let directory = tempfile::tempdir()?;
         let config = utopia_core::config::AppConfig {
@@ -388,10 +388,10 @@ async fn viewer_reads_only_live_cases_in_the_authorized_kb() -> anyhow::Result<(
             }
         }
         let unchanged: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "SELECT last_checked_at FROM ontology_regression_cases WHERE kb_id=$1",
+            "SELECT last_checked_at FROM ontology_regression_cases WHERE kb_id=?",
         ).bind(kb).fetch_one(&pool).await?;
         anyhow::ensure!(unchanged == checked_at);
-        sqlx::query("UPDATE facts SET invalidated_at=now() WHERE id=$1").bind(statement).execute(&pool).await?;
+        sqlx::query("UPDATE facts SET invalidated_at=now(6) WHERE id=?").bind(statement).execute(&pool).await?;
         let response = app.oneshot(Request::builder()
             .uri(format!("/api/v1/kbs/{kb}/ontology/regressions"))
             .header("authorization", format!("Bearer {token}"))
@@ -401,7 +401,7 @@ async fn viewer_reads_only_live_cases_in_the_authorized_kb() -> anyhow::Result<(
         anyhow::ensure!(body["cases"] == json!([]));
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

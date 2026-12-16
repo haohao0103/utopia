@@ -2,7 +2,7 @@
 //! review page is assembled in batches. Exercise the SQL against a real DB.
 
 use chrono::{Duration, TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::ReviewItem;
 use utopia_store::resolution::{self, TypeFilter};
 use uuid::Uuid;
@@ -16,18 +16,18 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, other_kb) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'review-page-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'review-page-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'review-page-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'review-page-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
@@ -36,7 +36,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
     let run = async {
         for base in [kb, other_kb] {
             sqlx::query(
-                "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'review-page-test')",
+                "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'review-page-test')",
             )
             .bind(base)
             .bind(ws)
@@ -46,7 +46,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
         let (person, company, relation) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         for (id, key, label) in [(person, "person", "Person"), (company, "company", "Company")] {
             sqlx::query(
-                "INSERT INTO entity_types (id, kb_id, key, label, color) VALUES ($1, $2, $3, $4, '#123456')",
+                "INSERT INTO entity_types (id, kb_id, `key`, label, color) VALUES (?, ?, ?, ?, '#123456')",
             )
             .bind(id)
             .bind(kb)
@@ -56,7 +56,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
             .await?;
         }
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'knows', 'Knows')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'knows', 'Knows')",
         )
         .bind(relation)
         .bind(kb)
@@ -73,8 +73,8 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
             (other_b, other_kb, None, "Beta", None),
         ] {
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name, disambiguator)
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name, disambiguator, attrs)
+                 VALUES (?, ?, ?, ?, ?, CAST('{}' AS JSON))",
             )
             .bind(id)
             .bind(base)
@@ -96,7 +96,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
                 sqlx::query(
                     "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value,
                                         recorded_at, invalidated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(Uuid::now_v7())
                 .bind(kb)
@@ -125,23 +125,13 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
                     "INSERT INTO facts (id, kb_id, subject_id, predicate_id, phrase, object_id,
                                         object_value, confidence, recorded_at, invalidated_at,
                                         valid_from, valid_from_precision, valid_to, valid_to_precision)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                             CASE WHEN $11 < 2 THEN '2020-01-01'::timestamptz END,
-                             CASE WHEN $11 < 2 THEN 'month' END,
-                             CASE WHEN $11 = 0 THEN '2021-02-01'::timestamptz END,
-                             CASE WHEN $11 = 0 THEN 'month' END)",
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                             CASE WHEN ? < 2 THEN CAST('2020-01-01' AS DATETIME) END,
+                             CASE WHEN ? < 2 THEN 'month' END,
+                             CASE WHEN ? = 0 THEN CAST('2021-02-01' AS DATETIME) END,
+                             CASE WHEN ? = 0 THEN 'month' END)",
                 )
-                .bind(Uuid::now_v7())
-                .bind(kb)
-                .bind(subject)
-                .bind((i != 2).then_some(relation))
-                .bind((i == 2).then_some("works alongside"))
-                .bind(object)
-                .bind((i == 3).then(|| serde_json::json!({"value": "text"})))
-                .bind(confidence)
-                .bind(at + Duration::seconds(10 - i as i64))
-                .bind((i == 6).then_some(at + Duration::days(1)))
-                .bind(i as i32)
+                .bind(Uuid::now_v7()).bind(kb).bind(subject).bind((i != 2).then_some(relation)).bind((i == 2).then_some("works alongside")).bind(object).bind((i == 3).then(|| serde_json::json!({"value": "text"}))).bind(confidence).bind(at + Duration::seconds(10 - i as i64)).bind((i == 6).then_some(at + Duration::days(1))).bind((i as i32).clone()).bind((i as i32).clone()).bind((i as i32).clone()).bind((i as i32).clone())
                 .execute(&pool)
                 .await?;
             }
@@ -164,7 +154,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
             sqlx::query(
                 "INSERT INTO resolution_reviews (id, kb_id, left_id, right_id, stage, status,
                                                  score, reason, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0.8, 'namesake', $7)",
+                 VALUES (?, ?, ?, ?, ?, ?, 0.8, 'namesake', ?)",
             )
             .bind(reviews[i])
             .bind(base)
@@ -186,8 +176,8 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
         ] {
             sqlx::query(
                 "INSERT INTO agent_decisions (id, kb_id, run_id, target_kind, target_id,
-                                              action, confidence, reason, status)
-                 VALUES ($1, $2, $3, 'review', $4, $5, 0.75, 'evidence', $6)",
+                                              action, confidence, reason, status, precedents, trace)
+                 VALUES (?, ?, ?, 'review', ?, ?, 0.75, 'evidence', ?, CAST('[]' AS JSON), CAST('[]' AS JSON))",
             )
             .bind(id)
             .bind(kb)
@@ -275,11 +265,11 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = ANY($1)")
-        .bind([kb, other_kb])
+    sqlx::query("DELETE FROM knowledge_bases WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+        .bind(utopia_store::json_array(&[kb, other_kb]))
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

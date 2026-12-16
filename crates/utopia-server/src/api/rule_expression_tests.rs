@@ -15,8 +15,8 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb, user, class, input, output) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -40,13 +40,13 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
         "test-only".into(),
     );
     let result = async {
-        sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES('{org}','metadata-test');
-        INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','metadata-test');
-        INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','metadata-test');
-        INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES('{user}','{org}','{user}@example.test','unused','Test');
-        INSERT INTO kb_members(kb_id,user_id,role) VALUES('{kb}','{user}','editor');
-        INSERT INTO entity_types(id,kb_id,key,label) VALUES('{class}','{kb}','thing','Thing');
-        INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES('{input}','{kb}','input','Input','attribute','number'),('{output}','{kb}','output','Output','attribute','number');"))
+        sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'metadata-test');
+        INSERT INTO workspaces(id,org_id,name) VALUES(UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'metadata-test');
+        INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'metadata-test');
+        INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@example.test','unused','Test');
+        INSERT INTO kb_members(kb_id,user_id,role) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor');
+        INSERT INTO entity_types(id,kb_id,`key`,label) VALUES(UUID_TO_BIN('{class}'),UUID_TO_BIN('{kb}'),'thing','Thing');
+        INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES(UUID_TO_BIN('{input}'),UUID_TO_BIN('{kb}'),'input','Input','attribute','number'),(UUID_TO_BIN('{output}'),UUID_TO_BIN('{kb}'),'output','Output','attribute','number');"))
             .execute(&pool).await?;
         let token = crate::auth::issue_token(&state, user)?;
         let call = |method: &'static str, path: String, body: Value| {
@@ -68,12 +68,12 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
         let id = created["id"].as_str().unwrap();
         let path = format!("{base}/{id}");
         let entity = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES($1,$2,$3,'Subject')")
+        sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES(?,?,?,'Subject')")
             .bind(entity).bind(kb).bind(class).execute(&pool).await?;
         let mut facts = Vec::new();
         for (predicate, value) in [(input,100), (output,40)] {
             let fact = Uuid::now_v7();
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_from_precision,confidence) VALUES($1,$2,$3,$4,$5,'2023-01-01','day',0.9)")
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_from_precision,confidence) VALUES(?,?,?,?,?,'2023-01-01','day',0.9)")
                 .bind(fact).bind(kb).bind(entity).bind(predicate).bind(json!({"value":value})).execute(&pool).await?;
             facts.push(fact);
         }
@@ -86,7 +86,7 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
             let report = utopia_store::reasoning::materialize(&pool,kb).await?;
             anyhow::ensure!(report.rule_hits == hits, "{op}: {report:?}");
             if hits == 1 {
-                let premises: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT fd.premise_fact_id FROM fact_derivations fd JOIN derived_facts d ON d.id=fd.derived_fact_id WHERE d.kb_id=$1 AND d.invalidated_at IS NULL AND fd.premise_fact_id IS NOT NULL")
+                let premises: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT fd.premise_fact_id FROM fact_derivations fd JOIN derived_facts d ON d.id=fd.derived_fact_id WHERE d.kb_id=? AND d.invalidated_at IS NULL AND fd.premise_fact_id IS NOT NULL")
                     .bind(kb).fetch_all(&pool).await?;
                 anyhow::ensure!(facts.iter().all(|f| premises.contains(f)));
             }
@@ -104,8 +104,8 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
             anyhow::ensure!(call("GET",base.clone(),json!(null)).await?.1 == before);
         }
         let foreign_kb=Uuid::now_v7(); let foreign=Uuid::now_v7(); let relation=Uuid::now_v7();
-        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'foreign')").bind(foreign_kb).bind(ws).execute(&pool).await?;
-        sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind) VALUES($1,$2,'foreign','Foreign','attribute'),($3,$4,'edge','Edge','relation')")
+        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'foreign')").bind(foreign_kb).bind(ws).execute(&pool).await?;
+        sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind) VALUES(?,?,'foreign','Foreign','attribute'),(?,?,'edge','Edge','relation')")
             .bind(foreign).bind(foreign_kb).bind(relation).bind(kb).execute(&pool).await?;
         for (reference,code) in [(foreign,"unknown_predicate"),(relation,"not_an_attribute")] {
             let mut request=definition.clone(); request["name"]=json!("Rejected");
@@ -138,13 +138,13 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
         let fields: std::collections::HashMap<_,_> = ["amount", "channel", "recorded_on", "paid_amount", "channel_name", "recorded_month", "eligible"]
             .into_iter().map(|key| (key,Uuid::now_v7())).collect();
         for (key, datatype) in [("amount","text"),("channel","number"),("recorded_on","date"),("paid_amount","number"),("channel_name","text"),("recorded_month","date"),("eligible","text")] {
-            sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES($1,$2,$3,$3,'attribute',$4)")
-                .bind(fields[key]).bind(kb).bind(key).bind(datatype).execute(&pool).await?;
+            sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES(?,?,?,?,'attribute',?)")
+                .bind(fields[key]).bind(kb).bind((key).clone()).bind((key).clone()).bind(datatype).execute(&pool).await?;
         }
         let mut conversion_facts = std::collections::HashMap::new();
         for (key,value) in [("amount",json!("12550")),("channel",json!(1)),("recorded_on",json!("2024-03-01T00:30:00+08:00"))] {
             let fact = Uuid::now_v7();
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_from_precision,valid_to,valid_to_precision,confidence) VALUES($1,$2,$3,$4,$5,'2023-06-01','day','2024-06-01','day',0.9)")
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_from_precision,valid_to,valid_to_precision,confidence) VALUES(?,?,?,?,?,'2023-06-01','day','2024-06-01','day',0.9)")
                 .bind(fact).bind(kb).bind(entity).bind(fields[key]).bind(json!({"value":value})).execute(&pool).await?;
             conversion_facts.insert(key,fact);
         }
@@ -170,14 +170,14 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
         }
         let targets = vec![fields["paid_amount"],fields["channel_name"],fields["recorded_month"],fields["eligible"]];
         utopia_store::reasoning::materialize(&pool,kb).await?;
-        let results: Vec<(Uuid,Value,bool)> = sqlx::query_as("SELECT predicate_id,object_value->'value',valid_from='2023-06-01'::timestamptz AND valid_to='2024-06-01'::timestamptz FROM derived_facts WHERE kb_id=$1 AND subject_id=$2 AND predicate_id=ANY($3) AND invalidated_at IS NULL")
-            .bind(kb).bind(entity).bind(&targets).fetch_all(&pool).await?;
+        let results: Vec<(Uuid,Value,bool)> = sqlx::query_as("SELECT predicate_id,JSON_EXTRACT(object_value, '$.value'),valid_from=CAST('2023-06-01' AS DATETIME) AND valid_to=CAST('2024-06-01' AS DATETIME) FROM derived_facts WHERE kb_id=? AND subject_id=? AND predicate_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND invalidated_at IS NULL")
+            .bind(kb).bind(entity).bind(utopia_store::json_array(&&targets)).fetch_all(&pool).await?;
         anyhow::ensure!(results.len()==4,"conversion results: {results:?}");
         for (target,expected) in [("paid_amount",json!(125.5)),("channel_name",json!("app")),("recorded_month",json!("2024-02-01")),("eligible",json!("yes"))] {
             let result = results.iter().find(|r|r.0==fields[target]).unwrap();
             anyhow::ensure!(result.1==expected && result.2,"{target}: {result:?}");
         }
-        let premises: Vec<Uuid> = sqlx::query_scalar("SELECT fd.premise_fact_id FROM fact_derivations fd JOIN derived_facts d ON d.id=fd.derived_fact_id WHERE d.kb_id=$1 AND d.predicate_id=$2 AND d.invalidated_at IS NULL AND fd.premise_fact_id IS NOT NULL")
+        let premises: Vec<Uuid> = sqlx::query_scalar("SELECT fd.premise_fact_id FROM fact_derivations fd JOIN derived_facts d ON d.id=fd.derived_fact_id WHERE d.kb_id=? AND d.predicate_id=? AND d.invalidated_at IS NULL AND fd.premise_fact_id IS NOT NULL")
             .bind(kb).bind(fields["channel_name"]).fetch_all(&pool).await?;
         anyhow::ensure!(premises.len()==2 && premises.contains(&facts[0]) && premises.contains(&conversion_facts["channel"]));
 
@@ -187,13 +187,13 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
             "conclude_expr":{"expression":"CASE channel WHEN 1 THEN 'mobile' END"}});
         anyhow::ensure!(call("PATCH",channel_path.clone(),patch).await?.0.is_success());
         utopia_store::reasoning::materialize(&pool,kb).await?;
-        let labels: Vec<Value> = sqlx::query_scalar("SELECT object_value->'value' FROM derived_facts WHERE kb_id=$1 AND predicate_id=$2 AND invalidated_at IS NULL")
+        let labels: Vec<Value> = sqlx::query_scalar("SELECT JSON_EXTRACT(object_value, '$.value') FROM derived_facts WHERE kb_id=? AND predicate_id=? AND invalidated_at IS NULL")
             .bind(kb).bind(fields["channel_name"]).fetch_all(&pool).await?;
         anyhow::ensure!(labels==vec![json!("mobile")]);
-        let retired: i64 = sqlx::query_scalar("SELECT count(*) FROM derived_facts WHERE kb_id=$1 AND predicate_id=ANY($2) AND invalidated_at IS NOT NULL")
-            .bind(kb).bind(vec![fields["channel_name"],fields["eligible"]]).fetch_one(&pool).await?;
+        let retired: i64 = sqlx::query_scalar("SELECT count(*) FROM derived_facts WHERE kb_id=? AND predicate_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND invalidated_at IS NOT NULL")
+            .bind(kb).bind(utopia_store::json_array(&vec![fields["channel_name"],fields["eligible"]])).fetch_one(&pool).await?;
         anyhow::ensure!(retired==2);
-        let versions: Vec<Value> = sqlx::query_scalar("SELECT definition->'conclude_expr' FROM attribute_rule_versions WHERE rule_id=$1 ORDER BY seq")
+        let versions: Vec<Value> = sqlx::query_scalar("SELECT JSON_EXTRACT(definition, '$.conclude_expr') FROM attribute_rule_versions WHERE rule_id=? ORDER BY seq")
             .bind(conversion_rules["channel_name"]).fetch_all(&pool).await?;
         anyhow::ensure!(versions.len()==2 && versions.iter().all(|v|v.get("expression").is_none()));
         anyhow::ensure!(versions[0]["when"][0]["then"]=="app" && versions[1]["when"][0]["then"]=="mobile");
@@ -215,30 +215,29 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
         // Condition text uses the same compiler; scalar "5" above remains scalar.
         let conditions=json!([{"predicate_id":input,"op":"gt","operand":{"expression":"CAST(amount AS DOUBLE PRECISION) / 100"}}]);
         anyhow::ensure!(call("PATCH",path.clone(),json!({"conditions":conditions})).await?.0.is_success());
-        let stored: Value = sqlx::query_scalar("SELECT operand FROM attribute_rule_conditions WHERE rule_id=$1")
+        let stored: Value = sqlx::query_scalar("SELECT operand FROM attribute_rule_conditions WHERE rule_id=?")
             .bind(id.parse::<Uuid>()?).fetch_one(&pool).await?;
         anyhow::ensure!(stored["l"]["cast"]=="number" && stored.get("expression").is_none());
 
         // Invalid observations and an unmatched code remove the old results;
         // no zero, default date or stale downstream label survives recomputation.
         for (key,value) in [("amount",json!("not a number")),("channel",json!(9)),("recorded_on",json!("2024-02-30"))] {
-            sqlx::query("UPDATE facts SET object_value=$2 WHERE id=$1").bind(conversion_facts[key])
-                .bind(json!({"value":value})).execute(&pool).await?;
+            sqlx::query("UPDATE facts SET object_value=? WHERE id=?").bind(json!({"value":value})).bind(conversion_facts[key]).execute(&pool).await?;
         }
         utopia_store::reasoning::materialize(&pool,kb).await?;
-        let active: i64=sqlx::query_scalar("SELECT count(*) FROM derived_facts WHERE kb_id=$1 AND predicate_id=ANY($2) AND invalidated_at IS NULL")
-            .bind(kb).bind(&targets).fetch_one(&pool).await?;
+        let active: i64=sqlx::query_scalar("SELECT count(*) FROM derived_facts WHERE kb_id=? AND predicate_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND invalidated_at IS NULL")
+            .bind(kb).bind(utopia_store::json_array(&&targets)).fetch_one(&pool).await?;
         anyhow::ensure!(active==0);
         let foreign_request=json!({"name":"Foreign","subject_type_id":class,"conclusion":"computed","conclude_predicate_id":fields["paid_amount"],
             "conclude_expr":{"expression":"CAST(amount AS DOUBLE PRECISION) / 100"},"conditions":[{"predicate_id":input,"op":"present"}]});
         // An inaccessible base stays indistinguishable from a missing one.
         anyhow::ensure!(call("POST",format!("/api/v1/kbs/{foreign_kb}/rules"),foreign_request.clone()).await?.0==StatusCode::NOT_FOUND);
-        sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=$1").bind(user).execute(&pool).await?;
+        sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=?").bind(user).execute(&pool).await?;
         anyhow::ensure!(call("POST",base.clone(),foreign_request).await?.0==StatusCode::FORBIDDEN);
         anyhow::ensure!(call("POST",base.clone(),definition).await?.0 == StatusCode::FORBIDDEN);
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

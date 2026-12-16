@@ -4,11 +4,11 @@
 -- 识别留在本地、对话交给托管模型。服务是 MinerU（`mineru-api`）：先认版面再逐区域认字，
 -- 交回每个区域的页码和框，正是 `chunks.anchor` 的 `{"page", "bbox"}`。地址为空 = 关掉，
 -- 需要它的文件照第一刀降级。密钥跟另外两把一样入库即封印。
-ALTER TABLE llm_settings
-    ADD COLUMN ocr_base_url TEXT,
-    ADD COLUMN ocr_api_key  TEXT,
-    -- 服务端的后端（pipeline、vlm-auto-engine……）；空 = 用服务自己的默认
-    ADD COLUMN ocr_backend  TEXT;
+ALTER TABLE llm_settings ADD COLUMN ocr_base_url VARCHAR(255) ;
+
+ALTER TABLE llm_settings ADD COLUMN ocr_api_key VARCHAR(255) ;
+
+ALTER TABLE llm_settings ADD COLUMN ocr_backend VARCHAR(255);
 
 -- 正在读这份文件的远端任务。
 --
@@ -16,5 +16,4 @@ ALTER TABLE llm_settings
 -- 这里，处理任务挂回队列过一会儿再来问。进程重启、任务重排都从这里接着问，不重新提交。
 -- 形状：{"reader", "service", "task_id", "sha256", "submitted_at"}——`sha256` 对不上
 -- （文件换了版本）或 `service` 对不上（换了服务）就作废重交。读完、失败都清空
-ALTER TABLE documents
-    ADD COLUMN reader_task JSONB;
+ALTER TABLE documents ADD COLUMN reader_task JSON;

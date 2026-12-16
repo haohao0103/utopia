@@ -5,6 +5,55 @@ use tools::{ToolCtx, ToolResult};
 
 const CORRECTION: &str = "2026-03-20T12:00:00.123456Z";
 
+type JsonRow = sqlx::types::Json<Value>;
+
+/// OB 没有 `jsonb_agg(to_jsonb(t) ORDER BY ...)`：整行 JSON 逐行取回再拼数组。
+/// 列清单从 information_schema 现拼（见 [`utopia_store::test_db::rows_json_sql`]）。
+async fn kb_rows(
+    pool: &sqlx::MySqlPool,
+    table: &str,
+    where_sql: &str,
+    order_by: &str,
+    kb: Uuid,
+) -> anyhow::Result<Value> {
+    let sql = utopia_store::test_db::rows_json_sql(pool, table, where_sql, order_by).await?;
+    let rows: Vec<JsonRow> = sqlx::query_scalar(&sql).bind(kb).fetch_all(pool).await?;
+    Ok(utopia_store::test_db::json_array(rows))
+}
+
+/// jobs 没有 `kb_id` 列，只能按 payload 里的文本 uuid 找；显式 COLLATE 是为了不和
+/// 会话排序规则撞出 1267。
+const PAYLOAD_TEXT: &str = "CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '{key}')) AS CHAR) COLLATE utf8mb4_0900_as_cs";
+
+/// `payload->>'kb_id' = $1::text`
+async fn jobs_of_kb(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+    let where_sql = format!("({}) = ?", PAYLOAD_TEXT.replace("{key}", "$.kb_id"));
+    let sql = utopia_store::test_db::rows_json_sql(pool, "jobs", &where_sql, "id").await?;
+    let rows: Vec<JsonRow> = sqlx::query_scalar(&sql)
+        .bind(kb.to_string())
+        .fetch_all(pool)
+        .await?;
+    Ok(utopia_store::test_db::json_array(rows))
+}
+
+/// `payload->>'kb_id' = $1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $1)`
+async fn jobs_of_kb_or_documents(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+    let where_sql = format!(
+        "({kb_id}) = ? OR ({document_id}) IN
+           (SELECT CAST(BIN_TO_UUID(id) AS CHAR) COLLATE utf8mb4_0900_as_cs
+              FROM documents WHERE kb_id = ?)",
+        kb_id = PAYLOAD_TEXT.replace("{key}", "$.kb_id"),
+        document_id = PAYLOAD_TEXT.replace("{key}", "$.document_id"),
+    );
+    let sql = utopia_store::test_db::rows_json_sql(pool, "jobs", &where_sql, "id").await?;
+    let rows: Vec<JsonRow> = sqlx::query_scalar(&sql)
+        .bind(kb.to_string())
+        .bind(kb)
+        .fetch_all(pool)
+        .await?;
+    Ok(utopia_store::test_db::json_array(rows))
+}
+
 struct Fixture {
     state: AppState,
     org: Uuid,
@@ -29,13 +78,13 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
         Self::with_pool(pool).await.map(Some)
     }
 
     /// 同一份种子，池子由调用方给——连池参数的测试（比如最小池）走这里
-    async fn with_pool(pool: sqlx::PgPool) -> anyhow::Result<Self> {
-        utopia_store::db::migrate(&pool).await?;
+    async fn with_pool(pool: sqlx::MySqlPool) -> anyhow::Result<Self> {
+        utopia_store::db::migrate_mysql(&pool).await?;
         let dir = std::env::temp_dir().join(format!("utopia-mcp-{}", Uuid::now_v7()));
         let search = Arc::new(utopia_search::SearchIndex::open(&dir.join("search"))?);
         let config = utopia_core::config::AppConfig {
@@ -72,61 +121,60 @@ impl Fixture {
         // Interpolation is limited to locally generated UUIDs and the fixed timestamp.
         sqlx::raw_sql(&format!(
             r#"
-            INSERT INTO organizations(id,name) VALUES ('{org}','mcp-test');
-            INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','mcp-test');
+            INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'mcp-test');
+            INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'mcp-test');
             INSERT INTO users(id,org_id,email,password_hash,display_name)
-                VALUES ('{user}','{org}','{user}@example.test','unused','MCP reader');
+                VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@example.test','unused','MCP reader');
             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES
-                ('{kb}','{ws}','mcp-test'), ('{other_kb}','{ws}','other-base');
-            INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{user}','viewer');
-            INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{ty}','{kb}','thing','Thing');
-            INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES
-                ('{relation}','{kb}','works_for','works for','relation',NULL),
-                ('{attr}','{kb}','weight','weight','attribute','number');
-            INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at) VALUES
-                ('{subject}','{kb}','{ty}','Alice','2026-01-01'),
-                ('{object}','{kb}','{ty}','Acme','2026-01-01');
+                (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'mcp-test'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{ws}'),'other-base');
+            INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'viewer');
+            INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (UUID_TO_BIN('{ty}'),UUID_TO_BIN('{kb}'),'thing','Thing');
+            INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES
+                (UUID_TO_BIN('{relation}'),UUID_TO_BIN('{kb}'),'works_for','works for','relation',NULL),
+                (UUID_TO_BIN('{attr}'),UUID_TO_BIN('{kb}'),'weight','weight','attribute','number');
+            INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at, attrs) VALUES
+                (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ty}'),'Alice','2026-01-01', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{object}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ty}'),'Acme','2026-01-01', CAST('{{}}' AS JSON));
             INSERT INTO documents(id,kb_id,filename,sha256,created_at)
-                VALUES ('{document}','{kb}','orchard.md',repeat('0',64),'2026-01-01');
+                VALUES (UUID_TO_BIN('{document}'),UUID_TO_BIN('{kb}'),'orchard.md',repeat('0',64),'2026-01-01');
             INSERT INTO chunks(id,kb_id,document_id,seq,text,created_at) VALUES
-                ('{chunk}','{kb}','{document}',0,repeat('orchard ',120),'2026-01-01'),
-                ('{chunk2}','{kb}','{document}',1,'Alice works for Acme.','2026-01-01');
+                (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{document}'),0,repeat('orchard ',120),'2026-01-01'),
+                (UUID_TO_BIN('{chunk2}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{document}'),1,'Alice works for Acme.','2026-01-01');
             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,valid_from,
                 valid_from_precision,recorded_at,invalidated_at) VALUES
-                ('{fact}','{kb}','{subject}','{relation}','{object}','2026-01-01',
+                (UUID_TO_BIN('{fact}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{relation}'),UUID_TO_BIN('{object}'),'2026-01-01',
                  'day','2026-03-10','{correction}');
             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,valid_from,
                 valid_from_precision,recorded_at,supersedes) VALUES
-                ('{corrected}','{kb}','{subject}','{relation}','{object}','2026-02-01',
-                 'day','{correction}','{fact}');
+                (UUID_TO_BIN('{corrected}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{relation}'),UUID_TO_BIN('{object}'),'2026-02-01',
+                 'day','{correction}',UUID_TO_BIN('{fact}'));
             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,
                 valid_from_precision,recorded_at) VALUES
-                ('{attribute}','{kb}','{subject}','{attr}','{{"value":7,"unit":"kg"}}',
+                (UUID_TO_BIN('{attribute}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{attr}'),'{{"value":7,"unit":"kg"}}',
                  '2026-01-01','year','2026-03-10');
             INSERT INTO fact_evidence(fact_id,chunk_id,document_id,doc_version,quote) VALUES
-                ('{fact}','{chunk}','{document}',1,'Alice works for Acme.'),
-                ('{corrected}','{chunk}','{document}',1,'Alice works for Acme.'),
-                ('{corrected}','{chunk2}','{document}',1,'Alice works for Acme.');
+                (UUID_TO_BIN('{fact}'),UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{document}'),1,'Alice works for Acme.'),
+                (UUID_TO_BIN('{corrected}'),UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{document}'),1,'Alice works for Acme.'),
+                (UUID_TO_BIN('{corrected}'),UUID_TO_BIN('{chunk2}'),UUID_TO_BIN('{document}'),1,'Alice works for Acme.');
             INSERT INTO fact_qualifiers(fact_id,qualifier_type_id,value)
-                VALUES ('{corrected}','{attr}','{{"value":3,"unit":"kg"}}');
+                VALUES (UUID_TO_BIN('{corrected}'),UUID_TO_BIN('{attr}'),'{{"value":3,"unit":"kg"}}');
             INSERT INTO rules(id,kb_id,predicate_id,kind)
-                VALUES ('{rule}','{kb}','{relation}','symmetric');
+                VALUES (UUID_TO_BIN('{rule}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{relation}'),'symmetric');
             INSERT INTO derived_facts(id,kb_id,subject_id,predicate_id,object_id,rule_id,
                 derived_at,invalidated_at,valid_from,valid_from_precision) VALUES
-                ('{derived}','{kb}','{object}','{relation}','{subject}','{rule}',
+                (UUID_TO_BIN('{derived}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{object}'),UUID_TO_BIN('{relation}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{rule}'),
                  '2026-03-15','2026-04-01','2026-01-01','day');
             INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq)
-                VALUES ('{derived}','{fact}',0);
+                VALUES (UUID_TO_BIN('{derived}'),UUID_TO_BIN('{fact}'),0);
             INSERT INTO attribute_rules(id,kb_id,name,subject_type_id,conclusion,
                 conclude_predicate_id,conclude_value) VALUES
-                ('{business}','{kb}','Weight rule','{ty}','attribute','{attr}',
+                (UUID_TO_BIN('{business}'),UUID_TO_BIN('{kb}'),'Weight rule',UUID_TO_BIN('{ty}'),'attribute',UUID_TO_BIN('{attr}'),
                  '{{"value":8,"unit":"kg"}}');
             INSERT INTO derived_facts(id,kb_id,subject_id,predicate_id,object_value,
                 attribute_rule_id,derived_at,valid_from,valid_from_precision) VALUES
-                ('{derived_value}','{kb}','{subject}','{attr}','{{"value":8,"unit":"kg"}}',
-                 '{business}','2026-03-15','2026-01-01','day');
+                (UUID_TO_BIN('{derived_value}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{attr}'),'{{"value":8,"unit":"kg"}}',UUID_TO_BIN('{business}'),'2026-03-15','2026-01-01','day');
             INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq)
-                VALUES ('{derived_value}','{attribute}',0);
+                VALUES (UUID_TO_BIN('{derived_value}'),UUID_TO_BIN('{attribute}'),0);
         "#,
             org = f.org,
             ws = f.ws,
@@ -204,7 +252,7 @@ impl Fixture {
     }
 
     async fn clean(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.state.pool)
             .await?;
@@ -281,22 +329,23 @@ async fn record_axis_subseconds_survive_authenticated_rdf_export() -> anyhow::Re
             ("documents", "created_at", "deleted_at", f.document),
         ] {
             sqlx::query(&format!(
-                "UPDATE {table} SET {created}=$2,{deleted}=$3 WHERE id=$1"
+                "UPDATE {table} SET {created}=?,{deleted}=? WHERE id=?"
             ))
-            .bind(id)
             .bind(generated)
             .bind(invalidated)
+            .bind(id)
             .execute(&f.state.pool)
             .await?;
         }
-        let snapshot_sql = "SELECT jsonb_build_array(
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM facts t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM documents t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM derived_facts t WHERE kb_id=$1))";
-        let before: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        // OB 没有 jsonb_build_array / jsonb_agg(to_jsonb(t))：逐表取整行 JSON 再拼数组
+        async fn snapshot(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+            let mut parts = Vec::new();
+            for table in ["facts", "documents", "derived_facts"] {
+                parts.push(kb_rows(pool, table, "kb_id = ?", "id", kb).await?);
+            }
+            Ok(Value::Array(parts))
+        }
+        let before: Value = snapshot(&f.state.pool, f.kb).await?;
         let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
         let jwt = crate::auth::issue_token(&f.state, auth.user_id)?;
         let app = crate::api::router(f.state.clone(), &Default::default());
@@ -360,10 +409,7 @@ async fn record_axis_subseconds_survive_authenticated_rdf_export() -> anyhow::Re
             exports.push(quads);
         }
         anyhow::ensure!(exports[0] == exports[1], "formats disagree");
-        let after: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        let after: Value = snapshot(&f.state.pool, f.kb).await?;
         anyhow::ensure!(before == after, "export changed records");
         Ok(())
     }
@@ -394,20 +440,20 @@ async fn contest_state_survives_authenticated_rdf_export() -> anyhow::Result<()>
         );
         sqlx::raw_sql(&format!(
             "INSERT INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason)
-             VALUES ('{conflict}', '{kb}', '{fact}', '{corrected}', 'simultaneous');
+             VALUES (UUID_TO_BIN('{conflict}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{fact}'),UUID_TO_BIN('{corrected}'), 'simultaneous');
              INSERT INTO fact_conflicts
                  (id, kb_id, old_fact_id, new_fact_id, reason, status, resolution, resolved_at)
-             VALUES ('{settled}', '{kb}', '{attribute}', '{corrected}', 'no_time',
+             VALUES (UUID_TO_BIN('{settled}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{attribute}'),UUID_TO_BIN('{corrected}'), 'no_time',
                      'resolved', 'kept_both', '2026-03-21');
-             INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
-             VALUES ('{violation}', '{kb}', 'asymmetry', '{fact}', '{corrected}');
+             INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, detail, path)
+             VALUES (UUID_TO_BIN('{violation}'),UUID_TO_BIN('{kb}'), 'asymmetry',UUID_TO_BIN('{fact}'),UUID_TO_BIN('{corrected}'), CAST('{{}}' AS JSON), CAST('[]' AS JSON));
              INSERT INTO axiom_violations
-                 (id, kb_id, kind, left_fact, right_fact, status, resolution, decided_at)
-             VALUES ('{retired}', '{kb}', 'functional', '{fact}', '{fact}',
-                     'resolved', 'criterion_changed', '2026-03-22');
-             INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, path)
-             VALUES ('{cycle}', '{kb}', 'cycle', '{fact}', '{attribute}',
-                     '{{{fact},{corrected},{attribute}}}');",
+                 (id, kb_id, kind, left_fact, right_fact, status, resolution, decided_at, detail, path)
+             VALUES (UUID_TO_BIN('{retired}'),UUID_TO_BIN('{kb}'), 'functional',UUID_TO_BIN('{fact}'),UUID_TO_BIN('{fact}'),
+                     'resolved', 'criterion_changed', '2026-03-22', CAST('{{}}' AS JSON), CAST('[]' AS JSON));
+             INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, path, detail)
+             VALUES (UUID_TO_BIN('{cycle}'),UUID_TO_BIN('{kb}'), 'cycle',UUID_TO_BIN('{fact}'),UUID_TO_BIN('{attribute}'),
+                     JSON_ARRAY('{fact}','{corrected}','{attribute}'), CAST('{{}}' AS JSON));",
             kb = f.kb,
             fact = f.fact,
             corrected = f.corrected,
@@ -416,13 +462,14 @@ async fn contest_state_survives_authenticated_rdf_export() -> anyhow::Result<()>
         .execute(&f.state.pool)
         .await?;
         // 导出不许碰这两张表：它是只读快照，不是清陈的扳机
-        let snapshot_sql = "SELECT jsonb_build_array(
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM fact_conflicts t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM axiom_violations t WHERE kb_id=$1))";
-        let before: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        async fn snapshot(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+            let mut parts = Vec::new();
+            for table in ["fact_conflicts", "axiom_violations"] {
+                parts.push(kb_rows(pool, table, "kb_id = ?", "id", kb).await?);
+            }
+            Ok(Value::Array(parts))
+        }
+        let before: Value = snapshot(&f.state.pool, f.kb).await?;
         let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
         let jwt = crate::auth::issue_token(&f.state, auth.user_id)?;
         let app = crate::api::router(f.state.clone(), &Default::default());
@@ -573,10 +620,7 @@ async fn contest_state_survives_authenticated_rdf_export() -> anyhow::Result<()>
                 );
             }
         }
-        let after: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        let after: Value = snapshot(&f.state.pool, f.kb).await?;
         anyhow::ensure!(before == after, "export changed conflict/violation records");
         Ok(())
     }
@@ -598,18 +642,16 @@ async fn criterion_changed_is_not_a_human_disposition() -> anyhow::Result<()> {
     };
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         // 裁决要编辑权——fixture 里的成员是 viewer
-        sqlx::query("UPDATE kb_members SET role = 'editor' WHERE kb_id = $1")
+        sqlx::query("UPDATE kb_members SET role = 'editor' WHERE kb_id = ?")
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
         let violation = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
-             VALUES ($1, $2, 'functional', $3, $3)",
+            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, detail, path)
+             VALUES (?, ?, 'functional', ?, ?, CAST('{}' AS JSON), CAST('[]' AS JSON))",
         )
-        .bind(violation)
-        .bind(f.kb)
-        .bind(f.fact)
+        .bind(violation).bind(f.kb).bind((f.fact).clone()).bind((f.fact).clone())
         .execute(&f.state.pool)
         .await?;
         let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
@@ -635,7 +677,7 @@ async fn criterion_changed_is_not_a_human_disposition() -> anyhow::Result<()> {
         );
         let still_open: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM axiom_violations
-                            WHERE id = $1 AND status = 'open' AND resolution IS NULL)",
+                            WHERE id = ? AND status = 'open' AND resolution IS NULL)",
         )
         .bind(violation)
         .fetch_one(&f.state.pool)
@@ -664,9 +706,10 @@ async fn an_unresolvable_criterion_fails_the_export_closed() -> anyhow::Result<(
         // contest_integrity 要在第一个字节之前拦下
         let dangling = Uuid::now_v7();
         sqlx::query(&format!(
-            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, detail)
-             VALUES ('{}', '{}', 'derived_contradiction', '{}', '{}',
-                     '{{\"axiom\":\"self_loop\",\"predicate_id\":\"{dangling}\"}}'::jsonb)",
+            "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact, detail, path)
+             VALUES (UUID_TO_BIN('{}'), UUID_TO_BIN('{}'), 'derived_contradiction',
+                     UUID_TO_BIN('{}'), UUID_TO_BIN('{}'),
+                     CAST('{{\"axiom\":\"self_loop\",\"predicate_id\":\"{dangling}\"}}' AS JSON), CAST('[]' AS JSON))",
             Uuid::now_v7(),
             f.kb,
             f.fact,
@@ -711,11 +754,11 @@ async fn concurrent_exports_on_a_minimum_pool_still_record_their_audits() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    // 支持的最小池：两条连接。短的 acquire 超时只是为了不让失败的探测等太久——
-    // 断言不依赖时钟，依赖台账行在不在
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    // 支持的最小池：两条连接。acquire 超时只是为了不让失败的探测等太久——
+    // 断言不依赖时钟，依赖台账行在不在。OB 建连偶尔会慢过 400ms，要留够余量
+    let pool = utopia_store::test_db::options()
         .max_connections(2)
-        .acquire_timeout(std::time::Duration::from_millis(400))
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(&url)
         .await?;
     let f = Fixture::with_pool(pool).await?;
@@ -754,7 +797,7 @@ async fn concurrent_exports_on_a_minimum_pool_still_record_their_audits() -> any
 
     // 两份导出，两行台账——任何一份的审计被池子饿死这里都露馅
     let audits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE kb_id = $1 AND action = 'kb.exported'",
+        "SELECT COUNT(*) FROM audit_events WHERE kb_id = ? AND action = 'kb.exported'",
     )
     .bind(f.kb)
     .fetch_one(&f.state.pool)
@@ -818,7 +861,7 @@ async fn refused_and_executed_calls_are_each_audited_once() -> anyhow::Result<()
         }
         let rows: Vec<(Uuid, Uuid, String, Uuid, Value)> = sqlx::query_as(
             "SELECT kb_id, actor_id, target_kind, target_id, detail FROM audit_events
-             WHERE kb_id=$1 AND action='mcp.tool_called'",
+             WHERE kb_id=? AND action='mcp.tool_called'",
         )
         .bind(f.kb)
         .fetch_all(&f.state.pool)
@@ -893,7 +936,7 @@ async fn wrong_string_types_are_refused_and_audited_without_writing_memory() -> 
         return Ok(());
     };
     let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
-    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=$1 AND user_id=$2")
+    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=? AND user_id=?")
         .bind(f.kb)
         .bind(auth.user_id)
         .execute(&f.state.pool)
@@ -925,7 +968,7 @@ async fn wrong_string_types_are_refused_and_audited_without_writing_memory() -> 
             assert!(response.get("structuredContent").is_none());
             calls += 1;
             let audited: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM audit_events WHERE kb_id=$1 AND action='mcp.tool_called'",
+                "SELECT count(*) FROM audit_events WHERE kb_id=? AND action='mcp.tool_called'",
             )
             .bind(f.kb)
             .fetch_one(&f.state.pool)
@@ -934,7 +977,7 @@ async fn wrong_string_types_are_refused_and_audited_without_writing_memory() -> 
         }
     }
     let memories: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM documents WHERE kb_id=$1 AND external_key='memory:log'",
+        "SELECT count(*) FROM documents WHERE kb_id=? AND external_key='memory:log'",
     )
     .bind(f.kb)
     .fetch_one(&f.state.pool)
@@ -986,7 +1029,7 @@ async fn search_chunks_returns_chunk_and_document_ids_with_the_same_excerpt() ->
     for seq in 2..8 {
         let id = Uuid::now_v7();
         let text = format!("orchard section {seq}");
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (?,?,?,?,?)")
             .bind(id)
             .bind(f.kb)
             .bind(f.document)
@@ -1021,9 +1064,8 @@ async fn entity_fact_qualifier_text_preserves_the_stored_string() -> anyhow::Res
         return Ok(());
     };
     let value = json!({"value":"等级 \"A\" / C:\\reports\\a.txt\n第二行\""});
-    sqlx::query("UPDATE fact_qualifiers SET value=$2 WHERE fact_id=$1")
-        .bind(f.corrected)
-        .bind(&value)
+    sqlx::query("UPDATE fact_qualifiers SET value=? WHERE fact_id=?")
+        .bind(&value).bind(f.corrected)
         .execute(&f.state.pool)
         .await?;
     let result = f
@@ -1042,7 +1084,7 @@ async fn entity_fact_qualifier_text_preserves_the_stored_string() -> anyhow::Res
         .find(|fact| fact["id"] == f.corrected.to_string())
         .unwrap();
     assert_eq!(fact["qualifiers"][0]["value"], value);
-    let stored: Value = sqlx::query_scalar("SELECT value FROM fact_qualifiers WHERE fact_id=$1")
+    let stored: Value = sqlx::query_scalar("SELECT value FROM fact_qualifiers WHERE fact_id=?")
         .bind(f.corrected)
         .fetch_one(&f.state.pool)
         .await?;
@@ -1057,7 +1099,7 @@ async fn entity_facts_reads_back_a_statements_role_words() -> anyhow::Result<()>
     };
     sqlx::query(
         "INSERT INTO statement_qualifiers(fact_id,role,value,chunk_id)
-         VALUES ($1,'lines','{\"value\":\"10-42\"}'::jsonb,$2)",
+         VALUES (?,'lines',CAST('{\"value\":\"10-42\"}' AS JSON),?)",
     )
     .bind(f.corrected)
     .bind(f.chunk)
@@ -1089,8 +1131,8 @@ async fn entity_facts_keeps_identity_values_filters_and_both_clocks() -> anyhow:
     };
     let broker = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO relation_types(id,kb_id,key,label,kind)
-         VALUES ($1,$2,'broker','Broker','relation')",
+        "INSERT INTO relation_types(id,kb_id,`key`,label,kind)
+         VALUES (?,?,'broker','Broker','relation')",
     )
     .bind(broker)
     .bind(f.kb)
@@ -1098,7 +1140,7 @@ async fn entity_facts_keeps_identity_values_filters_and_both_clocks() -> anyhow:
     .await?;
     sqlx::query(
         "INSERT INTO fact_qualifiers(fact_id,qualifier_type_id,entity_id)
-         VALUES ($1,$2,$3)",
+         VALUES (?,?,?)",
     )
     .bind(f.corrected)
     .bind(broker)
@@ -1231,7 +1273,7 @@ async fn entity_facts_keeps_identity_values_filters_and_both_clocks() -> anyhow:
         .await?;
     assert_eq!(early["structuredContent"]["derived_facts"], json!([]));
     // Supplying a foreign entity UUID must not reveal its name or facts.
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Hidden')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (?,?,'Hidden', CAST('{}' AS JSON))")
         .bind(f.other_kb)
         .bind(f.other_kb)
         .execute(&f.state.pool)
@@ -1251,12 +1293,12 @@ async fn changes_shows_the_superseded_value_even_outside_the_window() -> anyhow:
         return Ok(());
     };
     let previous_employer = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Former employer')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (?,?,'Former employer', CAST('{}' AS JSON))")
         .bind(previous_employer)
         .bind(f.kb)
         .execute(&f.state.pool)
         .await?;
-    sqlx::query("UPDATE facts SET object_id=$1 WHERE id=$2")
+    sqlx::query("UPDATE facts SET object_id=? WHERE id=?")
         .bind(previous_employer)
         .bind(f.fact)
         .execute(&f.state.pool)
@@ -1288,14 +1330,15 @@ async fn entity_facts_pages_filtered_rows_without_repeating_time_ties() -> anyho
         sqlx::query(
             "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,
                                valid_from,valid_from_precision,recorded_at)
-             SELECT extra.id,f.kb_id,f.subject_id,f.predicate_id,
-                    jsonb_build_object('value',extra.n),f.valid_from,
+             SELECT UUID_TO_BIN(_j.id),f.kb_id,f.subject_id,f.predicate_id,
+                    JSON_OBJECT('value',_j.n),f.valid_from,
                     f.valid_from_precision,f.recorded_at
-             FROM facts f CROSS JOIN unnest($2::uuid[]) WITH ORDINALITY extra(id,n)
-             WHERE f.id=$1",
+             FROM facts f CROSS JOIN JSON_TABLE(CAST(? AS JSON), '$[*]'
+                    COLUMNS (id VARCHAR(36) PATH '$', n FOR ORDINALITY)) _j
+             WHERE f.id=?",
         )
+        .bind(utopia_store::json_array(&extra))
         .bind(f.attribute)
-        .bind(&extra)
         .execute(&f.state.pool)
         .await?;
         let mut expected = extra;
@@ -1432,23 +1475,28 @@ async fn changes_returns_fact_ids_and_a_reusable_correction_timestamp() -> anyho
         let at: chrono::DateTime<chrono::Utc> = change["at"].as_str().unwrap().parse()?;
         assert!(since <= at && at < until);
     }
+    // OB 没有 gen_random_uuid / generate_series / jsonb_build_object / ::timestamptz：
+    // 序号用递归 CTE 现造，uuid 用 UUID()，对象值用 JSON_OBJECT
     sqlx::query(
         "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,recorded_at)
-                 SELECT gen_random_uuid(),kb_id,subject_id,predicate_id,
-                        jsonb_build_object('value',n),'2026-03-21'::timestamptz
-                 FROM facts CROSS JOIN generate_series(1,41) n WHERE id=$1",
+                 SELECT UUID_TO_BIN(UUID()),f.kb_id,f.subject_id,f.predicate_id,
+                        JSON_OBJECT('value',n),CAST('2026-03-21' AS DATETIME)
+                 FROM facts f CROSS JOIN
+                      (WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 41)
+                       SELECT n FROM s) seq
+                 WHERE f.id=?",
     )
     .bind(f.attribute)
     .execute(&f.state.pool)
     .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM facts WHERE kb_id=$1 AND recorded_at='2026-03-21' ORDER BY id",
+        "SELECT id FROM facts WHERE kb_id=? AND recorded_at='2026-03-21' ORDER BY id",
     )
     .bind(f.kb)
     .fetch_all(&f.state.pool)
     .await?;
     // 同一事实同一时刻的两种事件恰好跨页；只按时间或事实 id 排都不够。
-    sqlx::query("UPDATE facts SET invalidated_at=recorded_at WHERE id=$1")
+    sqlx::query("UPDATE facts SET invalidated_at=recorded_at WHERE id=?")
         .bind(ids[39])
         .execute(&f.state.pool)
         .await?;
@@ -1535,14 +1583,14 @@ async fn opposite_directions_reach_authenticated_path_output() -> anyhow::Result
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         let (a, b, p) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label) VALUES ($1,$2,'supplies','supplies')",
+            "INSERT INTO relation_types(id,kb_id,`key`,label) VALUES (?,?,'supplies','supplies')",
         )
         .bind(p)
         .bind(f.kb)
         .execute(&f.state.pool)
         .await?;
         for (id, name) in [(a, "A"), (b, "B")] {
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,$3)")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (?,?,?, CAST('{}' AS JSON))")
                 .bind(id)
                 .bind(f.kb)
                 .bind(name)
@@ -1564,17 +1612,15 @@ async fn opposite_directions_reach_authenticated_path_output() -> anyhow::Result
             )
             .await?;
         }
-        let snapshot_sql = "SELECT jsonb_build_array(
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM facts t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM entities t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM relation_types t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM derived_facts t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM rules t WHERE kb_id=$1),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM jobs t WHERE payload->>'kb_id'=$1::text))";
-        let before: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        async fn snapshot(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+            let mut parts = Vec::new();
+            for table in ["facts", "entities", "relation_types", "derived_facts", "rules"] {
+                parts.push(kb_rows(pool, table, "kb_id = ?", "id", kb).await?);
+            }
+            parts.push(jobs_of_kb(pool, kb).await?);
+            Ok(Value::Array(parts))
+        }
+        let before: Value = snapshot(&f.state.pool, f.kb).await?;
         for (from, to, left, right) in [
             (a, b, "A —supplies→ B", "A ←supplies— B"),
             (b, a, "B —supplies→ A", "B ←supplies— A"),
@@ -1592,10 +1638,7 @@ async fn opposite_directions_reach_authenticated_path_output() -> anyhow::Result
             );
             anyhow::ensure!(text.contains("2 paths"), "unexpected path count: {text}");
         }
-        let after: Value = sqlx::query_scalar(snapshot_sql)
-            .bind(f.kb)
-            .fetch_one(&f.state.pool)
-            .await?;
+        let after: Value = snapshot(&f.state.pool, f.kb).await?;
         anyhow::ensure!(before == after, "path read changed business data");
         Ok(())
     }
@@ -1613,7 +1656,7 @@ async fn a_path_to_an_unknown_id_says_so() -> anyhow::Result<()> {
     };
     let (missing, foreign, loner) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Elsewhere'), ($3,$4,'Loner')",
+        "INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (?,?,'Elsewhere', CAST('{}' AS JSON)), (?,?,'Loner', CAST('{}' AS JSON))",
     )
     .bind(foreign)
     .bind(f.other_kb)
@@ -1665,7 +1708,7 @@ async fn missing_entities_and_empty_graph_reads_keep_their_results() -> anyhow::
         return Ok(());
     };
     let isolated = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Isolated')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (?,?,'Isolated', CAST('{}' AS JSON))")
         .bind(isolated)
         .bind(f.kb)
         .execute(&f.state.pool)
@@ -1739,7 +1782,7 @@ async fn remembered_clock_times_do_not_receive_the_date_only_offset() -> anyhow:
         return Ok(());
     };
     let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
-    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=$1 AND user_id=$2")
+    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=? AND user_id=?")
         .bind(f.kb)
         .bind(auth.user_id)
         .execute(&f.state.pool)
@@ -1799,7 +1842,7 @@ async fn remembered_clock_times_do_not_receive_the_date_only_offset() -> anyhow:
             .unwrap()
             .contains(&format!("(effective {echoed})")));
         let text: String = sqlx::query_scalar(
-            "SELECT text FROM chunks WHERE kb_id=$1 ORDER BY created_at DESC,seq DESC LIMIT 1",
+            "SELECT text FROM chunks WHERE kb_id=? ORDER BY created_at DESC,seq DESC LIMIT 1",
         )
         .bind(f.kb)
         .fetch_one(&f.state.pool)
@@ -1825,7 +1868,7 @@ async fn remembered_clock_times_do_not_receive_the_date_only_offset() -> anyhow:
         let time: chrono::DateTime<chrono::Utc> = echoed.parse()?;
         assert!(before <= time && time <= after);
         let text: String = sqlx::query_scalar(
-            "SELECT text FROM chunks WHERE kb_id=$1 ORDER BY created_at DESC,seq DESC LIMIT 1",
+            "SELECT text FROM chunks WHERE kb_id=? ORDER BY created_at DESC,seq DESC LIMIT 1",
         )
         .bind(f.kb)
         .fetch_one(&f.state.pool)
@@ -1835,10 +1878,10 @@ async fn remembered_clock_times_do_not_receive_the_date_only_offset() -> anyhow:
             format!("[{}] fallback", time.format("%Y-%m-%d %H:%M"))
         );
     }
-    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='memory_ingest' AND payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$1)")
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='memory_ingest' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id=?)")
         .bind(f.kb).fetch_one(&f.state.pool).await?;
     assert_eq!(queued, 15);
-    sqlx::query("DELETE FROM jobs WHERE kind='memory_ingest' AND payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$1)")
+    sqlx::query("DELETE FROM jobs WHERE kind='memory_ingest' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id=?)")
         .bind(f.kb).execute(&f.state.pool).await?;
     f.clean().await
 }
@@ -2026,15 +2069,15 @@ async fn declared_property_links_survive_authenticated_rdf_export() -> anyhow::R
                 )
                 .await?;
             }
-            let snapshot_sql = "SELECT jsonb_build_array(
-                (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM relation_types t WHERE kb_id=$1),
-                (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM facts t WHERE kb_id=$1),
-                (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM derived_facts t WHERE kb_id=$1),
-                (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM jobs t WHERE payload->>'kb_id'=$1::text))";
-            let before: Value = sqlx::query_scalar(snapshot_sql)
-                .bind(f.kb)
-                .fetch_one(&f.state.pool)
-                .await?;
+            async fn snapshot(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+                let mut parts = Vec::new();
+                for table in ["relation_types", "facts", "derived_facts"] {
+                    parts.push(kb_rows(pool, table, "kb_id = ?", "id", kb).await?);
+                }
+                parts.push(jobs_of_kb(pool, kb).await?);
+                Ok(Value::Array(parts))
+            }
+            let before: Value = snapshot(&f.state.pool, f.kb).await?;
             let mut exports = Vec::new();
             for (format, parser_format) in [
                 ("turtle", oxrdfio::RdfFormat::Turtle),
@@ -2086,10 +2129,7 @@ async fn declared_property_links_survive_authenticated_rdf_export() -> anyhow::R
                 exports.push(quads);
             }
             anyhow::ensure!(exports[0] == exports[1], "formats disagree");
-            let after: Value = sqlx::query_scalar(snapshot_sql)
-                .bind(f.kb)
-                .fetch_one(&f.state.pool)
-                .await?;
+            let after: Value = snapshot(&f.state.pool, f.kb).await?;
             anyhow::ensure!(
                 before == after,
                 "export changed stored declarations/facts/jobs"
@@ -2202,7 +2242,7 @@ async fn failed_reads_do_not_become_successful_empty_results() -> anyhow::Result
     }
     // Reconnect only for fixture cleanup.
     let mut f = f;
-    f.state.pool = sqlx::PgPool::connect(&utopia_store::test_db::url().unwrap()).await?;
+    f.state.pool = utopia_store::test_db::pool(&utopia_store::test_db::url().unwrap()).await?;
     f.clean().await
 }
 
@@ -2255,11 +2295,9 @@ async fn document_reads_continue_past_the_budget_in_chat_and_mcp() -> anyhow::Re
         ("界".repeat(23_999), "🦀CHECKSUM-TAIL"),
     ] {
         sqlx::query(
-            "UPDATE chunks SET text=CASE WHEN seq=0 THEN $2 ELSE $3 END WHERE document_id=$1",
+            "UPDATE chunks SET text=CASE WHEN seq=0 THEN ? ELSE ? END WHERE document_id=?",
         )
-        .bind(f.document)
-        .bind(format!(" \n{first_body}\n "))
-        .bind(format!(" \n{second_body}\n "))
+        .bind(format!(" \n{first_body}\n ")).bind(format!(" \n{second_body}\n ")).bind(f.document)
         .execute(&f.state.pool)
         .await?;
         let first_len = first_body.chars().count();
@@ -2359,7 +2397,7 @@ async fn document_offsets_preserve_defaults_and_report_invalid_or_finished_reads
     assert_eq!(step["status"], "invalid");
     assert_eq!(step["param"], "offset");
     let total: i64 = sqlx::query_scalar(
-        "SELECT sum(char_length(trim(text)))::bigint FROM chunks WHERE document_id=$1",
+        "SELECT CAST(sum(char_length(trim(text))) AS SIGNED) FROM chunks WHERE document_id=?",
     )
     .bind(f.document)
     .fetch_one(&f.state.pool)
@@ -2388,7 +2426,7 @@ async fn document_offsets_preserve_defaults_and_report_invalid_or_finished_reads
     assert!(!text.contains("section 1:"));
     assert!(text.contains("section 2:\nAlice works for Acme."));
     // An empty trailing chunk must not turn an exhausted read into an empty citation.
-    sqlx::query("UPDATE chunks SET text=' \n ' WHERE document_id=$1 AND seq=1")
+    sqlx::query("UPDATE chunks SET text=' \n ' WHERE document_id=? AND seq=1")
         .bind(f.document)
         .execute(&f.state.pool)
         .await?;
@@ -2424,7 +2462,7 @@ async fn document_reads_preserve_text_empty_and_unavailable_results() -> anyhow:
     let empty = Uuid::now_v7();
     for (id, kb) in [(foreign, f.other_kb), (empty, f.kb)] {
         sqlx::query(
-            "INSERT INTO documents(id,kb_id,filename,sha256) VALUES ($1,$2,'empty.md',repeat('1',64))",
+            "INSERT INTO documents(id,kb_id,filename,sha256) VALUES (?,?,'empty.md',repeat('1',64))",
         )
         .bind(id)
         .bind(kb)
@@ -2438,7 +2476,7 @@ async fn document_reads_preserve_text_empty_and_unavailable_results() -> anyhow:
         .unwrap()
         .contains("0 section(s):\n(no text)"));
 
-    sqlx::query("UPDATE documents SET deleted_at=now() WHERE id=$1")
+    sqlx::query("UPDATE documents SET deleted_at=now(6) WHERE id=?")
         .bind(f.document)
         .execute(&f.state.pool)
         .await?;
@@ -2476,7 +2514,7 @@ async fn failed_memory_writes_are_tool_errors() -> anyhow::Result<()> {
         .0;
     assert_eq!(denied["error"]["code"], -32601);
     let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
-    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=$1 AND user_id=$2")
+    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=? AND user_id=?")
         .bind(f.kb)
         .bind(auth.user_id)
         .execute(&f.state.pool)
@@ -2497,7 +2535,7 @@ async fn failed_memory_writes_are_tool_errors() -> anyhow::Result<()> {
         .as_str()
         .unwrap()
         .starts_with("Recorded the sentence"));
-    sqlx::query("DELETE FROM jobs WHERE kind='memory_ingest' AND payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$1)")
+    sqlx::query("DELETE FROM jobs WHERE kind='memory_ingest' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id=?)")
         .bind(f.kb).execute(&f.state.pool).await?;
     // As in failed_reads_do_not_become_successful_empty_results, close only this
     // fixture's pool. append_episode fails before writing or enqueueing anything.
@@ -2521,9 +2559,9 @@ async fn failed_memory_writes_are_tool_errors() -> anyhow::Result<()> {
         )
         .await,
     );
-    f.state.pool = sqlx::PgPool::connect(&utopia_store::test_db::url().unwrap()).await?;
+    f.state.pool = utopia_store::test_db::pool(&utopia_store::test_db::url().unwrap()).await?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chunks WHERE kb_id=$1 AND text LIKE '%not recorded%'",
+        "SELECT count(*) FROM chunks WHERE kb_id=? AND text LIKE '%not recorded%'",
     )
     .bind(f.kb)
     .fetch_one(&f.state.pool)
@@ -2544,7 +2582,7 @@ async fn memory_text_empty_after_nul_removal_is_a_tool_error() -> anyhow::Result
         return Ok(());
     };
     let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
-    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=$1 AND user_id=$2")
+    sqlx::query("UPDATE kb_members SET role='editor' WHERE kb_id=? AND user_id=?")
         .bind(f.kb)
         .bind(auth.user_id)
         .execute(&f.state.pool)
@@ -2561,7 +2599,7 @@ async fn memory_text_empty_after_nul_removal_is_a_tool_error() -> anyhow::Result
     .1;
     let result = f.call("remember", json!({"text":"\u{0} \u{0}"})).await?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM documents WHERE kb_id=$1 AND external_key='memory:log'",
+        "SELECT count(*) FROM documents WHERE kb_id=? AND external_key='memory:log'",
     )
     .bind(f.kb)
     .fetch_one(&f.state.pool)
@@ -2581,19 +2619,34 @@ async fn failed_document_chunks_do_not_become_a_successful_empty_document() -> a
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let schema = format!("mcp_chunks_failure_{}", Uuid::now_v7().simple());
     // Shadow chunks only for this connection: the document lookup succeeds but
     // its subsequent chunk query fails, without altering tables used by other tests.
+    // MySQL 模式没有 search_path 遮蔽：影子库放一个坏 chunks 视图，documents
+    // 视图指回真库；本连接 USE 影子库，未限定的 chunks 落在坏视图上。
+    let schema = format!("mcp_chunks_failure_{}", Uuid::now_v7().simple());
+    let real_db: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&f.state.pool)
+        .await?;
+    // 账号没有建库权限（OB 上常见的业务账号只有既有库的 DML/DDL）时跳过，
+    // 而不是让这个用例红——没有影子库就没法只对本连接遮蔽 chunks。
+    if let Err(error) = sqlx::raw_sql(&format!("CREATE DATABASE {schema}"))
+        .execute(&f.state.pool)
+        .await
+    {
+        eprintln!("跳过：账号无权建库（{error}）");
+        return Ok(());
+    }
     sqlx::raw_sql(&format!(
-        "CREATE SCHEMA {schema}; CREATE VIEW {schema}.chunks AS SELECT NULL::uuid AS id;"
+        "CREATE VIEW {schema}.chunks AS SELECT CAST(NULL AS BINARY(16)) AS id;
+         CREATE VIEW {schema}.documents AS SELECT * FROM `{real_db}`.documents;"
     ))
     .execute(&f.state.pool)
     .await?;
-    let options: sqlx::postgres::PgConnectOptions =
+    let options: sqlx::mysql::MySqlConnectOptions =
         utopia_store::test_db::url().unwrap().parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = utopia_store::test_db::options()
         .max_connections(1)
-        .connect_with(options.options([("search_path", format!("{schema},public"))]))
+        .connect_with(options.database(&schema))
         .await?;
     assert!(utopia_store::documents::find_in_kb(&pool, f.kb, f.document)
         .await?
@@ -2621,7 +2674,7 @@ async fn failed_document_chunks_do_not_become_a_successful_empty_document() -> a
         .await,
     );
     pool.close().await;
-    sqlx::raw_sql(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::raw_sql(&format!("DROP DATABASE {schema}"))
         .execute(&f.state.pool)
         .await?;
     f.clean().await?;
@@ -2647,14 +2700,14 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let ty: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let ty: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.subject)
         .fetch_one(&f.state.pool)
         .await?;
     let (revenue, cost, margin) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     for (id, key) in [(revenue, "revenue"), (cost, "cost"), (margin, "margin")] {
-        sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES ($1,$2,$3,$3,'attribute','number')")
-            .bind(id).bind(f.kb).bind(key).execute(&f.state.pool).await?;
+        sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES (?,?,?,?,'attribute','number')")
+            .bind(id).bind(f.kb).bind((key).clone()).bind((key).clone()).execute(&f.state.pool).await?;
     }
     let conditions = [ConditionInput {
         group: 2,
@@ -2703,10 +2756,8 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
         )
         .await?;
         let before = business_rules::list(&f.state.pool, f.kb).await?;
-        let derived_before: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1")
-            .bind(f.kb).fetch_one(&f.state.pool).await?;
-        let jobs_before: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY id),'[]') FROM jobs j WHERE payload->>'kb_id'=$1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)")
-            .bind(f.kb.to_string()).bind(f.kb).fetch_one(&f.state.pool).await?;
+        let derived_before = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
+        let jobs_before = jobs_of_kb_or_documents(&f.state.pool, f.kb).await?;
         let result = f.call("list_rules", json!({})).await?;
         assert_eq!(result["isError"], false);
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -2717,11 +2768,9 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
         assert!(line.contains(&format!("⇒ margin = {expected} ·")), "{line}");
         assert!(text.contains("⇒ weight = {\"unit\":\"kg\",\"value\":8}"));
         assert_eq!(business_rules::list(&f.state.pool, f.kb).await?, before);
-        let derived_after: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1")
-            .bind(f.kb).fetch_one(&f.state.pool).await?;
+        let derived_after = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
         assert_eq!(derived_before, derived_after);
-        let jobs_after: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY id),'[]') FROM jobs j WHERE payload->>'kb_id'=$1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)")
-            .bind(f.kb.to_string()).bind(f.kb).fetch_one(&f.state.pool).await?;
+        let jobs_after = jobs_of_kb_or_documents(&f.state.pool, f.kb).await?;
         assert_eq!(jobs_before, jobs_after);
     }
     business_rules::create(
@@ -2739,8 +2788,8 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
         &conditions,
     )
     .await?;
-    sqlx::query("UPDATE relation_types SET label='收入' WHERE id=ANY($1)")
-        .bind(vec![revenue, cost])
+    sqlx::query("UPDATE relation_types SET label='收入' WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+        .bind(utopia_store::json_array(&vec![revenue, cost]))
         .execute(&f.state.pool)
         .await?;
     let result = f.call("list_rules", json!({})).await?;
@@ -2754,7 +2803,7 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
     // Corrupt/stale stored references must not expose another base's label or
     // fabricate a formula. Creation itself continues to reject such inputs.
     let foreign = Uuid::now_v7();
-    sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES ($1,$2,'hidden','Foreign secret','attribute','number')")
+    sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES (?,?,'hidden','Foreign secret','attribute','number')")
         .bind(foreign).bind(f.other_kb).execute(&f.state.pool).await?;
     for expr in [
         json!({"attr":foreign}),
@@ -2762,10 +2811,9 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
         json!({"const":null}),
     ] {
         sqlx::query(
-            "UPDATE attribute_rules SET conclude_expr=$2 WHERE kb_id=$1 AND name='difference'",
+            "UPDATE attribute_rules SET conclude_expr=? WHERE kb_id=? AND name='difference'",
         )
-        .bind(f.kb)
-        .bind(expr)
+        .bind(expr).bind(f.kb)
         .execute(&f.state.pool)
         .await?;
         let result = f.call("list_rules", json!({})).await?;
@@ -2795,13 +2843,13 @@ async fn rule_reads_include_active_ontology_axioms_without_compiling_them() -> a
             Uuid::now_v7(),
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO relation_types(id,kb_id,key,label,is_transitive,is_symmetric,sub_property_of)
-             VALUES ('{employs}','{kb}','employs','employs',false,false,NULL),
-                    ('{connected}','{kb}','connected_to','connected to',true,true,NULL),
-                    ('{mentors}','{kb}','mentors','mentors',false,false,'{connected}'),
-                    ('{foreign}','{other_kb}','foreign_axiom','Other base',true,false,NULL);
-             UPDATE relation_types SET inverse_of='{employs}'
-              WHERE kb_id='{kb}' AND key='works_for';",
+            "INSERT INTO relation_types(id,kb_id,`key`,label,is_transitive,is_symmetric,sub_property_of)
+             VALUES (UUID_TO_BIN('{employs}'),UUID_TO_BIN('{kb}'),'employs','employs',false,false,NULL),
+                    (UUID_TO_BIN('{connected}'),UUID_TO_BIN('{kb}'),'connected_to','connected to',true,true,NULL),
+                    (UUID_TO_BIN('{mentors}'),UUID_TO_BIN('{kb}'),'mentors','mentors',false,false,UUID_TO_BIN('{connected}')),
+                    (UUID_TO_BIN('{foreign}'),UUID_TO_BIN('{other_kb}'),'foreign_axiom','Other base',true,false,NULL);
+             UPDATE relation_types SET inverse_of=UUID_TO_BIN('{employs}')
+              WHERE kb_id=UUID_TO_BIN('{kb}') AND `key`='works_for';",
             kb = f.kb,
             other_kb = f.other_kb,
         ))
@@ -2832,13 +2880,13 @@ async fn rule_reads_include_active_ontology_axioms_without_compiling_them() -> a
             &step_of(&f, &[], "list_rules", json!({})).await,
             json!({"count":6}),
         )?;
-        let compiled: i64 = sqlx::query_scalar("SELECT count(*) FROM rules WHERE kb_id=$1")
+        let compiled: i64 = sqlx::query_scalar("SELECT count(*) FROM rules WHERE kb_id=?")
             .bind(f.kb)
             .fetch_one(&f.state.pool)
             .await?;
         assert_eq!(compiled, 1, "Reading must not compile the new axioms");
 
-        sqlx::query("DELETE FROM attribute_rules WHERE kb_id=$1")
+        sqlx::query("DELETE FROM attribute_rules WHERE kb_id=?")
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
@@ -2848,8 +2896,8 @@ async fn rule_reads_include_active_ontology_axioms_without_compiling_them() -> a
             assert!(text.contains(line), "{line} missing from {text}");
         }
         sqlx::query(
-            "UPDATE relation_types SET is_transitive=false,is_symmetric=false,
-                    inverse_of=NULL,sub_property_of=NULL WHERE kb_id=$1",
+            "UPDATE relation_types SET is_transitive= 0,is_symmetric= 0,
+                    inverse_of=NULL,sub_property_of=NULL WHERE kb_id=?",
         )
         .bind(f.kb)
         .execute(&f.state.pool)
@@ -2872,12 +2920,12 @@ async fn rule_reads_mark_axioms_as_inactive_when_derivation_is_off() -> anyhow::
         return Ok(());
     };
     let result: anyhow::Result<()> = async {
-        sqlx::query("UPDATE knowledge_bases SET materialize_inferences=false WHERE id=$1")
+        sqlx::query("UPDATE knowledge_bases SET materialize_inferences= 0 WHERE id=?")
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
         sqlx::query(
-            "UPDATE relation_types SET is_transitive=true WHERE kb_id=$1 AND key='works_for'",
+            "UPDATE relation_types SET is_transitive= 1 WHERE kb_id=? AND `key`='works_for'",
         )
         .bind(f.kb)
         .execute(&f.state.pool)
@@ -2910,32 +2958,31 @@ async fn derived_axioms_name_the_source_property_even_after_retirement() -> anyh
         return Ok(());
     };
     let result: anyhow::Result<()> = async {
-        sqlx::query("DELETE FROM attribute_rules WHERE kb_id=$1")
+        sqlx::query("DELETE FROM attribute_rules WHERE kb_id=?")
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
         let employs = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label) VALUES ($1,$2,'employs','employs')",
+            "INSERT INTO relation_types(id,kb_id,`key`,label) VALUES (?,?,'employs','employs')",
         )
         .bind(employs)
         .bind(f.kb)
         .execute(&f.state.pool)
         .await?;
-        sqlx::query("UPDATE relation_types SET inverse_of=$2 WHERE kb_id=$1 AND key='works_for'")
-            .bind(f.kb)
-            .bind(employs)
+        sqlx::query("UPDATE relation_types SET inverse_of=? WHERE kb_id=? AND `key`='works_for'")
+            .bind(employs).bind(f.kb)
             .execute(&f.state.pool)
             .await?;
         utopia_store::reasoning::materialize(&f.state.pool, f.kb).await?;
         let recorded: chrono::DateTime<chrono::Utc> =
-            sqlx::query_scalar("SELECT clock_timestamp()")
+            sqlx::query_scalar("SELECT SYSDATE(6)")
                 .fetch_one(&f.state.pool)
                 .await?;
         let current = f
             .call("entity_facts", json!({"entity_id":f.object}))
             .await?;
-        sqlx::query("UPDATE relation_types SET inverse_of=NULL WHERE kb_id=$1")
+        sqlx::query("UPDATE relation_types SET inverse_of=NULL WHERE kb_id=?")
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
@@ -2971,7 +3018,7 @@ async fn rule_reads_preserve_matches_and_empty_results() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let rule: Uuid = sqlx::query_scalar("SELECT id FROM attribute_rules WHERE kb_id=$1")
+    let rule: Uuid = sqlx::query_scalar("SELECT id FROM attribute_rules WHERE kb_id=?")
         .bind(f.kb)
         .fetch_one(&f.state.pool)
         .await?;
@@ -2996,7 +3043,7 @@ async fn rule_reads_preserve_matches_and_empty_results() -> anyhow::Result<()> {
         absent["content"][0]["text"],
         "That rule marks nothing right now."
     );
-    sqlx::query("DELETE FROM attribute_rules WHERE kb_id=$1")
+    sqlx::query("DELETE FROM attribute_rules WHERE kb_id=?")
         .bind(f.kb)
         .execute(&f.state.pool)
         .await?;
@@ -3016,7 +3063,7 @@ async fn rule_descriptions_preserve_condition_groups() -> anyhow::Result<()> {
         return Ok(());
     };
     let (ty, attr): (Uuid, Uuid) = sqlx::query_as(
-        "SELECT subject_type_id, conclude_predicate_id FROM attribute_rules WHERE kb_id=$1",
+        "SELECT subject_type_id, conclude_predicate_id FROM attribute_rules WHERE kb_id=?",
     )
     .bind(f.kb)
     .fetch_one(&f.state.pool)
@@ -3070,9 +3117,7 @@ async fn rule_descriptions_preserve_condition_groups() -> anyhow::Result<()> {
         )
         .await?;
         let before = business_rules::list(&f.state.pool, f.kb).await?;
-        let facts_before: Value = sqlx::query_scalar(
-            "SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1"
-        ).bind(f.kb).fetch_one(&f.state.pool).await?;
+        let facts_before = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
         let response = f.call("list_rules", json!({})).await?;
         assert_eq!(response["isError"], false);
         let text = response["content"][0]["text"].as_str().unwrap();
@@ -3082,9 +3127,7 @@ async fn rule_descriptions_preserve_condition_groups() -> anyhow::Result<()> {
             .unwrap();
         assert!(line.contains(&format!("where {expected} ⇒")), "{line}");
         assert_eq!(business_rules::list(&f.state.pool, f.kb).await?, before);
-        let facts_after: Value = sqlx::query_scalar(
-            "SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1"
-        ).bind(f.kb).fetch_one(&f.state.pool).await?;
+        let facts_after = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
         assert_eq!(facts_after, facts_before);
     }
     f.clean().await
@@ -3096,7 +3139,7 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let ty: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let ty: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.subject)
         .fetch_one(&f.state.pool)
         .await?;
@@ -3111,10 +3154,10 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
         (result, "result", "number", false),
         (is_a, "is_a", "text", true),
     ] {
-        sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,datatype,builtin) VALUES ($1,$2,$3,$3,'attribute',$4,$5)")
-            .bind(id).bind(f.kb).bind(key).bind(datatype).bind(builtin).execute(&f.state.pool).await?;
+        sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype,builtin) VALUES (?,?,?,?,'attribute',?,?)")
+            .bind(id).bind(f.kb).bind((key).clone()).bind((key).clone()).bind(datatype).bind(builtin).execute(&f.state.pool).await?;
     }
-    sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,'marked','Marked')")
+    sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'marked','Marked')")
         .bind(marked)
         .bind(f.kb)
         .execute(&f.state.pool)
@@ -3172,17 +3215,15 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
             "day",
         ),
     ] {
-        sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_to,valid_from_precision,valid_to_precision) VALUES ($1,$2,$3,$4,'{\"value\":10}',$5,$6,$7,$8)")
+        sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,valid_from,valid_to,valid_from_precision,valid_to_precision) VALUES (?,?,?,?,'{\"value\":10}',?,?,?,?)")
             .bind(Uuid::now_v7()).bind(f.kb).bind(f.subject).bind(reading)
             .bind(from.parse::<chrono::DateTime<chrono::Utc>>()?).bind(to.parse::<chrono::DateTime<chrono::Utc>>()?)
             .bind(fp).bind(tp).execute(&f.state.pool).await?;
     }
     utopia_store::reasoning::materialize(&f.state.pool, f.kb).await?;
-    let before: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1")
-        .bind(f.kb).fetch_one(&f.state.pool).await?;
+    let before = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
     let rules_before = business_rules::list(&f.state.pool, f.kb).await?;
-    let jobs_before: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY id),'[]') FROM jobs j WHERE payload->>'kb_id'=$1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)")
-        .bind(f.kb.to_string()).bind(f.kb).fetch_one(&f.state.pool).await?;
+    let jobs_before = jobs_of_kb_or_documents(&f.state.pool, f.kb).await?;
     for (rule, conclusion) in [(typing, "Marked"), (attribute, "8")] {
         let (rows, total) = business_rules::matches(&f.state.pool, f.kb, rule, 50, 0).await?;
         assert_eq!(total, 2, "real materialization must retain both intervals");
@@ -3220,15 +3261,13 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
         assert_eq!(card.step["status"], "ok");
         assert_eq!(card.step["count"], 2);
     }
-    let after: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY id),'[]') FROM derived_facts d WHERE kb_id=$1")
-        .bind(f.kb).fetch_one(&f.state.pool).await?;
+    let after = kb_rows(&f.state.pool, "derived_facts", "kb_id = ?", "id", f.kb).await?;
     assert_eq!(before, after);
     assert_eq!(
         rules_before,
         business_rules::list(&f.state.pool, f.kb).await?
     );
-    let jobs_after: Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY id),'[]') FROM jobs j WHERE payload->>'kb_id'=$1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)")
-        .bind(f.kb.to_string()).bind(f.kb).fetch_one(&f.state.pool).await?;
+    let jobs_after = jobs_of_kb_or_documents(&f.state.pool, f.kb).await?;
     assert_eq!(jobs_before, jobs_after);
     // Legacy/anchor-derived rows may have no stated precision or boundary.
     let row = uuid(
@@ -3246,14 +3285,14 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
         let from = from
             .map(str::parse::<chrono::DateTime<chrono::Utc>>)
             .transpose()?;
-        sqlx::query("UPDATE derived_facts SET valid_from=$2,valid_to=NULL,valid_from_precision=NULL,valid_to_precision=NULL WHERE id=$1")
-            .bind(row).bind(from).execute(&f.state.pool).await?;
+        sqlx::query("UPDATE derived_facts SET valid_from=?,valid_to=NULL,valid_from_precision=NULL,valid_to_precision=NULL WHERE id=?")
+            .bind(from).bind(row).execute(&f.state.pool).await?;
         let response = f.call("rule_matches", json!({"rule_id":typing})).await?;
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains("→ now"));
     }
-    sqlx::query("UPDATE derived_facts SET invalidated_at=now() WHERE attribute_rule_id=$1 AND valid_from IS NULL")
+    sqlx::query("UPDATE derived_facts SET invalidated_at=now(6) WHERE attribute_rule_id=? AND valid_from IS NULL")
         .bind(typing).execute(&f.state.pool).await?;
     let response = f.call("rule_matches", json!({"rule_id":typing})).await?;
     let text = response["content"][0]["text"].as_str().unwrap();
@@ -3292,13 +3331,13 @@ async fn rdf_export_preserves_unbound_literal_objects() -> anyhow::Result<()> {
             0.9,
         )
         .await?;
-        sqlx::query("UPDATE facts SET recorded_at='2026-02-01' WHERE id=$1")
+        sqlx::query("UPDATE facts SET recorded_at='2026-02-01' WHERE id=?")
             .bind(statement)
             .execute(&f.state.pool)
             .await?;
         sqlx::query(
             "INSERT INTO fact_evidence(fact_id,chunk_id,document_id,doc_version,quote)
-                     VALUES ($1,$2,$3,1,'设备 A 待复检')",
+                     VALUES (?,?,?,1,'设备 A 待复检')",
         )
         .bind(statement)
         .bind(f.chunk)
@@ -3313,7 +3352,7 @@ async fn rdf_export_preserves_unbound_literal_objects() -> anyhow::Result<()> {
         let mut formats = Vec::new();
         for retracted in [false, true] {
             if retracted {
-                sqlx::query("UPDATE facts SET invalidated_at='2026-03-01' WHERE id=$1")
+                sqlx::query("UPDATE facts SET invalidated_at='2026-03-01' WHERE id=?")
                     .bind(statement)
                     .execute(&f.state.pool)
                     .await?;
@@ -3322,35 +3361,44 @@ async fn rdf_export_preserves_unbound_literal_objects() -> anyhow::Result<()> {
             // records. Request audit is deliberately excluded from this read-only check.
             let tables: Vec<String> = sqlx::query_scalar(
                 "SELECT table_name FROM information_schema.columns
-                 WHERE table_schema='public' AND column_name='kb_id'
+                 WHERE table_schema = DATABASE() AND column_name='kb_id'
                    AND table_name <> 'audit_events' ORDER BY table_name",
             )
             .fetch_all(&f.state.pool)
             .await?;
-            let snapshot = async {
-                let mut rows = Vec::new();
-                for table in &tables {
-                    let sql = format!("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM \"{}\" t WHERE kb_id=$1", table.replace('"', "\"\""));
-                    rows.push(
-                        sqlx::query_scalar::<_, Value>(&sql)
-                            .bind(f.kb)
-                            .fetch_one(&f.state.pool)
-                            .await?,
-                    );
-                }
-                Ok::<_, anyhow::Error>(rows)
-            };
-            let before = snapshot.await?;
-            let extra_sql = "SELECT jsonb_build_array(
-                (SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY to_jsonb(e)::text), '[]')
-                 FROM fact_evidence e JOIN facts f ON f.id=e.fact_id WHERE f.kb_id=$1),
-                (SELECT COALESCE(jsonb_agg(to_jsonb(j) ORDER BY j.id), '[]') FROM jobs j
-                 WHERE payload->>'kb_id'=$1::text OR payload->>'document_id' IN
-                     (SELECT id::text FROM documents WHERE kb_id=$1)))";
-            let extra_before: Value = sqlx::query_scalar(extra_sql)
-                .bind(f.kb)
-                .fetch_one(&f.state.pool)
+            // OB 没有 jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)：逐行取回再按行文本排序
+            async fn table_snapshot(
+                pool: &sqlx::MySqlPool,
+                table: &str,
+                kb: Uuid,
+            ) -> anyhow::Result<Value> {
+                let sql =
+                    utopia_store::test_db::rows_json_sql(pool, table, "kb_id = ?", "1").await?;
+                let rows: Vec<JsonRow> = sqlx::query_scalar(&sql).bind(kb).fetch_all(pool).await?;
+                Ok(utopia_store::test_db::sorted_json_array(rows))
+            }
+            async fn extra_snapshot(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Value> {
+                let evidence_sql = utopia_store::test_db::rows_json_sql(
+                    pool,
+                    "fact_evidence",
+                    "fact_id IN (SELECT id FROM facts WHERE kb_id = ?)",
+                    "1",
+                )
                 .await?;
+                let evidence: Vec<JsonRow> = sqlx::query_scalar(&evidence_sql)
+                    .bind(kb)
+                    .fetch_all(pool)
+                    .await?;
+                Ok(Value::Array(vec![
+                    utopia_store::test_db::sorted_json_array(evidence),
+                    jobs_of_kb_or_documents(pool, kb).await?,
+                ]))
+            }
+            let mut before = Vec::new();
+            for table in &tables {
+                before.push(table_snapshot(&f.state.pool, table, f.kb).await?);
+            }
+            let extra_before: Value = extra_snapshot(&f.state.pool, f.kb).await?;
             for format in ["turtle", "jsonld"] {
                 let response = app
                     .clone()
@@ -3397,20 +3445,13 @@ async fn rdf_export_preserves_unbound_literal_objects() -> anyhow::Result<()> {
                 formats[formats.len() - 1] == formats[formats.len() - 2],
                 "formats disagree"
             );
-            let extra_after: Value = sqlx::query_scalar(extra_sql)
-                .bind(f.kb)
-                .fetch_one(&f.state.pool)
-                .await?;
+            let extra_after: Value = extra_snapshot(&f.state.pool, f.kb).await?;
             anyhow::ensure!(
                 extra_before == extra_after,
                 "export changed evidence or jobs"
             );
             for (table, expected) in tables.iter().zip(before) {
-                let sql = format!("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM \"{}\" t WHERE kb_id=$1", table.replace('"', "\"\""));
-                let actual: Value = sqlx::query_scalar(&sql)
-                    .bind(f.kb)
-                    .fetch_one(&f.state.pool)
-                    .await?;
+                let actual = table_snapshot(&f.state.pool, table, f.kb).await?;
                 anyhow::ensure!(actual == expected, "export changed {table}");
             }
         }
@@ -3432,7 +3473,7 @@ async fn a_list_cut_at_its_limit_says_so() -> anyhow::Result<()> {
     };
     async fn entity(f: &Fixture, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES ($1,$2,$3,$4)")
+        sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name, attrs) VALUES (?,?,?,?, CAST('{}' AS JSON))")
             .bind(id)
             .bind(f.kb)
             .bind(ty)
@@ -3451,7 +3492,7 @@ async fn a_list_cut_at_its_limit_says_so() -> anyhow::Result<()> {
         let recorded: chrono::DateTime<chrono::Utc> = recorded.parse()?;
         sqlx::query(
             "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,recorded_at)
-             VALUES ($1,$2,$3,$4,$5,$6)",
+             VALUES (?,?,?,?,?,?)",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -3468,14 +3509,14 @@ async fn a_list_cut_at_its_limit_says_so() -> anyhow::Result<()> {
     }
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         let (ty, rel) = (Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,'probe','Probe')")
+        sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'probe','Probe')")
             .bind(ty)
             .bind(f.kb)
             .execute(&f.state.pool)
             .await?;
         sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label,kind)
-             VALUES ($1,$2,'links','links','relation')",
+            "INSERT INTO relation_types(id,kb_id,`key`,label,kind)
+             VALUES (?,?,'links','links','relation')",
         )
         .bind(rel)
         .bind(f.kb)
@@ -3832,8 +3873,9 @@ async fn a_query_step_carries_its_sql_rows_and_failure() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    // 数据源指向测试库本身：只读会话里跑 SELECT，什么也不改
-    let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE org_id=$1")
+    // 数据源指向测试库本身：只读会话里跑 SELECT，什么也不改。
+    // 测试库现在是 OceanBase（MySQL 协议），所以挂的是 mysql 引擎
+    let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE org_id=?")
         .bind(f.org)
         .fetch_one(&f.state.pool)
         .await?;
@@ -3841,7 +3883,7 @@ async fn a_query_step_carries_its_sql_rows_and_failure() -> anyhow::Result<()> {
     let id = utopia_store::datasources::create(
         &f.state.pool,
         &name,
-        "postgres",
+        "mysql",
         &utopia_store::test_db::url().unwrap(),
         user,
     )
@@ -3849,7 +3891,7 @@ async fn a_query_step_carries_its_sql_rows_and_failure() -> anyhow::Result<()> {
     let sources = [utopia_core::models::DataSourceView {
         id,
         name: name.clone(),
-        engine: "postgres".into(),
+        engine: "mysql".into(),
         summary: String::new(),
         created_at: chrono::Utc::now(),
         last_test_at: None,

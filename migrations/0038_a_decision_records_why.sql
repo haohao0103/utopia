@@ -5,4 +5,4 @@
 -- "一个是子公司"——没有地方落。于是裁决器和治理 agent 读先例时只看得见
 -- 结果，看不见依据：一次错误的合并会被当成"这类该合"的证据，错误洗成政策。
 -- 这一列记人写的那一句；空着是允许的，问的是「什么让你这么定」，不是一张表。
-ALTER TABLE resolution_reviews ADD COLUMN rationale TEXT;
+ALTER TABLE resolution_reviews ADD COLUMN rationale VARCHAR(255);

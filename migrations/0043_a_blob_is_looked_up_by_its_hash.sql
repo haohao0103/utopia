@@ -7,5 +7,6 @@
 -- 里，此时来源锁和文档行锁都已握着，扫多久别的写入就等多久。
 --
 -- CI 的 migrations job 会把全部迁移重放两遍，所以 IF NOT EXISTS。
-CREATE INDEX IF NOT EXISTS documents_sha_live_idx ON documents (sha256) WHERE purged_at IS NULL;
-CREATE INDEX IF NOT EXISTS document_versions_sha_idx ON document_versions (sha256);
+CREATE INDEX documents_sha_live_idx ON documents (sha256, purged_at);
+
+CREATE INDEX document_versions_sha_idx ON document_versions (sha256);

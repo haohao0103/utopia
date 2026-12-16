@@ -17,13 +17,13 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, Validity};
 use utopia_store::materialize::{materialize, Outcome};
 use uuid::Uuid;
 
 const MIGRATION: &str =
-    include_str!("../../../migrations/0096_a_rewritten_row_gets_its_statements_back.sql");
+    include_str!("../../../migrations/0145_a_rewritten_row_gets_its_statements_back_on_ob.sql");
 
 fn t(s: &str) -> DateTime<Utc> {
     s.parse().expect("fixed timestamp")
@@ -31,22 +31,22 @@ fn t(s: &str) -> DateTime<Utc> {
 
 /// 一行的链接：from_statement_id、implied、两张来源表里的陈述
 async fn links(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact: Uuid,
 ) -> anyhow::Result<(Option<Uuid>, bool, Vec<Uuid>, Vec<Uuid>)> {
     let (from, implied): (Option<Uuid>, bool) =
-        sqlx::query_as("SELECT from_statement_id, implied FROM facts WHERE id = $1")
+        sqlx::query_as("SELECT from_statement_id, implied FROM facts WHERE id = ?")
             .bind(fact)
             .fetch_one(pool)
             .await?;
     let typed: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT statement_id FROM typed_fact_sources WHERE fact_id = $1 ORDER BY statement_id",
+        "SELECT statement_id FROM typed_fact_sources WHERE fact_id = ? ORDER BY statement_id",
     )
     .bind(fact)
     .fetch_all(pool)
     .await?;
     let by_rule: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT statement_id FROM implied_fact_sources WHERE fact_id = $1 ORDER BY statement_id",
+        "SELECT statement_id FROM implied_fact_sources WHERE fact_id = ? ORDER BY statement_id",
     )
     .bind(fact)
     .fetch_all(pool)
@@ -54,9 +54,9 @@ async fn links(
     Ok((from, implied, typed, by_rule))
 }
 
-async fn live(pool: &PgPool, fact: Uuid) -> anyhow::Result<bool> {
+async fn live(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id = ?")
             .bind(fact)
             .fetch_one(pool)
             .await?,
@@ -64,23 +64,23 @@ async fn live(pool: &PgPool, fact: Uuid) -> anyhow::Result<bool> {
 }
 
 /// 修正行的链接抹掉：#967 之前的 `correct_interval` 写出来就是这样
-async fn as_before_967(pool: &PgPool, fact: Uuid) -> anyhow::Result<()> {
-    sqlx::query("UPDATE facts SET from_statement_id = NULL, implied = FALSE WHERE id = $1")
+async fn as_before_967(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<()> {
+    sqlx::query("UPDATE facts SET from_statement_id = NULL, implied = 0 WHERE id = ?")
         .bind(fact)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM typed_fact_sources WHERE fact_id = $1")
+    sqlx::query("DELETE FROM typed_fact_sources WHERE fact_id = ?")
         .bind(fact)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM implied_fact_sources WHERE fact_id = $1")
+    sqlx::query("DELETE FROM implied_fact_sources WHERE fact_id = ?")
         .bind(fact)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn correct_start(pool: &PgPool, fact: Uuid, from: &str) -> anyhow::Result<Uuid> {
+async fn correct_start(pool: &MySqlPool, fact: Uuid, from: &str) -> anyhow::Result<Uuid> {
     Ok(utopia_store::temporal::correct_interval(
         pool,
         fact,
@@ -96,14 +96,14 @@ async fn correct_start(pool: &PgPool, fact: Uuid, from: &str) -> anyhow::Result<
 
 /// 活着的某一谓词的类型化行（主语、宾语给定）
 async fn rows(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     subject: Uuid,
     predicate: Uuid,
 ) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM facts
-          WHERE kb_id = $1 AND layer = 'typed' AND subject_id = $2 AND predicate_id = $3
+          WHERE kb_id = ? AND layer = 'typed' AND subject_id = ? AND predicate_id = ?
             AND invalidated_at IS NULL
           ORDER BY id",
     )
@@ -119,19 +119,19 @@ async fn a_rewritten_row_gets_its_statements_back() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'rewritten-row-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'rewritten-row-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'rewritten-row-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'rewritten-row-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'rewritten-row-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'rewritten-row-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -147,39 +147,39 @@ async fn a_rewritten_row_gets_its_statements_back() -> anyhow::Result<()> {
         // 插进去的只有本地生成的 UUID 和写死的日期
         sqlx::raw_sql(&format!(
             r#"
-            INSERT INTO entity_types (id, kb_id, key, label, color, shape) VALUES
-                ('{person}','{kb}','person','person','#7fd0ff','circle'),
-                ('{project}','{kb}','project','project','#7fd0ff','circle');
-            INSERT INTO relation_types (id, kb_id, key, label, temporal) VALUES
-                ('{leads}','{kb}','leads','leads','state'),
-                ('{works_on}','{kb}','works_on','works on','state');
-            INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-                ('{zhang}','{kb}','{person}','Zhang San'),
-                ('{li}','{kb}','{person}','Li Si'),
-                ('{wang}','{kb}','{person}','Wang Wu'),
-                ('{zhou}','{kb}','{person}','Zhou Qi'),
-                ('{aurora}','{kb}','{project}','Aurora'),
-                ('{helios}','{kb}','{project}','Helios'),
-                ('{nova}','{kb}','{project}','Nova');
+            INSERT INTO entity_types (id, kb_id, `key`, label, color, shape) VALUES
+                (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','person','#7fd0ff','circle'),
+                (UUID_TO_BIN('{project}'),UUID_TO_BIN('{kb}'),'project','project','#7fd0ff','circle');
+            INSERT INTO relation_types (id, kb_id, `key`, label, temporal) VALUES
+                (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'),'leads','leads','state'),
+                (UUID_TO_BIN('{works_on}'),UUID_TO_BIN('{kb}'),'works_on','works on','state');
+            INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES
+                (UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Zhang San', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Li Si', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{wang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Wang Wu', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Zhou Qi', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{aurora}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'),'Aurora', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{helios}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'),'Helios', CAST('{{}}' AS JSON)),
+                (UUID_TO_BIN('{nova}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'),'Nova', CAST('{{}}' AS JSON));
             -- 三条陈述：张三那条走 #967 之前的路，李四那条走 #967 之后的路，周七那条没有起点，
             -- 之后由人点头的事实补上
             INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase, confidence,
                                valid_from, valid_from_precision, valid_from_grade) VALUES
-                ('{charter}','{kb}','{zhang}','{aurora}','open','leads',0.9,'2023-01-10','day','A'),
-                ('{kickoff}','{kb}','{li}','{helios}','open','leads',0.9,'2024-08-12','day','A'),
-                ('{bare}','{kb}','{zhou}','{nova}','open','leads',0.9,NULL,NULL,NULL);
+                (UUID_TO_BIN('{charter}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{aurora}'),'open','leads',0.9,'2023-01-10','day','A'),
+                (UUID_TO_BIN('{kickoff}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{li}'),UUID_TO_BIN('{helios}'),'open','leads',0.9,'2024-08-12','day','A'),
+                (UUID_TO_BIN('{bare}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{nova}'),'open','leads',0.9,NULL,NULL,NULL);
             INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, object_type_id,
-                                         object_is_value, relation_type_id, direction, status) VALUES
-                ('{binding}','{kb}','leads','{person}','{project}',false,'{leads}','forward','bound');
-            INSERT INTO implication_rules (id, kb_id, trigger, phrase, subject_type_id, object_type_id,
+                                         object_is_value, relation_type_id, direction, status, examples) VALUES
+                (UUID_TO_BIN('{binding}'),UUID_TO_BIN('{kb}'),'leads',UUID_TO_BIN('{person}'),UUID_TO_BIN('{project}'),false,UUID_TO_BIN('{leads}'),'forward','bound', CAST('[]' AS JSON));
+            INSERT INTO implication_rules (id, kb_id, `trigger`, phrase, subject_type_id, object_type_id,
                                            object_is_value, conclude_property_id, reading, status,
-                                           decided_by) VALUES
-                ('{rule}','{kb}','phrase','leads','{person}','{project}',false,'{works_on}',NULL,
-                 'approved','person');
+                                           decided_by, examples) VALUES
+                (UUID_TO_BIN('{rule}'),UUID_TO_BIN('{kb}'),'phrase','leads',UUID_TO_BIN('{person}'),UUID_TO_BIN('{project}'),false,UUID_TO_BIN('{works_on}'),NULL,
+                 'approved','person', CAST('[]' AS JSON));
             -- 人手写的一行：链上没有物化出来的行
             INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer, confidence,
                                valid_from, valid_from_precision) VALUES
-                ('{by_hand}','{kb}','{wang}','{leads}','{helios}','typed',1.0,'2022-01-01','day');
+                (UUID_TO_BIN('{by_hand}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{wang}'),UUID_TO_BIN('{leads}'),UUID_TO_BIN('{helios}'),'typed',1.0,'2022-01-01','day');
             "#,
             binding = id(),
         ))
@@ -219,7 +219,7 @@ async fn a_rewritten_row_gets_its_statements_back() -> anyhow::Result<()> {
         )
         .await?;
         let (supersedes,): (Option<Uuid>,) =
-            sqlx::query_as("SELECT supersedes FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT supersedes FROM facts WHERE id = ?")
                 .bind(refined)
                 .fetch_one(&pool)
                 .await?;
@@ -294,7 +294,7 @@ async fn a_rewritten_row_gets_its_statements_back() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

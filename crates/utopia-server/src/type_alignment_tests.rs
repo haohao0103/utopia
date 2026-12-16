@@ -46,7 +46,7 @@ async fn embeddings_down() -> impl IntoResponse {
     )
 }
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -61,8 +61,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, class, entity) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -70,24 +70,24 @@ impl Fx {
             Uuid::now_v7(),
             Uuid::now_v7(),
         );
-        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'alignment-audit')")
+        sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'alignment-audit')")
             .bind(org)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'alignment-audit')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'alignment-audit')")
             .bind(ws)
             .bind(org)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'alignment-audit')",
+            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'alignment-audit')",
         )
         .bind(kb)
         .bind(ws)
         .execute(&pool)
         .await?;
-        sqlx::query("INSERT INTO entity_types(id,kb_id,key,label,description) VALUES($1,$2,'organization','Organization','OLD definition')").bind(class).bind(kb).execute(&pool).await?;
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type) VALUES($1,$2,'Acme','company')").bind(entity).bind(kb).execute(&pool).await?;
+        sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label,description) VALUES(?,?,'organization','Organization','OLD definition')").bind(class).bind(kb).execute(&pool).await?;
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type) VALUES(?,?,'Acme','company')").bind(entity).bind(kb).execute(&pool).await?;
         let model = Model {
             replies: Arc::new(replies),
             requests: Arc::new(Mutex::new(Vec::new())),
@@ -145,11 +145,11 @@ impl Fx {
     }
     async fn cleanup(self) -> anyhow::Result<()> {
         self.server.abort();
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -170,7 +170,7 @@ impl Fx {
         )
         .await?;
         type_bindings::apply(&self.pool, self.kb, "company", self.class).await?;
-        sqlx::query("UPDATE type_bindings SET decided_at='2000-01-01' WHERE kb_id=$1")
+        sqlx::query("UPDATE type_bindings SET decided_at='2000-01-01' WHERE kb_id=?")
             .bind(self.kb)
             .execute(&self.pool)
             .await?;
@@ -190,7 +190,7 @@ async fn kind_word_alignment_waits_while_the_ontology_index_is_refreshing() -> a
         return Ok(());
     };
     let run = async {
-        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('embed_ontology', $1)")
+        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('embed_ontology', ?)")
             .bind(json!({ "kb_id": f.kb }))
             .execute(&f.pool)
             .await?;
@@ -201,8 +201,8 @@ async fn kind_word_alignment_waits_while_the_ontology_index_is_refreshing() -> a
             "nothing is asked while the ontology index is still being refreshed"
         );
         let deferred: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT status, run_at > now() FROM jobs
-             WHERE kind='align_types' AND payload->>'kb_id'=$1",
+            "SELECT status, run_at > now(6) FROM jobs
+             WHERE kind='align_types' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(f.kb.to_string())
         .fetch_all(&f.pool)
@@ -212,7 +212,7 @@ async fn kind_word_alignment_waits_while_the_ontology_index_is_refreshing() -> a
             vec![("queued".to_string(), true)],
             "one kind-word round is queued for later"
         );
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(f.kb.to_string())
             .execute(&f.pool)
             .await?;
@@ -236,14 +236,14 @@ async fn disagreement_retracts_previous_aligned_type() -> anyhow::Result<()> {
     };
     f.seed_bound().await?;
     let human = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_id,type_source) VALUES($1,$2,'Human choice','company',$3,'human')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_id,type_source) VALUES(?,?,'Human choice','company',?,'human')")
         .bind(human).bind(f.kb).bind(f.class).execute(&f.pool).await?;
     // Downstream phrase signatures derive their subject type from the entity projection.
-    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase) VALUES($1,$2,$3,'{\"value\":\"UK\"}','open','based in')")
+    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase) VALUES(?,?,?,'{\"value\":\"UK\"}','open','based in')")
         .bind(Uuid::now_v7()).bind(f.kb).bind(f.entity).execute(&f.pool).await?;
     f.run().await?;
     let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
-    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.entity)
         .fetch_one(&f.pool)
         .await?;
@@ -251,7 +251,7 @@ async fn disagreement_retracts_previous_aligned_type() -> anyhow::Result<()> {
         .await?
         .remove(0)
         .subject_type_id;
-    let human_type: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let human_type: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(human)
         .fetch_one(&f.pool)
         .await?;
@@ -307,7 +307,7 @@ async fn human_decision_during_disagreement_survives() -> anyhow::Result<()> {
     f.model.release.notify_one();
     worker.await??;
     let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
-    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.entity)
         .fetch_one(&f.pool)
         .await?;
@@ -334,7 +334,7 @@ async fn agreed_votes_keep_their_existing_behavior() -> anyhow::Result<()> {
         f.run().await?;
         let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
         let projected: Option<Uuid> =
-            sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+            sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
                 .bind(f.entity)
                 .fetch_one(&f.pool)
                 .await?;
@@ -347,7 +347,7 @@ async fn agreed_votes_keep_their_existing_behavior() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Pause the agent exactly at its entity write, using a PostgreSQL row lock.
+// Pause the agent exactly at its entity write, using a row lock.
 // No wall-clock delay is used to choose which decision wins.
 #[tokio::test]
 async fn human_none_wins_when_agent_is_already_writing_its_projection() -> anyhow::Result<()> {
@@ -355,10 +355,10 @@ async fn human_none_wins_when_agent_is_already_writing_its_projection() -> anyho
         return Ok(());
     };
     let mut gate = f.pool.begin().await?;
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+    let blocker: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
         .fetch_one(&mut *gate)
         .await?;
-    sqlx::query("SELECT id FROM entities WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM entities WHERE id=? FOR UPDATE")
         .bind(f.entity)
         .fetch_one(&mut *gate)
         .await?;
@@ -380,10 +380,11 @@ async fn human_none_wins_when_agent_is_already_writing_its_projection() -> anyho
     });
     tokio::time::timeout(std::time::Duration::from_secs(10),async {
         loop {
-            let waiting:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+            // OB 没有 pg_stat_activity：GV$OB_LOCKS 的 TR 请求行 ID2 = 持锁会话
+            let waiting:i64=sqlx::query_scalar("SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS` WHERE TYPE='TR' AND REQUEST<>'NONE' AND ID2=?")
                 .bind(blocker).fetch_one(&f.pool).await?;
-            if waiting { break; }
-            tokio::task::yield_now().await;
+            if waiting > 0 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         anyhow::Ok(())
     }).await??;
@@ -403,13 +404,15 @@ async fn human_none_wins_when_agent_is_already_writing_its_projection() -> anyho
     });
     // Before the fix the person can commit because no binding transaction holds
     // the row. With the fix the person waits for the agent's binding lock.
+    // OB 没有递归 pg_blocking_pids：看有没有等锁的 TR 请求行且 person 还没完成
+    // （此刻只有 agent 抱着 gate 的锁，等锁的只可能是 person）
     tokio::time::timeout(std::time::Duration::from_secs(10),async {
         loop {
             if person.is_finished() { break; }
-            let waiting:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity p WHERE EXISTS (SELECT 1 FROM unnest(pg_blocking_pids(p.pid)) b(pid) WHERE $1=ANY(pg_blocking_pids(b.pid))))")
-                .bind(blocker).fetch_one(&f.pool).await?;
-            if waiting { break; }
-            tokio::task::yield_now().await;
+            let waiting:i64=sqlx::query_scalar("SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS` WHERE TYPE='TR' AND REQUEST<>'NONE'")
+                .fetch_one(&f.pool).await?;
+            if waiting > 0 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         anyhow::Ok(())
     }).await??;
@@ -417,7 +420,7 @@ async fn human_none_wins_when_agent_is_already_writing_its_projection() -> anyho
     assert!(agent.await??);
     assert!(person.await??);
     let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
-    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.entity)
         .fetch_one(&f.pool)
         .await?;
@@ -440,9 +443,9 @@ mod review_locks {
 
     async fn editor(f: &Fx) -> anyhow::Result<(Uuid, String)> {
         let user = Uuid::now_v7();
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'unused','Lock test')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'unused','Lock test')")
             .bind(user).bind(f.org).bind(format!("{user}@example.test")).execute(&f.pool).await?;
-        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES($1,$2,'editor')")
+        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES(?,?,'editor')")
             .bind(f.kb)
             .bind(user)
             .execute(&f.pool)
@@ -473,45 +476,57 @@ mod review_locks {
     }
 
     async fn snapshot(f: &Fx) -> anyhow::Result<Value> {
-        let binding: Value =
-            sqlx::query_scalar("SELECT to_jsonb(b) FROM type_bindings b WHERE kb_id=$1")
-                .bind(f.kb)
-                .fetch_one(&f.pool)
-                .await?;
-        let entities: Value = sqlx::query_scalar(
-            "SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM entities e WHERE kb_id=$1",
+        // OB 没有 to_jsonb/jsonb_agg：JSON_OBJECT 逐列（只取判定相关列，快照只做前后对比）
+        let binding: Value = sqlx::query_scalar(
+            "SELECT JSON_OBJECT('id', BIN_TO_UUID(id), 'kind_word', kind_word, 'type_id', BIN_TO_UUID(type_id),
+                                'status', status, 'decided_by', decided_by, 'words', words, 'votes', votes)
+               FROM type_bindings WHERE kb_id=?",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;
-        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE payload->>'kb_id'=$1")
+        let entities: Value = sqlx::query_scalar(
+            "SELECT COALESCE(JSON_ARRAYAGG(j), JSON_ARRAY()) FROM (
+               SELECT JSON_OBJECT('id', BIN_TO_UUID(id), 'canonical_name', canonical_name,
+                                  'type_id', BIN_TO_UUID(type_id), 'type_source', type_source) AS j
+                 FROM entities WHERE kb_id=? ORDER BY id) _e",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(f.kb.to_string())
             .fetch_one(&f.pool)
             .await?;
-        let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE kb_id=$1 AND action='alignment.kind_word_decided'")
+        let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE kb_id=? AND action='alignment.kind_word_decided'")
             .bind(f.kb).fetch_one(&f.pool).await?;
         Ok(json!({"binding":binding,"entities":entities,"jobs":jobs,"audit":audit}))
     }
 
-    async fn wait_for_lock(pool: &sqlx::PgPool, blocker: i32) -> anyhow::Result<()> {
+    async fn wait_for_lock(pool: &sqlx::MySqlPool, blocker: i64) -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                // OB 没有 pg_stat_activity：GV$OB_LOCKS 的 TR 请求行 ID2 = 持锁会话
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS` WHERE TYPE='TR' AND REQUEST<>'NONE' AND ID2=?")
                     .bind(blocker).fetch_one(pool).await?;
-                if waiting { return anyhow::Ok(()); }
-                tokio::task::yield_now().await;
+                if waiting > 0 { return anyhow::Ok(()); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await?
     }
 
     // A single-connection request pool proves reuse, rather than accidentally
     // checking a different connection whose session settings were never changed.
-    async fn request_pool() -> anyhow::Result<sqlx::PgPool> {
-        Ok(sqlx::postgres::PgPoolOptions::new()
+    async fn request_pool() -> anyhow::Result<sqlx::MySqlPool> {
+        Ok(utopia_store::test_db::options()
             .max_connections(1)
             .after_connect(|c, _| {
                 Box::pin(async move {
-                    sqlx::query("SET lock_timeout = '7s'").execute(c).await?;
+                    // after_connect 是覆盖不是叠加，会话固定得自己再跑一遍
+                    utopia_store::db::prepare_session(c).await?;
+                    // OB 没有 lock_timeout：行锁等待上限是 ob_trx_lock_timeout（微秒）
+                    sqlx::query("SET SESSION ob_trx_lock_timeout = 7000000").execute(&mut *c).await?;
                     Ok(())
                 })
             })
@@ -519,12 +534,13 @@ mod review_locks {
             .await?)
     }
 
-    async fn session(pool: &sqlx::PgPool) -> anyhow::Result<(i32, String)> {
-        Ok(
-            sqlx::query_as("SELECT pg_backend_pid(), current_setting('lock_timeout')")
-                .fetch_one(pool)
-                .await?,
-        )
+    // OB 的 CONNECTION_ID() 会随查询变化，不能拿它标识同一条客户端会话；
+    // 这里只比较会话变量本身。
+    async fn session(pool: &sqlx::MySqlPool) -> anyhow::Result<i64> {
+        let s: i64 = sqlx::query_scalar("SELECT @@ob_trx_lock_timeout")
+            .fetch_one(pool)
+            .await?;
+        Ok(s)
     }
 
     async fn contention(binding_lock: bool, unapply: bool) -> anyhow::Result<()> {
@@ -535,9 +551,9 @@ mod review_locks {
             f.seed_bound().await?;
             let human = Uuid::now_v7();
             let other = Uuid::now_v7();
-            sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES($1,$2,'other','Other')")
+            sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES(?,?,'other','Other')")
                 .bind(other).bind(f.kb).execute(&f.pool).await?;
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_id,type_source) VALUES($1,$2,'Human choice','company',$3,'human')")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_id,type_source) VALUES(?,?,'Human choice','company',?,'human')")
                 .bind(human).bind(f.kb).bind(f.class).execute(&f.pool).await?;
             let (_, token) = editor(&f).await?;
             let pool = request_pool().await?;
@@ -547,15 +563,15 @@ mod review_locks {
             let mut events = state.events.subscribe();
             let before = snapshot(&f).await?;
             let mut gate = f.pool.begin().await?;
-            let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *gate).await?;
             if binding_lock {
-                sqlx::query("SELECT id FROM type_bindings WHERE kb_id=$1 FOR UPDATE")
+                sqlx::query("SELECT id FROM type_bindings WHERE kb_id=? FOR UPDATE")
                     .bind(f.kb).fetch_one(&mut *gate).await?;
             } else {
-                sqlx::query("SELECT id FROM entities WHERE id=$1 FOR UPDATE")
+                sqlx::query("SELECT id FROM entities WHERE id=? FOR UPDATE")
                     .bind(f.entity).fetch_one(&mut *gate).await?;
             }
+            let blocker: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
+                .fetch_one(&mut *gate).await?;
             let class = if unapply { None } else { Some("other") };
             let mut tasks = tokio::task::JoinSet::new();
             let kb = f.kb;
@@ -586,10 +602,10 @@ mod review_locks {
             anyhow::ensure!(after["binding"]["decided_by"] == "person");
             anyhow::ensure!(after["binding"]["status"] == if unapply {"none"} else {"bound"});
             anyhow::ensure!(after["jobs"] == 1 && after["audit"] == 1);
-            let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+            let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
                 .bind(f.entity).fetch_one(&f.pool).await?;
             anyhow::ensure!(projected == if unapply { None } else { Some(other) });
-            let preserved: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+            let preserved: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
                 .bind(human).fetch_one(&f.pool).await?;
             anyhow::ensure!(preserved == f.class);
             anyhow::ensure!(events.try_recv()?.kind == "review");
@@ -629,15 +645,17 @@ mod review_locks {
             anyhow::ensure!(request(f.state.clone(), f.kb, &token, Some("missing")).await?.0 == StatusCode::UNPROCESSABLE_ENTITY);
             anyhow::ensure!(request(f.state.clone(), Uuid::now_v7(), &token, None).await?.0 == StatusCode::NOT_FOUND);
             let other_kb = Uuid::now_v7();
-            sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name,visibility) SELECT $1,workspace_id,'Other base','restricted' FROM knowledge_bases WHERE id=$2")
+            sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name,visibility) SELECT ?,workspace_id,'Other base','restricted' FROM knowledge_bases WHERE id=?")
                 .bind(other_kb).bind(f.kb).execute(&f.pool).await?;
             anyhow::ensure!(request(f.state.clone(), other_kb, &token, None).await?.0 == StatusCode::NOT_FOUND);
-            sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=$1").bind(user).execute(&f.pool).await?;
+            sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=?").bind(user).execute(&f.pool).await?;
             anyhow::ensure!(request(f.state.clone(), f.kb, &token, None).await?.0 == StatusCode::FORBIDDEN);
             let pool = request_pool().await?;
             let original = session(&pool).await?;
             let error = type_bindings::decide_and_apply_human(&pool, f.kb, "company", Some(Uuid::now_v7()), &json!({})).await.unwrap_err();
-            anyhow::ensure!(matches!(error, utopia_core::AppError::Db(sqlx::Error::Database(e)) if e.code().as_deref()==Some("23503")));
+            // OB 外键冲突是 1452（PG 是 23503）；sqlx-mysql 的 code() 是 SQLSTATE，
+            // 数字号走 MySqlDatabaseError::number()
+            anyhow::ensure!(matches!(error, utopia_core::AppError::Db(sqlx::Error::Database(e)) if e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>().map(|e| e.number())==Some(1452)));
             anyhow::ensure!(session(&pool).await? == original);
             anyhow::ensure!(snapshot(&f).await? == before);
             pool.close().await;
@@ -656,10 +674,10 @@ mod review_locks {
             let pool = request_pool().await?;
             let original = session(&pool).await?;
             let mut gate = f.pool.begin().await?;
-            let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            let blocker: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)")
                 .fetch_one(&mut *gate)
                 .await?;
-            sqlx::query("SELECT id FROM entities WHERE id=$1 FOR UPDATE")
+            sqlx::query("SELECT id FROM entities WHERE id=? FOR UPDATE")
                 .bind(f.entity)
                 .fetch_one(&mut *gate)
                 .await?;
@@ -721,7 +739,7 @@ async fn an_id_keyed_reply_still_binds_the_kind_word() -> anyhow::Result<()> {
     };
     f.run().await?;
     let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
-    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+    let projected: Option<Uuid> = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=?")
         .bind(f.entity)
         .fetch_one(&f.pool)
         .await?;
@@ -752,34 +770,34 @@ async fn an_unreadable_reply_is_asked_again_a_bounded_number_of_times() -> anyho
     f.run().await?;
     let bindings = type_bindings::bindings(&f.pool, f.kb).await?.len();
     let reasks: Vec<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT status, (payload->>'reask')::bigint FROM jobs
-         WHERE kind='align_types' AND payload->>'kb_id'=$1 ORDER BY id",
+        "SELECT status, CAST(((CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.reask')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS SIGNED) FROM jobs
+         WHERE kind='align_types' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? ORDER BY id",
     )
     .bind(f.kb.to_string())
     .fetch_all(&f.pool)
     .await?;
     // 还要再问一轮：短语对齐先不排，两端的类还没定
     let phrases_queued_early: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND payload->>'kb_id'=$1",
+        "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(f.kb.to_string())
     .fetch_one(&f.pool)
     .await?;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(f.kb.to_string())
         .execute(&f.pool)
         .await?;
     // 已经是最后一次自己排的：不再排
     align_types_reasking(&f.state, f.kb, MAX_REASK).await?;
     let after: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind='align_types' AND payload->>'kb_id'=$1",
+        "SELECT count(*) FROM jobs WHERE kind='align_types' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(f.kb.to_string())
     .fetch_one(&f.pool)
     .await?;
     // 这是最后一轮：短语对齐现在排
     let phrases_queued_late: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND payload->>'kb_id'=$1",
+        "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(f.kb.to_string())
     .fetch_one(&f.pool)
@@ -826,8 +844,8 @@ async fn an_edit_during_the_model_request_is_asked_again() -> anyhow::Result<()>
         )
         .await?;
         sqlx::query(
-            "UPDATE entity_types SET description='NEW definition', updated_at=clock_timestamp()
-              WHERE id=$1",
+            "UPDATE entity_types SET description='NEW definition', updated_at=SYSDATE(6)
+              WHERE id=?",
         )
         .bind(f.class)
         .execute(&f.pool)
@@ -842,7 +860,7 @@ async fn an_edit_during_the_model_request_is_asked_again() -> anyhow::Result<()>
                 .all(|r| r.to_string().contains("OLD definition")),
             "both votes were built before the edit"
         );
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(f.kb.to_string())
             .execute(&f.pool)
             .await?;
@@ -872,8 +890,8 @@ async fn an_edit_during_the_model_request_is_asked_again() -> anyhow::Result<()>
 
 async fn align_types_jobs(f: &Fx) -> anyhow::Result<Vec<Option<i64>>> {
     Ok(sqlx::query_scalar(
-        "SELECT (payload->>'reask')::bigint FROM jobs
-          WHERE kind='align_types' AND payload->>'kb_id'=$1 ORDER BY id",
+        "SELECT CAST(((CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.reask')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS SIGNED) FROM jobs
+          WHERE kind='align_types' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? ORDER BY id",
     )
     .bind(f.kb.to_string())
     .fetch_all(&f.pool)
@@ -881,7 +899,7 @@ async fn align_types_jobs(f: &Fx) -> anyhow::Result<Vec<Option<i64>>> {
 }
 
 async fn clear_jobs(f: &Fx) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(f.kb.to_string())
         .execute(&f.pool)
         .await?;
@@ -903,18 +921,18 @@ async fn a_parent_edge_makes_an_agent_binding_stale() -> anyhow::Result<()> {
     };
     let run = async {
         let legal = Uuid::now_v7();
-        sqlx::query("INSERT INTO entity_types(id,kb_id,key,label,description) VALUES($1,$2,'legal_entity','Legal entity','A body the law treats as a person')")
+        sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label,description) VALUES(?,?,'legal_entity','Legal entity','A body the law treats as a person')")
             .bind(legal).bind(f.kb).execute(&f.pool).await?;
         f.run().await?;
         anyhow::ensure!(f.requests().len() == 2);
         clear_jobs(&f).await?;
-        let versions = "SELECT id, updated_at FROM entity_types WHERE kb_id=$1 ORDER BY id";
+        let versions = "SELECT id, updated_at FROM entity_types WHERE kb_id=? ORDER BY id";
         let before: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(versions)
             .bind(f.kb)
             .fetch_all(&f.pool)
             .await?;
         sqlx::query(
-            "INSERT INTO entity_type_parents(child_id,parent_id,is_primary) VALUES($1,$2,true)",
+            "INSERT INTO entity_type_parents(child_id,parent_id,is_primary) VALUES(?,?,true)",
         )
         .bind(f.class)
         .bind(legal)
@@ -1001,7 +1019,7 @@ async fn a_retrieval_error_falls_back_to_the_whole_class_list() -> anyhow::Resul
         return Ok(());
     };
     let run = async {
-        let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id=$1")
+        let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id=?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;

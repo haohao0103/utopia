@@ -4,7 +4,7 @@
 //! does not. A derivation names the version it was drawn under, a kept conclusion
 //! moves to the new version, and the history endpoint reads all of it back with labels.
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::business_rules::{self, ConclusionInput, ConditionInput};
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ struct Fixture {
     w1: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (well, gas_well, depth, w1) = (
         Uuid::now_v7(),
@@ -25,17 +25,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'rule-history-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'rule-history-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'rule-history-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'rule-history-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'rule-history-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'rule-history-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -45,7 +45,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (well, "well", "Well"),
         (gas_well, "gas_well", "Gas-bearing well"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -54,15 +54,15 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype)
-         VALUES ($1, $2, 'depth', 'Depth', 'attribute', 'number')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype)
+         VALUES (?, ?, 'depth', 'Depth', 'attribute', 'number')",
     )
     .bind(depth)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, 'W-1')",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, 'W-1')",
     )
     .bind(w1)
     .bind(kb)
@@ -72,7 +72,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value,
                             valid_from, valid_from_precision, confidence)
-         VALUES ($1, $2, $3, $4, $5, '2024-01-01T00:00:00Z', 'day', 0.9)",
+         VALUES (?, ?, ?, ?, ?, '2024-01-01T00:00:00Z', 'day', 0.9)",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -101,10 +101,10 @@ fn deeper_than(f: &Fixture, threshold: f64) -> [ConditionInput; 1] {
     }]
 }
 
-async fn versions_of(pool: &PgPool, rule: Uuid) -> anyhow::Result<Vec<(i32, bool)>> {
+async fn versions_of(pool: &MySqlPool, rule: Uuid) -> anyhow::Result<Vec<(i32, bool)>> {
     Ok(sqlx::query_as(
         "SELECT seq, superseded_at IS NULL FROM attribute_rule_versions
-          WHERE rule_id = $1 ORDER BY seq",
+          WHERE rule_id = ? ORDER BY seq",
     )
     .bind(rule)
     .fetch_all(pool)
@@ -117,8 +117,8 @@ async fn editing_what_a_rule_says_opens_a_version_and_a_conclusion_names_it() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -146,14 +146,14 @@ async fn editing_what_a_rule_says_opens_a_version_and_a_conclusion_names_it() ->
         let report = utopia_store::reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(report.inserted, 1, "{report:?}");
         let v1: Uuid = sqlx::query_scalar(
-            "SELECT id FROM attribute_rule_versions WHERE rule_id = $1 AND seq = 1",
+            "SELECT id FROM attribute_rule_versions WHERE rule_id = ? AND seq = 1",
         )
         .bind(rule)
         .fetch_one(&pool)
         .await?;
         let (derived, under): (Uuid, Option<Uuid>) = sqlx::query_as(
             "SELECT id, attribute_rule_version_id FROM derived_facts
-              WHERE kb_id = $1 AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -204,14 +204,14 @@ async fn editing_what_a_rule_says_opens_a_version_and_a_conclusion_names_it() ->
             "the kept row moved to the new version: {report:?}"
         );
         let v2: Uuid = sqlx::query_scalar(
-            "SELECT id FROM attribute_rule_versions WHERE rule_id = $1 AND seq = 2",
+            "SELECT id FROM attribute_rule_versions WHERE rule_id = ? AND seq = 2",
         )
         .bind(rule)
         .fetch_one(&pool)
         .await?;
         let (same_row, under): (Uuid, Option<Uuid>) = sqlx::query_as(
             "SELECT id, attribute_rule_version_id FROM derived_facts
-              WHERE kb_id = $1 AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -290,7 +290,7 @@ async fn editing_what_a_rule_says_opens_a_version_and_a_conclusion_names_it() ->
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

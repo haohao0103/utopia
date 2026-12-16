@@ -2,7 +2,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -33,13 +33,13 @@ async fn send(
 }
 
 async fn pair(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     predicate: Uuid,
     marked: bool,
 ) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let subject = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Lease')")
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES (?,?,'Lease')")
         .bind(subject)
         .bind(kb)
         .execute(pool)
@@ -47,21 +47,21 @@ async fn pair(
     let [old, new, conflict] = std::array::from_fn(|_| Uuid::now_v7());
     sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,layer,confidence,
                                   valid_from,valid_from_precision,valid_to,valid_to_precision,end_after_period)
-                 VALUES ($1,$3,$4,$5,'\"old\"','typed',0.9,'2024-01-01','year',NULL,NULL,FALSE),
-                        ($2,$3,$4,$5,'\"new\"','typed',0.9,'2024-01-01','month',
-                         CASE WHEN $6 THEN '2025-01-01'::timestamptz END,
-                         CASE WHEN $6 THEN 'year' END,$6)")
-        .bind(old).bind(new).bind(kb).bind(subject).bind(predicate).bind(marked).execute(pool).await?;
-    sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES ($1,$2,$3,$4,'simultaneous')")
+                 VALUES (?,?,?,?,'\"old\"','typed',0.9,'2024-01-01','year',NULL,NULL,FALSE),
+                        (?,?,?,?,'\"new\"','typed',0.9,'2024-01-01','month',
+                         CASE WHEN ? THEN CAST('2025-01-01' AS DATETIME) END,
+                         CASE WHEN ? THEN 'year' END,?)")
+        .bind(old).bind((kb).clone()).bind((subject).clone()).bind((predicate).clone()).bind(new).bind((kb).clone()).bind((subject).clone()).bind((predicate).clone()).bind((marked).clone()).bind((marked).clone()).bind((marked).clone()).execute(pool).await?;
+    sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES (?,?,?,?,'simultaneous')")
         .bind(conflict).bind(kb).bind(old).bind(new).execute(pool).await?;
     Ok((old, new, conflict))
 }
 
-async fn counts(pool: &PgPool, kb: Uuid) -> anyhow::Result<(i64, i64, i64)> {
-    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM facts WHERE kb_id=$1),
-                             (SELECT count(*) FROM facts WHERE kb_id=$1 AND invalidated_at IS NOT NULL),
-                             (SELECT count(*) FROM audit_events WHERE kb_id=$1)")
-        .bind(kb).fetch_one(pool).await?)
+async fn counts(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<(i64, i64, i64)> {
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM facts WHERE kb_id=?),
+                             (SELECT count(*) FROM facts WHERE kb_id=? AND invalidated_at IS NOT NULL),
+                             (SELECT count(*) FROM audit_events WHERE kb_id=?)")
+        .bind((kb).clone()).bind((kb).clone()).bind((kb).clone()).fetch_one(pool).await?)
 }
 
 #[tokio::test]
@@ -69,19 +69,19 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let [org, ws, kb, editor, viewer, predicate] = std::array::from_fn(|_| Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','human-conflict');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','human-conflict');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','human-conflict');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'human-conflict');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'human-conflict');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'human-conflict');
          INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES
-             ('{editor}','{org}','{editor}@conflict.test','editor','unused'),
-             ('{viewer}','{org}','{viewer}@conflict.test','viewer','unused');
-         INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{editor}','editor'),('{kb}','{viewer}','viewer');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,datatype,temporal,functional) VALUES
-             ('{predicate}','{kb}','status','status','attribute','text','state',TRUE);"
+             (UUID_TO_BIN('{editor}'),UUID_TO_BIN('{org}'),'{editor}@conflict.test','editor','unused'),
+             (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{org}'),'{viewer}@conflict.test','viewer','unused');
+         INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{editor}'),'editor'),(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{viewer}'),'viewer');
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype,temporal,functional) VALUES
+             (UUID_TO_BIN('{predicate}'),UUID_TO_BIN('{kb}'),'status','status','attribute','text','state',TRUE);"
     )).execute(&pool).await?;
     let result = async {
         let dir = tempfile::tempdir()?;
@@ -94,14 +94,14 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
         let (_, new, conflict) = pair(&pool, kb, predicate, true).await?;
         let [statement, document, chunk] = std::array::from_fn(|_| Uuid::now_v7());
         sqlx::raw_sql(&format!(
-            "INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES ('{document}','{kb}','amendment.md','{document}','ready');
-             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{chunk}','{kb}','{document}',0,'The lease starts in June 2024.');
+            "INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES (UUID_TO_BIN('{document}'),UUID_TO_BIN('{kb}'),'amendment.md','{document}','ready');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{document}'),0,'The lease starts in June 2024.');
              INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase,confidence)
-                 SELECT '{statement}',kb_id,subject_id,object_value,'open','starts',confidence FROM facts WHERE id='{new}';
-             INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES ('{new}','{statement}');
-             UPDATE facts SET from_statement_id='{statement}' WHERE id='{new}';
-             INSERT INTO fact_evidence(fact_id,chunk_id,quote) VALUES ('{new}','{chunk}','The lease starts in June 2024.');
-             INSERT INTO fact_qualifiers(fact_id,qualifier_type_id,value) VALUES ('{new}','{predicate}','\"approved\"');"
+                 SELECT UUID_TO_BIN('{statement}'),kb_id,subject_id,object_value,'open','starts',confidence FROM facts WHERE id=UUID_TO_BIN('{new}');
+             INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES (UUID_TO_BIN('{new}'),UUID_TO_BIN('{statement}'));
+             UPDATE facts SET from_statement_id=UUID_TO_BIN('{statement}') WHERE id=UUID_TO_BIN('{new}');
+             INSERT INTO fact_evidence(fact_id,chunk_id,quote) VALUES (UUID_TO_BIN('{new}'),UUID_TO_BIN('{chunk}'),'The lease starts in June 2024.');
+             INSERT INTO fact_qualifiers(fact_id,qualifier_type_id,value) VALUES (UUID_TO_BIN('{new}'),UUID_TO_BIN('{predicate}'),'\"approved\"');"
         )).execute(&pool).await?;
         let before = counts(&pool, kb).await?;
         for (body, code) in [
@@ -119,16 +119,18 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
         // Actors are deliberately not foreign keys in the append-only ledger;
         // inject the failure only for this fixture's event instead.
         let trigger = format!("fail_conflict_audit_{}", kb.simple());
-        sqlx::raw_sql(&format!(
-            "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN IF NEW.kb_id='{kb}' THEN RAISE EXCEPTION 'conflict audit failure'; END IF;
-             RETURN NEW; END $$;
-             CREATE TRIGGER {trigger} BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION {trigger}();"
+        sqlx::query(&format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON audit_events FOR EACH ROW
+             BEGIN
+               IF NEW.kb_id=UUID_TO_BIN('{kb}') THEN
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'conflict audit failure';
+               END IF;
+             END"
         )).execute(&pool).await?;
         let failed = utopia_store::temporal::resolve_review_conflict(&pool, kb, conflict,
             utopia_store::temporal::ConflictDecision { action: "retime_new", close_at: None, close_precision: "day",
                 new_from: Some("2024-06-01T00:00:00Z".parse()?), new_precision: "month" }, editor).await;
-        sqlx::raw_sql(&format!("DROP TRIGGER {trigger} ON audit_events; DROP FUNCTION {trigger}();"))
+        sqlx::query(&format!("DROP TRIGGER {trigger}"))
             .execute(&pool).await?;
         assert!(failed.is_err());
         assert_eq!(counts(&pool, kb).await?, before);
@@ -138,25 +140,25 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
             "new_from":"2024-06-19T14:00:00Z","new_from_precision":"month"})).await?.0, 200);
         let rewritten: (DateTime<Utc>, String, DateTime<Utc>, String, bool, bool, String) = sqlx::query_as(
             "SELECT valid_from,valid_from_precision,valid_to,valid_to_precision,end_after_period,end_derived,corrected_ends
-             FROM facts WHERE supersedes=$1 AND invalidated_at IS NULL")
+             FROM facts WHERE supersedes=? AND invalidated_at IS NULL")
             .bind(new).fetch_one(&pool).await?;
         assert_eq!(rewritten, ("2024-06-01T00:00:00Z".parse()?, "month".into(),
             "2025-01-01T00:00:00Z".parse()?, "year".into(), true, false, "start".into()));
         let provenance: (Uuid, Uuid, Uuid, String, Value) = sqlx::query_as(
             "SELECT f.from_statement_id,s.statement_id,e.chunk_id,e.quote,q.value FROM facts f
              JOIN typed_fact_sources s ON s.fact_id=f.id JOIN fact_evidence e ON e.fact_id=f.id
-             JOIN fact_qualifiers q ON q.fact_id=f.id WHERE f.supersedes=$1 AND f.invalidated_at IS NULL")
+             JOIN fact_qualifiers q ON q.fact_id=f.id WHERE f.supersedes=? AND f.invalidated_at IS NULL")
             .bind(new).fetch_one(&pool).await?;
         assert_eq!(provenance, (statement, statement, chunk, "The lease starts in June 2024.".into(), json!("approved")));
         let (resolution, actor, detail): (String, Uuid, Value) = sqlx::query_as(
             "SELECT c.resolution,a.actor_id,a.detail FROM fact_conflicts c JOIN audit_events a ON a.target_id=c.id
-             WHERE c.id=$1 AND a.action='conflict.retime_new'")
+             WHERE c.id=? AND a.action='conflict.retime_new'")
             .bind(conflict).fetch_one(&pool).await?;
         assert_eq!((resolution.as_str(), actor, &detail["new_from_precision"]), ("retimed_new", editor, &json!("month")));
         // 实体历史把重定时那一行记在人头上，不记给引擎
-        let subject: Uuid = sqlx::query_scalar("SELECT subject_id FROM facts WHERE id=$1")
+        let subject: Uuid = sqlx::query_scalar("SELECT subject_id FROM facts WHERE id=?")
             .bind(new).fetch_one(&pool).await?;
-        let retimed: Uuid = sqlx::query_scalar("SELECT id FROM facts WHERE supersedes=$1 AND invalidated_at IS NULL")
+        let retimed: Uuid = sqlx::query_scalar("SELECT id FROM facts WHERE supersedes=? AND invalidated_at IS NULL")
             .bind(new).fetch_one(&pool).await?;
         let (history, _) = utopia_store::graph::entity_history(&pool, kb, subject, 50, 0).await?;
         for event in history.iter().filter(|e| e.kind == "corrected") {
@@ -177,16 +179,16 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
             let (status, _) = send(&app, &token, kb, c, body).await?;
             if !explicit { assert_eq!(status, 422); continue; }
             assert_eq!(status, 200);
-            let (to, precision): (DateTime<Utc>, String) = sqlx::query_as("SELECT valid_to,valid_to_precision FROM facts WHERE supersedes=$1 AND invalidated_at IS NULL")
+            let (to, precision): (DateTime<Utc>, String) = sqlx::query_as("SELECT valid_to,valid_to_precision FROM facts WHERE supersedes=? AND invalidated_at IS NULL")
                 .bind(old).fetch_one(&pool).await?;
             assert_eq!((to, precision.as_str()), ("2024-08-01T00:00:00Z".parse()?, "month"));
         }
         let (_, new, c) = pair(&pool, kb, predicate, false).await?;
-        sqlx::query("UPDATE facts SET valid_to='2024-05-01',valid_to_precision='month',end_derived=TRUE WHERE id=$1")
+        sqlx::query("UPDATE facts SET valid_to='2024-05-01',valid_to_precision='month',end_derived= 1 WHERE id=?")
             .bind(new).execute(&pool).await?;
         assert_eq!(send(&app, &token, kb, c, json!({"action":"retime_new","new_from":"2024-06-01T00:00:00Z","new_from_precision":"month"})).await?.0, 200);
         let (derived, correction, to): (bool, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as("SELECT end_derived,corrected_ends,valid_to FROM facts
-             WHERE subject_id=(SELECT subject_id FROM facts WHERE id=$1) AND object_value='\"new\"' AND invalidated_at IS NULL")
+             WHERE subject_id=(SELECT subject_id FROM facts WHERE id=?) AND JSON_UNQUOTE(object_value)='new' AND invalidated_at IS NULL")
             .bind(new).fetch_one(&pool).await?;
         assert!(!derived, "an end reopened by reconciliation is no longer derived");
         assert_eq!(to, None, "retiming lets the engine redraw its old end");
@@ -194,14 +196,14 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
 
         let (old, new, c) = pair(&pool, kb, predicate, false).await?;
         let sibling = Uuid::now_v7();
-        sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES ($1,$2,$3,$4,'no_time')")
+        sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES (?,?,?,?,'no_time')")
             .bind(sibling).bind(kb).bind(new).bind(old).execute(&pool).await?;
         // Reversed sibling has old as successor, so it withdraws when new dies.
         assert_eq!(send(&app, &token, kb, c, json!({"action":"reject_new"})).await?.0, 200);
-        let settled: (String, String) = sqlx::query_as("SELECT status,resolution FROM fact_conflicts WHERE id=$1")
+        let settled: (String, String) = sqlx::query_as("SELECT status,resolution FROM fact_conflicts WHERE id=?")
             .bind(c).fetch_one(&pool).await?;
         assert_eq!(settled, ("resolved".into(), "rejected_new".into()));
-        let withdrawn: (String, Option<String>) = sqlx::query_as("SELECT status,resolution FROM fact_conflicts WHERE id=$1")
+        let withdrawn: (String, Option<String>) = sqlx::query_as("SELECT status,resolution FROM fact_conflicts WHERE id=?")
             .bind(sibling).fetch_one(&pool).await?;
         assert_eq!(withdrawn, ("withdrawn".into(), None));
         let (_, _, c) = pair(&pool, kb, predicate, false).await?;
@@ -213,7 +215,7 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
         assert_eq!(counts(&pool, kb).await?, (before.0, before.1, before.2 + 1));
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

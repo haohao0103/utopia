@@ -1,6 +1,6 @@
 //! 单点登录按核实过的 email 找账号，找不到就开一个——打在真库上。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 const ISSUER: &str = "https://id.sso.test";
@@ -10,9 +10,9 @@ async fn ambiguous_active_emails_leave_accounts_and_identities_unchanged() -> an
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let org = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'sso-ambiguity-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'sso-ambiguity-test')")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -20,19 +20,23 @@ async fn ambiguous_active_emails_leave_accounts_and_identities_unchanged() -> an
         let email = format!("{}-ann@sso.test", Uuid::now_v7().simple());
         let first = Uuid::now_v7();
         for (id, address) in [(first, email.to_uppercase()), (Uuid::now_v7(), email.clone())] {
-            sqlx::query("INSERT INTO users (id, org_id, email, display_name, password_hash) VALUES ($1, $2, $3, 'Ann', 'x')")
+            sqlx::query("INSERT INTO users (id, org_id, email, display_name, password_hash) VALUES (?, ?, ?, 'Ann', 'x')")
                 .bind(id).bind(org).bind(address).execute(&pool).await?;
         }
+        // OB 没有 jsonb_build_object / to_jsonb：快照直接取行，比的是「一行都没多、没少、没改」
         let snapshot = || async {
-            sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT jsonb_build_object(
-                    'users', (SELECT jsonb_agg(to_jsonb(u) ORDER BY id) FROM users u WHERE org_id = $1),
-                    'identities', (SELECT jsonb_agg(to_jsonb(i) ORDER BY subject) FROM oidc_identities i JOIN users u ON u.id = i.user_id WHERE u.org_id = $1))",
-            ).bind(org).fetch_one(&pool).await
+            let users: Vec<(String, String)> = sqlx::query_as(
+                "SELECT email, display_name FROM users WHERE org_id = ? ORDER BY id",
+            ).bind(org).fetch_all(&pool).await?;
+            let identities: Vec<(String, String)> = sqlx::query_as(
+                "SELECT i.issuer, i.subject FROM oidc_identities i
+                   JOIN users u ON u.id = i.user_id WHERE u.org_id = ? ORDER BY i.subject",
+            ).bind(org).fetch_all(&pool).await?;
+            anyhow::Ok((users, identities))
         };
         for already_linked in [false, true] {
             if already_linked {
-                sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ($1, $2, $3)")
+                sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES (?, ?, ?)")
                     .bind(ISSUER).bind(format!("existing-{first}")).bind(first).execute(&pool).await?;
             }
             let before = snapshot().await?;
@@ -47,7 +51,7 @@ async fn ambiguous_active_emails_leave_accounts_and_identities_unchanged() -> an
         }
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -59,18 +63,17 @@ async fn ambiguous_active_emails_leave_accounts_and_identities_unchanged() -> an
 /// 并行时谁更早说不准，中断的旧测试留下的组织也会抢走「最早」
 static EARLIEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn earliest_org(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
+async fn earliest_org(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
         "INSERT INTO organizations (id, name, created_at)
-         SELECT $1, 'sso-test', LEAST(min(created_at), '2000-01-01') - interval '1 day' FROM organizations",
+         SELECT ?, 'sso-test', LEAST(min(created_at), '2000-01-01') - INTERVAL 1 DAY FROM organizations",
     )
     .bind(org)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name, created_at) SELECT $1, $2, 'sso-ws', created_at FROM organizations WHERE id = $2")
-        .bind(ws)
-        .bind(org)
+    sqlx::query("INSERT INTO workspaces (id, org_id, name, created_at) SELECT ?, ?, 'sso-ws', created_at FROM organizations WHERE id = ?")
+        .bind(ws).bind((org).clone()).bind((org).clone())
         .execute(pool)
         .await?;
     Ok((org, ws))
@@ -81,9 +84,9 @@ async fn an_existing_account_is_found_whatever_the_case_of_its_email() -> anyhow
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, user) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'sso-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'sso-test')")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -92,7 +95,7 @@ async fn an_existing_account_is_found_whatever_the_case_of_its_email() -> anyhow
     let run = async {
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash)
-             VALUES ($1, $2, $3, 'Ann', 'x')",
+             VALUES (?, ?, ?, 'Ann', 'x')",
         )
         .bind(user)
         .bind(org)
@@ -112,7 +115,7 @@ async fn an_existing_account_is_found_whatever_the_case_of_its_email() -> anyhow
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -124,7 +127,7 @@ async fn an_unknown_email_opens_a_viewer_account_without_a_password() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let _serial = EARLIEST.lock().await;
     let (org, ws) = earliest_org(&pool).await?;
     let email = format!("{}-bea@sso.test", Uuid::now_v7().simple());
@@ -136,7 +139,7 @@ async fn an_unknown_email_opens_a_viewer_account_without_a_password() -> anyhow:
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("no account opened"))?;
         let linked: Uuid = sqlx::query_scalar(
-            "SELECT user_id FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+            "SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?",
         )
         .bind(ISSUER)
         .bind(&subject)
@@ -144,13 +147,13 @@ async fn an_unknown_email_opens_a_viewer_account_without_a_password() -> anyhow:
         .await?;
         assert_eq!(linked, opened.id);
         let role: String = sqlx::query_scalar(
-            "SELECT role FROM memberships WHERE user_id = $1 AND workspace_id = $2",
+            "SELECT role FROM memberships WHERE user_id = ? AND workspace_id = ?",
         )
         .bind(opened.id)
         .bind(ws)
         .fetch_one(&pool)
         .await?;
-        let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
             .bind(opened.id)
             .fetch_one(&pool)
             .await?;
@@ -172,7 +175,7 @@ async fn an_unknown_email_opens_a_viewer_account_without_a_password() -> anyhow:
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -185,7 +188,7 @@ async fn an_email_held_by_a_deactivated_account_opens_no_account() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let _serial = EARLIEST.lock().await;
     let (org, _) = earliest_org(&pool).await?;
     let email = format!("{}-cid@sso.test", Uuid::now_v7().simple());
@@ -193,7 +196,7 @@ async fn an_email_held_by_a_deactivated_account_opens_no_account() -> anyhow::Re
     let run = async {
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash, deactivated_at)
-             VALUES ($1, $2, $3, 'Cid', 'x', now())",
+             VALUES (?, ?, ?, 'Cid', 'x', now(6))",
         )
         .bind(Uuid::now_v7())
         .bind(org)
@@ -209,7 +212,7 @@ async fn an_email_held_by_a_deactivated_account_opens_no_account() -> anyhow::Re
         )
         .await?;
         let accounts: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM users WHERE lower(email) = $1")
+            sqlx::query_scalar("SELECT count(*) FROM users WHERE lower(email) = ?")
                 .bind(&email)
                 .fetch_one(&pool)
                 .await?;
@@ -218,7 +221,7 @@ async fn an_email_held_by_a_deactivated_account_opens_no_account() -> anyhow::Re
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -231,7 +234,7 @@ async fn a_subject_linked_to_another_account_leaves_no_new_account() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let _serial = EARLIEST.lock().await;
     let (org, _) = earliest_org(&pool).await?;
     let (holder, subject) = (Uuid::now_v7(), format!("sub-{}", Uuid::now_v7()));
@@ -240,14 +243,14 @@ async fn a_subject_linked_to_another_account_leaves_no_new_account() -> anyhow::
     let run = async {
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash)
-             VALUES ($1, $2, $3, 'Holder', 'x')",
+             VALUES (?, ?, ?, 'Holder', 'x')",
         )
         .bind(holder)
         .bind(org)
         .bind(format!("{holder}@sso.test"))
         .execute(&pool)
         .await?;
-        sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES (?, ?, ?)")
             .bind(ISSUER)
             .bind(&subject)
             .bind(holder)
@@ -255,7 +258,7 @@ async fn a_subject_linked_to_another_account_leaves_no_new_account() -> anyhow::
             .await?;
         let refused =
             utopia_store::accounts::account_for_sso(&pool, ISSUER, &subject, &email, "Dee").await;
-        let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = $1")
+        let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email = ?")
             .bind(&email)
             .fetch_one(&pool)
             .await?;
@@ -272,7 +275,7 @@ async fn a_subject_linked_to_another_account_leaves_no_new_account() -> anyhow::
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

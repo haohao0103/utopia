@@ -3,18 +3,18 @@
 //! open 库 → 按部署角色（隐形 workspace 的 membership）；
 //! restricted 库无记录 → NotFound（不泄露库的存在）。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::{KbMemberView, KnowledgeBase, MyKbInfo, Role, User};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
 /// 用户在某 KB 的有效角色（None = 不可见）。
-pub async fn kb_role(pool: &PgPool, user: &User, kb: &KnowledgeBase) -> AppResult<Option<Role>> {
+pub async fn kb_role(pool: &MySqlPool, user: &User, kb: &KnowledgeBase) -> AppResult<Option<Role>> {
     if user.is_admin {
         return Ok(Some(Role::Owner));
     }
     let matrix: Option<(String,)> =
-        sqlx::query_as("SELECT role FROM kb_members WHERE kb_id = $1 AND user_id = $2")
+        sqlx::query_as("SELECT role FROM kb_members WHERE kb_id = ? AND user_id = ?")
             .bind(kb.id)
             .bind(user.id)
             .fetch_optional(pool)
@@ -26,7 +26,7 @@ pub async fn kb_role(pool: &PgPool, user: &User, kb: &KnowledgeBase) -> AppResul
         // open 库 = 部署内人人可读；写权限一律来自本库矩阵
         //（系统管理员在链首已 Owner；部署角色不再向库内映射写权）
         let ws: Option<(String,)> =
-            sqlx::query_as("SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2")
+            sqlx::query_as("SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?")
                 .bind(kb.workspace_id)
                 .bind(user.id)
                 .fetch_optional(pool)
@@ -47,7 +47,7 @@ pub async fn kb_role(pool: &PgPool, user: &User, kb: &KnowledgeBase) -> AppResul
 ///
 /// 第 3 条这里显式查了 `memberships`，而 `kbs::list_visible` 没查——
 /// 那个函数已被工作区路由限定过范围，这个没有。
-pub async fn visible_kb_roles(pool: &PgPool, user: &User) -> AppResult<Vec<(Uuid, Role)>> {
+pub async fn visible_kb_roles(pool: &MySqlPool, user: &User) -> AppResult<Vec<(Uuid, Role)>> {
     if user.is_admin {
         let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM knowledge_bases")
             .fetch_all(pool)
@@ -59,11 +59,11 @@ pub async fn visible_kb_roles(pool: &PgPool, user: &User) -> AppResult<Vec<(Uuid
                 m.role,
                 (k.visibility = 'open'
                  AND EXISTS (SELECT 1 FROM memberships ws
-                             WHERE ws.workspace_id = k.workspace_id AND ws.user_id = $1))
+                             WHERE ws.workspace_id = k.workspace_id AND ws.user_id = ?))
          FROM knowledge_bases k
-         LEFT JOIN kb_members m ON m.kb_id = k.id AND m.user_id = $1",
+         LEFT JOIN kb_members m ON m.kb_id = k.id AND m.user_id = ?",
     )
-    .bind(user.id)
+    .bind((user.id).clone()).bind((user.id).clone())
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -81,7 +81,7 @@ pub async fn visible_kb_roles(pool: &PgPool, user: &User) -> AppResult<Vec<(Uuid
 
 /// 要求对 KB 至少具备 `min` 角色，返回 KB。
 pub async fn require_kb(
-    pool: &PgPool,
+    pool: &MySqlPool,
     user: &User,
     kb_id: Uuid,
     min: Role,
@@ -98,12 +98,12 @@ pub async fn require_kb(
 // KB 成员矩阵
 // ---------------------------------------------------------------------------
 
-pub async fn kb_members(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<KbMemberView>> {
+pub async fn kb_members(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<KbMemberView>> {
     let rows: Vec<KbMemberView> = sqlx::query_as(
         "SELECT m.user_id, u.email, u.display_name, m.role
          FROM kb_members m JOIN users u ON u.id = m.user_id
          -- 停用的人不出现在成员列表里（见 `users.deactivated_at`）；成员关系那一行留着
-         WHERE m.kb_id = $1 AND u.deactivated_at IS NULL ORDER BY u.display_name",
+         WHERE m.kb_id = ? AND u.deactivated_at IS NULL ORDER BY u.display_name",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -112,7 +112,7 @@ pub async fn kb_members(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<KbMemberVie
 }
 
 pub async fn set_kb_member(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     user_id: Uuid,
     role: &str,
@@ -125,14 +125,10 @@ pub async fn set_kb_member(
     }
     // 改角色不改写最初邀请人（加入信息记录的是"谁引进来的"）
     sqlx::query(
-        "INSERT INTO kb_members (kb_id, user_id, role, added_by) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (kb_id, user_id)
-         DO UPDATE SET role = $3, added_by = COALESCE(kb_members.added_by, $4)",
+        "INSERT INTO kb_members (kb_id, user_id, role, added_by) VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE role = ?, added_by = COALESCE(kb_members.added_by, ?)",
     )
-    .bind(kb_id)
-    .bind(user_id)
-    .bind(role)
-    .bind(added_by)
+    .bind(kb_id).bind(user_id).bind((role).clone()).bind((added_by).clone()).bind((role).clone()).bind((added_by).clone())
     .execute(pool)
     .await?;
     Ok(())
@@ -140,7 +136,7 @@ pub async fn set_kb_member(
 
 /// 我在各可见库的成员信息 + 概览统计（账户层 Knowledge bases 页）。
 pub async fn my_kb_infos(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_ids: &[Uuid],
     user_id: Uuid,
 ) -> AppResult<Vec<MyKbInfo>> {
@@ -153,19 +149,18 @@ pub async fn my_kb_infos(
                   WHERE d.kb_id = k.id AND d.deleted_at IS NULL) AS doc_count,
                 (SELECT count(*) FROM kb_members mm WHERE mm.kb_id = k.id) AS member_count
          FROM knowledge_bases k
-         LEFT JOIN kb_members m ON m.kb_id = k.id AND m.user_id = $2
+         LEFT JOIN kb_members m ON m.kb_id = k.id AND m.user_id = ?
          LEFT JOIN users inviter ON inviter.id = m.added_by
-         WHERE k.id = ANY($1)",
+         WHERE k.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_ids)
-    .bind(user_id)
+    .bind(user_id).bind(crate::json_array(&kb_ids))
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-pub async fn remove_kb_member(pool: &PgPool, kb_id: Uuid, user_id: Uuid) -> AppResult<()> {
-    let res = sqlx::query("DELETE FROM kb_members WHERE kb_id = $1 AND user_id = $2")
+pub async fn remove_kb_member(pool: &MySqlPool, kb_id: Uuid, user_id: Uuid) -> AppResult<()> {
+    let res = sqlx::query("DELETE FROM kb_members WHERE kb_id = ? AND user_id = ?")
         .bind(kb_id)
         .bind(user_id)
         .execute(pool)
@@ -180,7 +175,7 @@ pub async fn remove_kb_member(pool: &PgPool, kb_id: Uuid, user_id: Uuid) -> AppR
 // 部署配置
 // ---------------------------------------------------------------------------
 
-pub async fn open_registration(pool: &PgPool) -> AppResult<bool> {
+pub async fn open_registration(pool: &MySqlPool) -> AppResult<bool> {
     let row: Option<(bool,)> =
         sqlx::query_as("SELECT open_registration FROM deployment_settings LIMIT 1")
             .fetch_optional(pool)
@@ -188,8 +183,8 @@ pub async fn open_registration(pool: &PgPool) -> AppResult<bool> {
     Ok(row.map(|(v,)| v).unwrap_or(true))
 }
 
-pub async fn set_open_registration(pool: &PgPool, value: bool) -> AppResult<()> {
-    sqlx::query("UPDATE deployment_settings SET open_registration = $1")
+pub async fn set_open_registration(pool: &MySqlPool, value: bool) -> AppResult<()> {
+    sqlx::query("UPDATE deployment_settings SET open_registration = ?")
         .bind(value)
         .execute(pool)
         .await?;
@@ -200,7 +195,7 @@ pub async fn set_open_registration(pool: &PgPool, value: bool) -> AppResult<()> 
 ///
 /// **刻意不叫"系统语言"**：叫那个名字的话，迟早有人试图把界面语言挂上来，
 /// 然后发现挂不上（界面语言在客户端）。名字本身就该把误用挡住。见 docs/decisions/0004。
-pub async fn default_ontology_lang(pool: &PgPool) -> AppResult<String> {
+pub async fn default_ontology_lang(pool: &MySqlPool) -> AppResult<String> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT default_ontology_lang FROM deployment_settings LIMIT 1")
             .fetch_optional(pool)
@@ -208,11 +203,11 @@ pub async fn default_ontology_lang(pool: &PgPool) -> AppResult<String> {
     Ok(row.map(|(v,)| v).unwrap_or_else(|| "en".into()))
 }
 
-pub async fn set_default_ontology_lang(pool: &PgPool, value: &str) -> AppResult<()> {
+pub async fn set_default_ontology_lang(pool: &MySqlPool, value: &str) -> AppResult<()> {
     if !matches!(value, "en" | "zh") {
         return Err(AppError::invalid("bad_lang", "language must be en or zh"));
     }
-    sqlx::query("UPDATE deployment_settings SET default_ontology_lang = $1")
+    sqlx::query("UPDATE deployment_settings SET default_ontology_lang = ?")
         .bind(value)
         .execute(pool)
         .await?;
@@ -220,7 +215,7 @@ pub async fn set_default_ontology_lang(pool: &PgPool, value: &str) -> AppResult<
 }
 
 /// 任务 worker 并发数（系统设置可改，改动即时生效——见 jobs::run_worker）。
-pub async fn worker_concurrency(pool: &PgPool) -> AppResult<i32> {
+pub async fn worker_concurrency(pool: &MySqlPool) -> AppResult<i32> {
     let row: Option<(i32,)> =
         sqlx::query_as("SELECT worker_concurrency FROM deployment_settings LIMIT 1")
             .fetch_optional(pool)
@@ -231,14 +226,14 @@ pub async fn worker_concurrency(pool: &PgPool) -> AppResult<i32> {
     Ok(row.map(|(v,)| v).unwrap_or(64))
 }
 
-pub async fn set_worker_concurrency(pool: &PgPool, value: i32) -> AppResult<()> {
+pub async fn set_worker_concurrency(pool: &MySqlPool, value: i32) -> AppResult<()> {
     if !(1..=256).contains(&value) {
         return Err(AppError::invalid(
             "concurrency_range",
             "worker_concurrency must be between 1 and 256",
         ));
     }
-    sqlx::query("UPDATE deployment_settings SET worker_concurrency = $1")
+    sqlx::query("UPDATE deployment_settings SET worker_concurrency = ?")
         .bind(value)
         .execute(pool)
         .await?;
@@ -251,14 +246,20 @@ pub async fn set_worker_concurrency(pool: &PgPool, value: i32) -> AppResult<()> 
 /// 库里已有的那条而不是自己刚生成的。分成「先读、没有再写」两步做不到这一点——
 /// 两个实例会同时读到 NULL，各写各的，先写的那个从此在用一个已经不在库里的密钥，
 /// 它签发的 token 到另一个实例上全部失效。
-pub async fn ensure_jwt_secret(pool: &PgPool, generated: &str) -> AppResult<String> {
-    let (secret,): (Option<String>,) = sqlx::query_as(
-        "UPDATE deployment_settings SET jwt_secret = COALESCE(jwt_secret, $1)
-         RETURNING jwt_secret",
-    )
-    .bind(generated)
-    .fetch_one(pool)
-    .await?;
+pub async fn ensure_jwt_secret(pool: &MySqlPool, generated: &str) -> AppResult<String> {
+    // OB 没有 RETURNING：COALESCE 的收敛靠的是「一条 UPDATE 原子地写 + 返回」，
+    // 拆成两步就丢了原子性——两个实例会各自读到 NULL、各写各的。所以 UPDATE 与
+    // 回查必须在同一个事务里，且回查只能在事务内做
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE deployment_settings SET jwt_secret = COALESCE(jwt_secret, ?)")
+        .bind(generated)
+        .execute(&mut *tx)
+        .await?;
+    let (secret,): (Option<String>,) =
+        sqlx::query_as("SELECT jwt_secret FROM deployment_settings")
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
     secret.ok_or_else(|| {
         AppError::Other(anyhow::anyhow!(
             "deployment_settings 没有单例行，JWT 密钥无处落库"

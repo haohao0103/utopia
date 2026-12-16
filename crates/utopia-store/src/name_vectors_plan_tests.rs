@@ -5,7 +5,7 @@
 //! 选择就会翻）。所以这里在回滚的事务里造一个两千条事实、十分之一是名字的库并 ANALYZE，
 //! 比的是有数据时它走哪条路。
 use super::{DROP_FOR_DOCUMENT_SQL, DROP_FOR_SOURCE_SQL, PENDING_SQL};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -13,38 +13,39 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = crate::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (named, other, thing) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let mut tx = pool.begin().await?;
     for (sql, ids) in [
         ("SET LOCAL enable_seqscan = off", vec![]),
         (
-            "INSERT INTO organizations (id, name) VALUES ($1, 'plan')",
+            "INSERT INTO organizations (id, name) VALUES (?, 'plan')",
             vec![org],
         ),
         (
-            "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'plan')",
+            "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'plan')",
             vec![ws, org],
         ),
         (
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'plan')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'plan')",
             vec![kb, ws],
         ),
         (
-            "INSERT INTO relation_types (id, kb_id, key, label, builtin)
-             VALUES ($1, $3, 'known_as', 'known as', true), ($2, $3, 'mentions', 'mentions', false)",
-            vec![named, other, kb],
+            "INSERT INTO relation_types (id, kb_id, `key`, label, builtin)
+             VALUES (?, ?, 'known_as', 'known as', true), (?, ?, 'mentions', 'mentions', false)",
+            vec![named, kb, other, kb],
         ),
         (
-            "INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'thing')",
+            "INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'thing')",
             vec![thing, kb],
         ),
         (
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value)
-             SELECT gen_random_uuid(), $1, $2, CASE WHEN n % 10 = 0 THEN $3 ELSE $4 END,
-                    jsonb_build_object('value', 'v' || n)
-               FROM generate_series(1, 2000) n",
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 2000)
+             SELECT UUID_TO_BIN(UUID()), ?, ?, CASE WHEN n % 10 = 0 THEN ? ELSE ? END,
+                    JSON_OBJECT('value', CONCAT('v', n))
+               FROM seq",
             vec![kb, thing, named, other],
         ),
         ("ANALYZE facts", vec![]),
@@ -77,7 +78,7 @@ async fn dropping_vectors_reads_only_the_selected_documents_evidence() -> anyhow
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = crate::test_db::pool(&url).await?;
     let mut tx = pool.begin().await?;
     sqlx::raw_sql(
         "CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL) ON COMMIT DROP;

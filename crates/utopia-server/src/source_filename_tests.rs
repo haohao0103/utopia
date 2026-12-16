@@ -23,23 +23,23 @@ async fn a_long_unicode_title_does_not_stop_an_rss_sync() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'filename-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'filename-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'filename-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'filename-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'filename-test')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'filename-test')")
         .bind(kb)
         .bind(ws)
         .execute(&pool)
@@ -53,7 +53,7 @@ async fn a_long_unicode_title_does_not_stop_an_rss_sync() -> anyhow::Result<()> 
         .respond_with(ResponseTemplate::new(200).set_body_string(feed))
         .mount(&server)
         .await;
-    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'rss','fixture',$3)")
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'rss','fixture',?)")
         .bind(source)
         .bind(kb)
         .bind(serde_json::json!({"feed_url":server.uri()}))
@@ -68,19 +68,19 @@ async fn a_long_unicode_title_does_not_stop_an_rss_sync() -> anyhow::Result<()> 
     let state = crate::state::AppState::new(pool.clone(), &cfg, search, "test-only".into());
     let result = tokio::spawn(async move { sync_source(&state, source).await }).await;
     let docs: Vec<String> =
-        sqlx::query_scalar("SELECT filename FROM documents WHERE source_id=$1 ORDER BY filename")
+        sqlx::query_scalar("SELECT filename FROM documents WHERE source_id=? ORDER BY filename")
             .bind(source)
             .fetch_all(&pool)
             .await?;
-    let status: String = sqlx::query_scalar("SELECT last_sync_status FROM sources WHERE id=$1")
+    let status: String = sqlx::query_scalar("SELECT last_sync_status FROM sources WHERE id=?")
         .bind(source)
         .fetch_one(&pool)
         .await?;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

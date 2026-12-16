@@ -18,7 +18,7 @@
 //! 轴上的位置（`facts.valid_*`）由 [`crate::graph::set_open_validity`] 按解算写，不由这里写。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -57,7 +57,7 @@ const COLUMNS: &str =
 /// `role` 是它来自陈述的哪个槽（`when` / `ended`）。同一条陈述在同一块的同一位置、同一
 /// 个槽只有一行；再记一次回的是那一行的 id
 pub async fn record(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_id: Uuid,
     chunk_id: Uuid,
@@ -65,17 +65,28 @@ pub async fn record(
     char_start: i32,
     role: &str,
 ) -> AppResult<Uuid> {
-    let id: Uuid = sqlx::query_scalar(
+    // OB 没有 RETURNING：ON DUPLICATE KEY UPDATE 把这一行「定住」（text 保持原值），
+    // 再按唯一键回查 id——撞键时回的就是原来那一行
+    sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start, role)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (fact_id, chunk_id, char_start, role) DO UPDATE SET text = time_mentions.text
-         RETURNING id",
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE text = time_mentions.text",
     )
     .bind(Uuid::now_v7())
     .bind(kb_id)
     .bind(fact_id)
     .bind(chunk_id)
     .bind(text)
+    .bind(char_start)
+    .bind(role)
+    .execute(pool)
+    .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM time_mentions
+          WHERE fact_id = ? AND chunk_id = ? AND char_start = ? AND role = ?",
+    )
+    .bind(fact_id)
+    .bind(chunk_id)
     .bind(char_start)
     .bind(role)
     .fetch_one(pool)
@@ -85,7 +96,7 @@ pub async fn record(
 
 /// 一批陈述各自提到的时间词，按事实 id 取回；块内按出现位置排
 pub async fn for_facts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, Vec<TimeMention>>> {
     let mut out: HashMap<Uuid, Vec<TimeMention>> = HashMap::new();
@@ -94,10 +105,10 @@ pub async fn for_facts(
     }
     let rows: Vec<TimeMention> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM time_mentions
-          WHERE fact_id = ANY($1)
+          WHERE fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
           ORDER BY fact_id, chunk_id, char_start, role"
     ))
-    .bind(fact_ids)
+    .bind(crate::json_array(&fact_ids))
     .fetch_all(pool)
     .await?;
     for m in rows {
@@ -122,7 +133,7 @@ pub struct MentionToResolve {
 /// 一篇文档里所有等着读的提及：每条活着的开放陈述在这篇文档的活分块上的每一条提及，
 /// 按分块顺序、块内位置排——解算沿着文档读下去，锚点才能从前一块带到后一块（0045 决定 3）。
 /// 被新版本替掉的分块不在内：它的字已经不是这篇文档的字
-pub async fn for_document(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<MentionToResolve>> {
+pub async fn for_document(pool: &MySqlPool, document_id: Uuid) -> AppResult<Vec<MentionToResolve>> {
     Ok(sqlx::query_as(
         "SELECT m.id, m.fact_id, m.chunk_id, m.text, m.char_start, m.role,
                 COALESCE(fe.quote, c.text) AS sentence
@@ -130,7 +141,7 @@ pub async fn for_document(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<Men
            JOIN chunks c ON c.id = m.chunk_id
            JOIN facts f ON f.id = m.fact_id
            LEFT JOIN fact_evidence fe ON fe.fact_id = m.fact_id AND fe.chunk_id = m.chunk_id
-          WHERE c.document_id = $1 AND c.superseded_at IS NULL
+          WHERE c.document_id = ? AND c.superseded_at IS NULL
             AND f.layer = 'open' AND f.invalidated_at IS NULL
           ORDER BY c.seq, m.char_start, m.role",
     )
@@ -142,19 +153,16 @@ pub async fn for_document(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<Men
 /// 模型对这条提及的解释（0045 决定 2）：形状、参照、粒度，照存。取值是抽取合同的词汇，
 /// 库不认；日期算术不在这里
 pub async fn set_interpretation(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     shape: &str,
     reference: &serde_json::Value,
     granularity: &str,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE time_mentions SET shape = $2, reference = $3, granularity = $4 WHERE id = $1",
+        "UPDATE time_mentions SET shape = ?, reference = ?, granularity = ? WHERE id = ?",
     )
-    .bind(id)
-    .bind(shape)
-    .bind(reference)
-    .bind(granularity)
+    .bind(shape).bind(reference).bind(granularity).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -164,7 +172,7 @@ pub async fn set_interpretation(
 /// （[`crate::graph::truncate_to`]），存的值与精度说同一句话，数据库的 CHECK 才放行。
 /// grade C 四列全空；结束端 `(None, Some("unknown"))` 是结束了不知哪天
 pub async fn set_resolution(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     grade: &str,
     from: Option<DateTime<Utc>>,
@@ -176,16 +184,11 @@ pub async fn set_resolution(
     let to = to.map(|t| crate::graph::truncate_to(t, to_precision));
     sqlx::query(
         "UPDATE time_mentions
-            SET grade = $2, resolved_from = $3, resolved_from_precision = $4,
-                resolved_to = $5, resolved_to_precision = $6, resolved_at = now()
-          WHERE id = $1",
+            SET grade = ?, resolved_from = ?, resolved_from_precision = ?,
+                resolved_to = ?, resolved_to_precision = ?, resolved_at = now(6)
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(grade)
-    .bind(from)
-    .bind(from_precision)
-    .bind(to)
-    .bind(to_precision)
+    .bind(grade).bind(from).bind(from_precision).bind(to).bind(to_precision).bind(id)
     .execute(pool)
     .await?;
     Ok(())

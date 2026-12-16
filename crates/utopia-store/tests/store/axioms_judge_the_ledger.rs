@@ -12,7 +12,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -27,38 +27,38 @@ struct Fixture {
     b: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let (owns, mentions) = (Uuid::now_v7(), Uuid::now_v7());
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'axioms-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'axioms-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'axioms-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'axioms-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'axioms-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'axioms-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_asymmetric, is_irreflexive)
-         VALUES ($1, $2, 'owns', 'owns', TRUE, TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_asymmetric, is_irreflexive)
+         VALUES (?, ?, 'owns', 'owns', TRUE, TRUE)",
     )
     .bind(owns)
     .bind(kb)
@@ -66,7 +66,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     // 一位公理都没有——它的边永远不该被判成矛盾
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'mentions', 'mentions')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'mentions', 'mentions')",
     )
     .bind(mentions)
     .bind(kb)
@@ -74,7 +74,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(a, "Acme"), (b, "Beta")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -94,11 +94,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 /// 落一条关系事实,返回它的 id。
-async fn fact(pool: &PgPool, kb: Uuid, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, kb: Uuid, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -110,9 +110,9 @@ async fn fact(pool: &PgPool, kb: Uuid, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Res
     Ok(id)
 }
 
-async fn open_kinds(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<String>> {
+async fn open_kinds(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT kind FROM axiom_violations WHERE kb_id = $1 AND status = 'open' ORDER BY kind",
+        "SELECT kind FROM axiom_violations WHERE kb_id = ? AND status = 'open' ORDER BY kind",
     )
     .bind(kb)
     .fetch_all(pool)
@@ -124,7 +124,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -156,7 +156,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         // 自反那一条:两列指的是同一条事实
         let (l, rr): (Uuid, Uuid) = sqlx::query_as(
             "SELECT left_fact, right_fact FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'self_loop'",
+              WHERE kb_id = ? AND kind = 'self_loop'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -173,7 +173,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         // ---- 四、人表过态的,重跑不抹
         sqlx::query(
             "UPDATE axiom_violations SET status = 'resolved', resolution = 'accepted'
-              WHERE kb_id = $1 AND kind = 'asymmetry'",
+              WHERE kb_id = ? AND kind = 'asymmetry'",
         )
         .bind(f.kb)
         .execute(&pool)
@@ -181,7 +181,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         let after = reasoning::run(&pool, f.kb).await?;
         assert_eq!(after.inserted, 0, "已经有人表态的那一行不该被重新插一条");
         let resolved: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM axiom_violations WHERE kb_id = $1 AND status = 'resolved'",
+            "SELECT count(*) FROM axiom_violations WHERE kb_id = ? AND status = 'resolved'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -189,7 +189,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         assert_eq!(resolved, 1, "人的决定必须活过重跑");
 
         // ---- 五、事实撤了,陈旧的 open 行要清掉
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(loop_fact)
             .execute(&pool)
             .await?;
@@ -203,7 +203,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         // ---- 六、属性事实不参与:宾语是字面值,公理谈的是实体之间的关系
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value)
-             VALUES ($1, $2, $3, $4, '\"2015\"'::jsonb)",
+             VALUES (?, ?, ?, ?, CAST('\"2015\"' AS JSON))",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -215,7 +215,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         assert_eq!(attrs.edges, 4, "字面值宾语的那条不该被取成边");
 
         // ---- 七、没有本体包的库:结论是「没有判据」,不是「没有矛盾」
-        sqlx::query("UPDATE relation_types SET is_asymmetric = FALSE, is_irreflexive = FALSE WHERE kb_id = $1")
+        sqlx::query("UPDATE relation_types SET is_asymmetric = 0, is_irreflexive = 0 WHERE kb_id = ?")
             .bind(f.kb)
             .execute(&pool)
             .await?;
@@ -232,7 +232,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
     .await;
 
     // 连 org 一起删——只删 kb 会把 organizations / workspaces 留在开发库里
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

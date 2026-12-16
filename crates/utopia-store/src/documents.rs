@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
-use pgvector::Vector;
+use utopia_core::Vector;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{MySqlPool, MySql, Transaction};
 use utopia_core::models::{ChunkView, Document, DocumentPage, SourcedChunk};
 use utopia_core::{AppError, AppResult};
 use utopia_ingest::ChunkPiece;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     filename: &str,
     mime: &str,
@@ -37,7 +37,7 @@ pub async fn create(
 /// 正文识别只属于文件上传；JSON ingest 和同步传来的日期仍用原来的 source 语义。
 #[allow(clippy::too_many_arguments)]
 pub async fn create_from_upload(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     filename: &str,
     mime: &str,
@@ -49,7 +49,7 @@ pub async fn create_from_upload(
     let mut tx = pool.begin().await?;
     let deleted: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM documents
-          WHERE kb_id = $1 AND sha256 = $2 AND deleted_at IS NOT NULL AND purged_at IS NULL",
+          WHERE kb_id = ? AND sha256 = ? AND deleted_at IS NOT NULL AND purged_at IS NULL",
     )
     .bind(kb_id)
     .bind(sha256)
@@ -86,7 +86,7 @@ pub async fn create_from_upload(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_with_time_source(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     filename: &str,
     mime: &str,
@@ -101,7 +101,7 @@ async fn create_with_time_source(
     // 索引报「已存在」。撤销删除的一种自然形态——重传就是「我要它回来」（#268）
     if let Some((id,)) = sqlx::query_as::<_, (Uuid,)>(
         "SELECT id FROM documents
-          WHERE kb_id = $1 AND sha256 = $2 AND deleted_at IS NOT NULL AND purged_at IS NULL",
+          WHERE kb_id = ? AND sha256 = ? AND deleted_at IS NOT NULL AND purged_at IS NULL",
     )
     .bind(kb_id)
     .bind(sha256)
@@ -113,12 +113,14 @@ async fn create_with_time_source(
     // 读原文要在版本账本里找到当前摘要：文档和它的第 1 版一起落，缺一不可（#1204 修了
     // 文件上传那条路，JSON 推送走的是这里）
     let mut tx = pool.begin().await?;
-    let document: Document = sqlx::query_as(
+    let document_id = Uuid::now_v7();
+    // OB 没有 RETURNING：id 是客户端生成的，写完按主键回查
+    sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, mime, size_bytes, sha256, source_id,
                                 doc_time, doc_time_source, external_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(Uuid::now_v7())
+    .bind(document_id)
     .bind(kb_id)
     .bind(filename)
     .bind(mime)
@@ -133,7 +135,7 @@ async fn create_with_time_source(
         "none"
     })
     .bind(external_key)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db) if db.is_unique_violation() => AppError::Conflict(format!(
@@ -141,9 +143,13 @@ async fn create_with_time_source(
         )),
         _ => AppError::Db(e),
     })?;
+    let document: Document = sqlx::query_as("SELECT * FROM documents WHERE id = ?")
+        .bind(document_id)
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-         VALUES ($1, $2, 1, $3, $4, $5)",
+         VALUES (?, ?, 1, ?, ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(document.id)
@@ -158,7 +164,7 @@ async fn create_with_time_source(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_with_version_and_processing(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     filename: &str,
     mime: &str,
@@ -190,7 +196,7 @@ pub async fn create_with_version_and_processing(
 // commit only the document, so a successful upload could never serve its original.
 #[allow(clippy::too_many_arguments)]
 async fn create_with_version_and_processing_on(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     filename: &str,
     mime: &str,
@@ -201,12 +207,14 @@ async fn create_with_version_and_processing_on(
     time_source: &str,
     external_key: Option<&str>,
 ) -> AppResult<Document> {
-    let document: Document = sqlx::query_as(
+    let document_id = Uuid::now_v7();
+    // OB 没有 RETURNING：id 是客户端生成的，写完按主键回查
+    sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, mime, size_bytes, sha256, source_id,
                                 doc_time, doc_time_source, external_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(Uuid::now_v7())
+    .bind(document_id)
     .bind(kb_id)
     .bind(filename)
     .bind(mime)
@@ -221,7 +229,7 @@ async fn create_with_version_and_processing_on(
         "none"
     })
     .bind(external_key)
-    .fetch_one(&mut **tx)
+    .execute(&mut **tx)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db) if db.is_unique_violation() => AppError::Conflict(format!(
@@ -229,14 +237,15 @@ async fn create_with_version_and_processing_on(
         )),
         _ => AppError::Db(e),
     })?;
+    let document: Document = sqlx::query_as("SELECT * FROM documents WHERE id = ?")
+        .bind(document_id)
+        .fetch_one(&mut **tx)
+        .await?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-         VALUES ($1, $2, 1, $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+         VALUES (?, ?, 1, ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
     )
-    .bind(Uuid::now_v7())
-    .bind(document.id)
-    .bind(sha256)
-    .bind(size_bytes)
+    .bind(Uuid::now_v7()).bind((document.id).clone()).bind(sha256).bind(size_bytes).bind((document.id).clone())
     .execute(&mut **tx)
     .await?;
     crate::jobs::enqueue_with_max_attempts_tx(
@@ -250,7 +259,7 @@ async fn create_with_version_and_processing_on(
 }
 
 pub async fn replace_content_and_enqueue_processing(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     filename: &str,
     mime: &str,
@@ -260,7 +269,7 @@ pub async fn replace_content_and_enqueue_processing(
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
     let exists: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM documents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")
+        sqlx::query_as("SELECT id FROM documents WHERE id = ? AND deleted_at IS NULL FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -268,19 +277,14 @@ pub async fn replace_content_and_enqueue_processing(
         return Err(AppError::NotFound);
     }
     sqlx::query(
-        "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
-                doc_time = COALESCE($6, doc_time),
-                doc_time_source = CASE WHEN $6 IS NULL THEN doc_time_source ELSE 'source' END,
+        "UPDATE documents SET filename = ?, mime = ?, size_bytes = ?, sha256 = ?,
+                doc_time = COALESCE(?, doc_time),
+                doc_time_source = CASE WHEN ? IS NULL THEN doc_time_source ELSE 'source' END,
                 status = 'pending', graph_status = 'none', error = NULL,
-                missing_since = NULL, updated_at = now()
-         WHERE id = $1",
+                missing_since = NULL, updated_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
-    .bind(filename)
-    .bind(mime)
-    .bind(size_bytes)
-    .bind(sha256)
-    .bind(doc_time)
+    .bind(filename).bind(mime).bind(size_bytes).bind(sha256).bind((doc_time).clone()).bind((doc_time).clone()).bind(id)
     .execute(&mut *tx)
     .await
     .map_err(|e| match &e {
@@ -291,14 +295,11 @@ pub async fn replace_content_and_enqueue_processing(
     })?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-         VALUES ($1, $2,
-                 (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = $2),
-                 $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+         VALUES (?, ?,
+                 (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = ?),
+                 ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
     )
-    .bind(Uuid::now_v7())
-    .bind(id)
-    .bind(sha256)
-    .bind(size_bytes)
+    .bind(Uuid::now_v7()).bind((id).clone()).bind((id).clone()).bind(sha256).bind(size_bytes).bind((id).clone())
     .execute(&mut *tx)
     .await?;
     crate::jobs::enqueue_with_max_attempts_tx(
@@ -314,7 +315,7 @@ pub async fn replace_content_and_enqueue_processing(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_source_document_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     source_id: Uuid,
     external_key: &str,
@@ -327,7 +328,7 @@ pub async fn upsert_source_document_tx(
     // Reuse the ordinary restoration transaction (including facts/chunks), not
     // a second RSS-specific tombstone update. The caller owns source fencing.
     let deleted: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM documents WHERE source_id = $1 AND external_key = $2
+        "SELECT id FROM documents WHERE source_id = ? AND external_key = ?
            AND deleted_at IS NOT NULL AND purged_at IS NULL",
     )
     .bind(source_id)
@@ -339,7 +340,7 @@ pub async fn upsert_source_document_tx(
     }
     let existing: Option<Document> = sqlx::query_as(
         "SELECT * FROM documents
-          WHERE source_id = $1 AND external_key = $2 AND deleted_at IS NULL
+          WHERE source_id = ? AND external_key = ? AND deleted_at IS NULL
           FOR UPDATE",
     )
     .bind(source_id)
@@ -351,29 +352,21 @@ pub async fn upsert_source_document_tx(
             return Ok(document);
         }
         sqlx::query(
-            "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
-                    doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
-                    error = NULL, missing_since = NULL, updated_at = now()
-             WHERE id = $1",
+            "UPDATE documents SET filename = ?, mime = ?, size_bytes = ?, sha256 = ?,
+                    doc_time = COALESCE(?, doc_time), status = 'pending', graph_status = 'none',
+                    error = NULL, missing_since = NULL, updated_at = now(6)
+             WHERE id = ?",
         )
-        .bind(document.id)
-        .bind(filename)
-        .bind(mime)
-        .bind(size_bytes)
-        .bind(sha256)
-        .bind(doc_time)
+        .bind(filename).bind(mime).bind(size_bytes).bind(sha256).bind(doc_time).bind(document.id)
         .execute(&mut **tx)
         .await?;
         sqlx::query(
             "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-             VALUES ($1, $2,
-                     (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = $2),
-                     $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+             VALUES (?, ?,
+                     (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = ?),
+                     ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
         )
-        .bind(Uuid::now_v7())
-        .bind(document.id)
-        .bind(sha256)
-        .bind(size_bytes)
+        .bind(Uuid::now_v7()).bind((document.id).clone()).bind((document.id).clone()).bind(sha256).bind(size_bytes).bind((document.id).clone())
         .execute(&mut **tx)
         .await?;
         crate::jobs::enqueue_with_max_attempts_tx(
@@ -383,7 +376,7 @@ pub async fn upsert_source_document_tx(
             3,
         )
         .await?;
-        return Ok(sqlx::query_as("SELECT * FROM documents WHERE id = $1")
+        return Ok(sqlx::query_as("SELECT * FROM documents WHERE id = ?")
             .bind(document.id)
             .fetch_one(&mut **tx)
             .await?);
@@ -391,7 +384,7 @@ pub async fn upsert_source_document_tx(
 
     if let Some(document) = sqlx::query_as::<_, Document>(
         "SELECT * FROM documents
-          WHERE source_id = $1 AND external_key IS NULL AND filename = $2
+          WHERE source_id = ? AND external_key IS NULL AND filename = ?
             AND deleted_at IS NULL LIMIT 1 FOR UPDATE",
     )
     .bind(source_id)
@@ -399,36 +392,27 @@ pub async fn upsert_source_document_tx(
     .fetch_optional(&mut **tx)
     .await?
     {
-        sqlx::query("UPDATE documents SET external_key = $2, updated_at = now() WHERE id = $1")
-            .bind(document.id)
-            .bind(external_key)
+        sqlx::query("UPDATE documents SET external_key = ?, updated_at = now(6) WHERE id = ?")
+            .bind(external_key).bind(document.id)
             .execute(&mut **tx)
             .await?;
         if document.sha256 != sha256 {
             sqlx::query(
-                "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
-                        doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
-                        error = NULL, missing_since = NULL, updated_at = now()
-                 WHERE id = $1",
+                "UPDATE documents SET filename = ?, mime = ?, size_bytes = ?, sha256 = ?,
+                        doc_time = COALESCE(?, doc_time), status = 'pending', graph_status = 'none',
+                        error = NULL, missing_since = NULL, updated_at = now(6)
+                 WHERE id = ?",
             )
-            .bind(document.id)
-            .bind(filename)
-            .bind(mime)
-            .bind(size_bytes)
-            .bind(sha256)
-            .bind(doc_time)
+            .bind(filename).bind(mime).bind(size_bytes).bind(sha256).bind(doc_time).bind(document.id)
             .execute(&mut **tx)
             .await?;
             sqlx::query(
                 "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-                 VALUES ($1, $2,
-                         (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = $2),
-                         $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+                 VALUES (?, ?,
+                         (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = ?),
+                         ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
             )
-            .bind(Uuid::now_v7())
-            .bind(document.id)
-            .bind(sha256)
-            .bind(size_bytes)
+            .bind(Uuid::now_v7()).bind((document.id).clone()).bind((document.id).clone()).bind(sha256).bind(size_bytes).bind((document.id).clone())
             .execute(&mut **tx)
             .await?;
             crate::jobs::enqueue_with_max_attempts_tx(
@@ -439,18 +423,20 @@ pub async fn upsert_source_document_tx(
             )
             .await?;
         }
-        return Ok(sqlx::query_as("SELECT * FROM documents WHERE id = $1")
+        return Ok(sqlx::query_as("SELECT * FROM documents WHERE id = ?")
             .bind(document.id)
             .fetch_one(&mut **tx)
             .await?);
     }
 
-    let document: Document = sqlx::query_as(
+    let document_id = Uuid::now_v7();
+    // OB 没有 RETURNING：id 是客户端生成的，写完按主键回查
+    sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, mime, size_bytes, sha256, source_id,
                                 doc_time, doc_time_source, external_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(Uuid::now_v7())
+    .bind(document_id)
     .bind(kb_id)
     .bind(filename)
     .bind(mime)
@@ -461,7 +447,7 @@ pub async fn upsert_source_document_tx(
     // 没有日期就是没有日期：同步的时刻是记录时间，不是文档的日期（0045 决定 3，#714）
     .bind(if doc_time.is_some() { "source" } else { "none" })
     .bind(external_key)
-    .fetch_one(&mut **tx)
+    .execute(&mut **tx)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db) if db.is_unique_violation() => AppError::Conflict(format!(
@@ -469,14 +455,15 @@ pub async fn upsert_source_document_tx(
         )),
         _ => AppError::Db(e),
     })?;
+    let document: Document = sqlx::query_as("SELECT * FROM documents WHERE id = ?")
+        .bind(document_id)
+        .fetch_one(&mut **tx)
+        .await?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-         VALUES ($1, $2, 1, $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+         VALUES (?, ?, 1, ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
     )
-    .bind(Uuid::now_v7())
-    .bind(document.id)
-    .bind(sha256)
-    .bind(size_bytes)
+    .bind(Uuid::now_v7()).bind((document.id).clone()).bind(sha256).bind(size_bytes).bind((document.id).clone())
     .execute(&mut **tx)
     .await?;
     crate::jobs::enqueue_with_max_attempts_tx(
@@ -499,7 +486,7 @@ pub async fn upsert_source_document_tx(
 /// 「这个来源里有几篇可抽」是那两个批量按钮的作用范围，跟你此刻在搜什么无关。
 #[allow(clippy::too_many_arguments)]
 pub async fn page(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     // None = 全部；Some(None) = 只看没有来源的；Some(Some(id)) = 某个来源
     source: Option<Option<Uuid>>,
@@ -514,14 +501,15 @@ pub async fn page(
     // `$2 = 'any'` 那一支是「不按来源筛」，`'none'` 是「只看没有来源的」——
     // 用两个哨兵字符串而不是两个可空参数，因为 NULL 在这里有歧义：
     // 它既可能是「不筛」，也可能是「筛出 source_id IS NULL 的」
-    const WHERE: &str = "WHERE kb_id = $1
-           AND (($5::bool AND deleted_at IS NOT NULL AND purged_at IS NULL)
-                OR (NOT $5::bool AND deleted_at IS NULL))
-           AND ($2 = 'any'
-                OR ($2 = 'none' AND source_id IS NULL)
-                OR source_id::text = $2)
-           AND ($3::text IS NULL OR filename ILIKE '%' || $3 || '%')
-           AND ($4::text IS NULL OR graph_status = $4)";
+    // MySQL 的 ? 是位置绑定：每个筛选参数出现几次就绑几次
+    const WHERE: &str = "WHERE kb_id = ?
+           AND ((CAST(? AS UNSIGNED) AND deleted_at IS NOT NULL AND purged_at IS NULL)
+                OR (NOT CAST(? AS UNSIGNED) AND deleted_at IS NULL))
+           AND (? = 'any'
+                OR (? = 'none' AND source_id IS NULL)
+                OR (CAST(BIN_TO_UUID(source_id) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?)
+           AND (CAST(? AS CHAR) IS NULL OR filename LIKE CONCAT('%', CONCAT(?, '%')))
+           AND (CAST(? AS CHAR) IS NULL OR graph_status = ?)";
     let scope = match source {
         None => "any".to_string(),
         Some(None) => "none".to_string(),
@@ -530,12 +518,18 @@ pub async fn page(
 
     let docs: Vec<Document> = sqlx::query_as(&format!(
         "SELECT * FROM documents {WHERE}
-         ORDER BY (CASE WHEN $5::bool THEN deleted_at ELSE created_at END) DESC, id DESC
-         LIMIT $6 OFFSET $7"
+         ORDER BY (CASE WHEN CAST(? AS UNSIGNED) THEN deleted_at ELSE created_at END) DESC, id DESC
+         LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
+    .bind(deleted)
+    .bind(deleted)
+    .bind(&scope)
+    .bind(&scope)
     .bind(&scope)
     .bind(q)
+    .bind(q)
+    .bind(graph_status)
     .bind(graph_status)
     .bind(deleted)
     .bind(limit)
@@ -545,10 +539,15 @@ pub async fn page(
 
     let (total,): (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM documents {WHERE}"))
         .bind(kb_id)
+        .bind(deleted)
+        .bind(deleted)
+        .bind(&scope)
+        .bind(&scope)
         .bind(&scope)
         .bind(q)
+        .bind(q)
         .bind(graph_status)
-        .bind(deleted)
+        .bind(graph_status)
         .fetch_one(pool)
         .await?;
 
@@ -558,25 +557,24 @@ pub async fn page(
     // `ready + extracting` 当分母，两篇文档会显示成 2 / 4
     let stats: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
-           count(*) FILTER (WHERE status = 'ready'),
-           count(*) FILTER (WHERE graph_status = 'done'),
-           count(*) FILTER (WHERE graph_status IN ('queued', 'extracting')),
-           count(*) FILTER (WHERE graph_status = 'failed')
+           count(CASE WHEN status = 'ready' THEN 1 END),
+           count(CASE WHEN graph_status = 'done' THEN 1 END),
+           count(CASE WHEN graph_status IN ('queued', 'extracting') THEN 1 END),
+           count(CASE WHEN graph_status = 'failed' THEN 1 END)
          FROM documents
-         WHERE kb_id = $1 AND deleted_at IS NULL
-           AND ($2 = 'any'
-                OR ($2 = 'none' AND source_id IS NULL)
-                OR source_id::text = $2)",
+         WHERE kb_id = ? AND deleted_at IS NULL
+           AND (? = 'any'
+                OR (? = 'none' AND source_id IS NULL)
+                OR (CAST(BIN_TO_UUID(source_id) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?)",
     )
-    .bind(kb_id)
-    .bind(&scope)
+    .bind(kb_id).bind(&scope).bind(&scope).bind(&scope)
     .fetch_one(pool)
     .await?;
 
     // 墓碑数是整库的：左栏那一行不随作用域变
     let (deleted_total,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM documents
-          WHERE kb_id = $1 AND deleted_at IS NOT NULL AND purged_at IS NULL",
+          WHERE kb_id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL",
     )
     .bind(kb_id)
     .fetch_one(pool)
@@ -595,7 +593,7 @@ pub async fn page(
 
 /// 这个来源（或整库）里抽取失败的文档 id。**一键重试要的就是这份名单**。
 pub async fn failed_ids(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     source: Option<Option<Uuid>>,
 ) -> AppResult<Vec<Uuid>> {
@@ -606,19 +604,18 @@ pub async fn failed_ids(
     };
     Ok(sqlx::query_scalar(
         "SELECT id FROM documents
-          WHERE kb_id = $1 AND deleted_at IS NULL AND graph_status = 'failed'
-            AND ($2 = 'any'
-                 OR ($2 = 'none' AND source_id IS NULL)
-                 OR source_id::text = $2)",
+          WHERE kb_id = ? AND deleted_at IS NULL AND graph_status = 'failed'
+            AND (? = 'any'
+                 OR (? = 'none' AND source_id IS NULL)
+                 OR (CAST(BIN_TO_UUID(source_id) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?)",
     )
-    .bind(kb_id)
-    .bind(&scope)
+    .bind(kb_id).bind(&scope).bind(&scope).bind(&scope)
     .fetch_all(pool)
     .await?)
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Document> {
-    sqlx::query_as("SELECT * FROM documents WHERE id = $1")
+pub async fn get(pool: &MySqlPool, id: Uuid) -> AppResult<Document> {
+    sqlx::query_as("SELECT * FROM documents WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -631,9 +628,9 @@ pub struct ProcessingInput {
     pub version: i32,
 }
 
-pub async fn processing_input(pool: &PgPool, id: Uuid) -> AppResult<ProcessingInput> {
+pub async fn processing_input(pool: &MySqlPool, id: Uuid) -> AppResult<ProcessingInput> {
     let mut tx = pool.begin().await?;
-    let document = sqlx::query_as("SELECT * FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+    let document = sqlx::query_as("SELECT * FROM documents WHERE id = ? FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -643,9 +640,9 @@ pub async fn processing_input(pool: &PgPool, id: Uuid) -> AppResult<ProcessingIn
     Ok(ProcessingInput { document, version })
 }
 
-async fn processing_version_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResult<i32> {
+async fn processing_version_tx(tx: &mut Transaction<'_, MySql>, id: Uuid) -> AppResult<i32> {
     Ok(sqlx::query_scalar(
-        "SELECT coalesce(max(version), 0) FROM document_versions WHERE document_id = $1",
+        "SELECT coalesce(max(version), 0) FROM document_versions WHERE document_id = ?",
     )
     .bind(id)
     .fetch_one(&mut **tx)
@@ -654,11 +651,11 @@ async fn processing_version_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> 
 
 /// 锁后再读版本：等待内容更新的事务提交后，要看到它刚追加的版本。
 async fn lock_processing_input_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     input: &ProcessingInput,
 ) -> AppResult<bool> {
     let current: Option<(String, bool)> = sqlx::query_as(
-        "SELECT sha256, deleted_at IS NOT NULL FROM documents WHERE id = $1 FOR NO KEY UPDATE",
+        "SELECT sha256, deleted_at IS NOT NULL FROM documents WHERE id = ? FOR UPDATE",
     )
     .bind(input.document.id)
     .fetch_optional(&mut **tx)
@@ -669,7 +666,7 @@ async fn lock_processing_input_tx(
     Ok(processing_version_tx(tx, input.document.id).await? == input.version)
 }
 
-pub async fn processing_is_current(pool: &PgPool, input: &ProcessingInput) -> AppResult<bool> {
+pub async fn processing_is_current(pool: &MySqlPool, input: &ProcessingInput) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let current = lock_processing_input_tx(&mut tx, input).await?;
     tx.commit().await?;
@@ -689,10 +686,10 @@ pub struct DocumentVersion {
 ///
 /// This deliberately includes soft-deleted documents: their bytes remain part
 /// of the auditable record until the separate purge action removes them.
-pub async fn versions(pool: &PgPool, id: Uuid) -> AppResult<Vec<DocumentVersion>> {
+pub async fn versions(pool: &MySqlPool, id: Uuid) -> AppResult<Vec<DocumentVersion>> {
     Ok(sqlx::query_as(
         "SELECT version, sha256, size_bytes, ingested_at
-           FROM document_versions WHERE document_id = $1 ORDER BY version",
+           FROM document_versions WHERE document_id = ? ORDER BY version",
     )
     .bind(id)
     .fetch_all(pool)
@@ -701,9 +698,9 @@ pub async fn versions(pool: &PgPool, id: Uuid) -> AppResult<Vec<DocumentVersion>
 
 /// 按 kb 收窄的取文档。**id 由模型给出时只能走这一支**：`get` 只按 id 查，
 /// 一个别的库的 id 照样查得到。
-pub async fn find_in_kb(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Option<Document>> {
+pub async fn find_in_kb(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<Option<Document>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM documents WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL",
+        "SELECT * FROM documents WHERE id = ? AND kb_id = ? AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(kb_id)
@@ -713,12 +710,12 @@ pub async fn find_in_kb(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Optio
 
 /// 按来源内逻辑身份查文档（同步三路判定用）。
 pub async fn find_by_external_key(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source_id: Uuid,
     external_key: &str,
 ) -> AppResult<Option<Document>> {
     Ok(
-        sqlx::query_as("SELECT * FROM documents WHERE source_id = $1 AND external_key = $2")
+        sqlx::query_as("SELECT * FROM documents WHERE source_id = ? AND external_key = ?")
             .bind(source_id)
             .bind(external_key)
             .fetch_optional(pool)
@@ -728,13 +725,13 @@ pub async fn find_by_external_key(
 
 /// 按来源 + 内容哈希查文档（改名/移动识别用）。
 pub async fn find_by_source_sha(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source_id: Uuid,
     sha256: &str,
 ) -> AppResult<Option<Document>> {
     Ok(sqlx::query_as(
         "SELECT * FROM documents
-              WHERE source_id = $1 AND sha256 = $2 AND deleted_at IS NULL LIMIT 1",
+              WHERE source_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
     )
     .bind(source_id)
     .bind(sha256)
@@ -744,12 +741,12 @@ pub async fn find_by_source_sha(
 
 /// 库里占着这份内容的那篇文档（`documents_kb_sha_idx` 管的范围：未清除的，含回收站里的）。
 pub async fn find_by_kb_sha(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     sha256: &str,
 ) -> AppResult<Option<Document>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM documents WHERE kb_id = $1 AND sha256 = $2 AND purged_at IS NULL",
+        "SELECT * FROM documents WHERE kb_id = ? AND sha256 = ? AND purged_at IS NULL",
     )
     .bind(kb_id)
     .bind(sha256)
@@ -759,13 +756,13 @@ pub async fn find_by_kb_sha(
 
 /// 迁移前的历史文档（无 external_key）按文件名认领——0008 之前建的行的一次性兜底。
 pub async fn find_legacy_by_filename(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source_id: Uuid,
     filename: &str,
 ) -> AppResult<Option<Document>> {
     Ok(sqlx::query_as(
         "SELECT * FROM documents
-         WHERE source_id = $1 AND external_key IS NULL AND filename = $2
+         WHERE source_id = ? AND external_key IS NULL AND filename = ?
            AND deleted_at IS NULL LIMIT 1",
     )
     .bind(source_id)
@@ -775,10 +772,9 @@ pub async fn find_legacy_by_filename(
 }
 
 /// 给历史文档补上逻辑身份。
-pub async fn adopt_external_key(pool: &PgPool, id: Uuid, external_key: &str) -> AppResult<()> {
-    sqlx::query("UPDATE documents SET external_key = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(external_key)
+pub async fn adopt_external_key(pool: &MySqlPool, id: Uuid, external_key: &str) -> AppResult<()> {
+    sqlx::query("UPDATE documents SET external_key = ?, updated_at = now(6) WHERE id = ?")
+        .bind(external_key).bind(id)
         .execute(pool)
         .await?;
     Ok(())
@@ -788,16 +784,15 @@ pub async fn adopt_external_key(pool: &PgPool, id: Uuid, external_key: &str) -> 
 /// 服务端边抽取边填、整份覆盖；`time_context_at` 记最近一次写下它的时刻，后来的重新解算
 /// 拿它当输入
 pub async fn set_time_context(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     context: &serde_json::Value,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET time_context = $2, time_context_at = now(), updated_at = now()
-          WHERE id = $1",
+        "UPDATE documents SET time_context = ?, time_context_at = now(6), updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(context)
+    .bind(context).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -805,13 +800,12 @@ pub async fn set_time_context(
 
 /// 文档自己的日期，从正文里读出来的（0045 决定 3）：`doc_time_source = 'content'`。
 /// 只有正文或来源系统给的日期算文档的日期（[`Document::dated_at`]）；上传时刻不进这里
-pub async fn set_content_date(pool: &PgPool, id: Uuid, date: DateTime<Utc>) -> AppResult<()> {
+pub async fn set_content_date(pool: &MySqlPool, id: Uuid, date: DateTime<Utc>) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET doc_time = $2, doc_time_source = 'content', updated_at = now()
-          WHERE id = $1",
+        "UPDATE documents SET doc_time = ?, doc_time_source = 'content', updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(date)
+    .bind(date).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -819,18 +813,16 @@ pub async fn set_content_date(pool: &PgPool, id: Uuid, date: DateTime<Utc>) -> A
 
 /// 移动/改名：同内容换了路径，只更新身份，不重跑管道。
 pub async fn update_location(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     filename: &str,
     external_key: &str,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET filename = $2, external_key = $3, missing_since = NULL,
-                updated_at = now() WHERE id = $1",
+        "UPDATE documents SET filename = ?, external_key = ?, missing_since = NULL,
+                updated_at = now(6) WHERE id = ?",
     )
-    .bind(id)
-    .bind(filename)
-    .bind(external_key)
+    .bind(filename).bind(external_key).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -838,27 +830,24 @@ pub async fn update_location(
 
 /// 记录一个内容版本（版本号自增）。
 pub async fn record_version(
-    pool: &PgPool,
+    pool: &MySqlPool,
     document_id: Uuid,
     sha256: &str,
     size_bytes: i64,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
     // 版本追加也要和处理回写互斥，外键的 KEY SHARE 锁不会挡住它。
-    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+    sqlx::query("SELECT id FROM documents WHERE id = ? FOR UPDATE")
         .bind(document_id)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
-         VALUES ($1, $2,
-                 (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = $2),
-                 $3, $4, (SELECT doc_time FROM documents WHERE id = $2))",
+         VALUES (?, ?,
+                 (SELECT coalesce(max(version), 0) + 1 FROM document_versions WHERE document_id = ?),
+                 ?, ?, (SELECT doc_time FROM documents WHERE id = ?))",
     )
-    .bind(Uuid::now_v7())
-    .bind(document_id)
-    .bind(sha256)
-    .bind(size_bytes)
+    .bind(Uuid::now_v7()).bind((document_id).clone()).bind((document_id).clone()).bind(sha256).bind(size_bytes).bind((document_id).clone())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -869,54 +858,53 @@ pub async fn record_version(
 /// 本轮见到的 key 清除 missing 标记，没见到的打上标记。
 /// rss（滑动窗口）与 custom 的增量响应（?since=）不可用此函数——缺席≠删除。
 pub async fn reconcile_missing(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source_id: Uuid,
     seen_keys: &[String],
 ) -> AppResult<()> {
     clear_missing_keys(pool, source_id, seen_keys).await?;
     sqlx::query(
-        "UPDATE documents SET missing_since = now(), updated_at = now()
-         WHERE source_id = $1 AND missing_since IS NULL
-           AND external_key IS NOT NULL AND NOT (external_key = ANY($2))",
+        "UPDATE documents SET missing_since = now(6), updated_at = now(6)
+         WHERE source_id = ? AND missing_since IS NULL
+           AND external_key IS NOT NULL AND NOT (external_key MEMBER OF (CAST(? AS JSON)))",
     )
-    .bind(source_id)
-    .bind(seen_keys)
+    .bind(source_id).bind(crate::json_array(&seen_keys))
     .execute(pool)
     .await?;
     Ok(())
 }
 
 /// 本轮出现的条目清除 missing 标记（条目失而复得）。
-pub async fn clear_missing_keys(pool: &PgPool, source_id: Uuid, keys: &[String]) -> AppResult<()> {
+pub async fn clear_missing_keys(pool: &MySqlPool, source_id: Uuid, keys: &[String]) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET missing_since = NULL, updated_at = now()
-         WHERE source_id = $1 AND missing_since IS NOT NULL AND external_key = ANY($2)",
+        "UPDATE documents SET missing_since = NULL, updated_at = now(6)
+         WHERE source_id = ? AND missing_since IS NOT NULL
+           AND JSON_CONTAINS(CAST(? AS JSON), JSON_QUOTE(external_key))",
     )
-    .bind(source_id)
-    .bind(keys)
+    .bind(source_id).bind(crate::json_array(&keys))
     .execute(pool)
     .await?;
     Ok(())
 }
 
 /// 显式墓碑（custom 响应的 deleted[]）：来源声明删除才打标，绝不因缺席推断。
-pub async fn mark_missing_keys(pool: &PgPool, source_id: Uuid, keys: &[String]) -> AppResult<u64> {
+pub async fn mark_missing_keys(pool: &MySqlPool, source_id: Uuid, keys: &[String]) -> AppResult<u64> {
     let res = sqlx::query(
-        "UPDATE documents SET missing_since = now(), updated_at = now()
-         WHERE source_id = $1 AND missing_since IS NULL AND external_key = ANY($2)",
+        "UPDATE documents SET missing_since = now(6), updated_at = now(6)
+         WHERE source_id = ? AND missing_since IS NULL
+           AND JSON_CONTAINS(CAST(? AS JSON), JSON_QUOTE(external_key))",
     )
-    .bind(source_id)
-    .bind(keys)
+    .bind(source_id).bind(crate::json_array(&keys))
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
 }
 
 /// 该来源下所有已标记 missing 的文档 id（批量清理用）。
-pub async fn list_missing(pool: &PgPool, source_id: Uuid) -> AppResult<Vec<Uuid>> {
+pub async fn list_missing(pool: &MySqlPool, source_id: Uuid) -> AppResult<Vec<Uuid>> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM documents
-          WHERE source_id = $1 AND missing_since IS NOT NULL AND deleted_at IS NULL",
+          WHERE source_id = ? AND missing_since IS NOT NULL AND deleted_at IS NULL",
     )
     .bind(source_id)
     .fetch_all(pool)
@@ -924,21 +912,20 @@ pub async fn list_missing(pool: &PgPool, source_id: Uuid) -> AppResult<Vec<Uuid>
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-pub async fn set_status(pool: &PgPool, id: Uuid, status: &str) -> AppResult<()> {
+pub async fn set_status(pool: &MySqlPool, id: Uuid, status: &str) -> AppResult<()> {
     // 重新开始处理：上一次缺的读取模型不再算数，读不出来会再记一次
     sqlx::query(
-        "UPDATE documents SET status = $2, error = NULL, reader_needed = NULL, updated_at = now()
-          WHERE id = $1",
+        "UPDATE documents SET status = ?, error = NULL, reader_needed = NULL, updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(status)
+    .bind(status).bind(id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
 pub async fn set_status_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     input: &ProcessingInput,
     status: &str,
 ) -> AppResult<bool> {
@@ -947,11 +934,10 @@ pub async fn set_status_if_current(
         return Ok(false);
     }
     sqlx::query(
-        "UPDATE documents SET status = $2, error = NULL, reader_needed = NULL, updated_at = now()
-          WHERE id = $1",
+        "UPDATE documents SET status = ?, error = NULL, reader_needed = NULL, updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(input.document.id)
-    .bind(status)
+    .bind(status).bind(input.document.id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -960,7 +946,7 @@ pub async fn set_status_if_current(
 
 /// 当前输入失败才记下原因；缺读取模型时仍按原语义等待配上后重排。
 pub async fn set_failed_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     input: &ProcessingInput,
     error: &str,
     reader: Option<&str>,
@@ -970,14 +956,12 @@ pub async fn set_failed_if_current(
         return Ok(false);
     }
     sqlx::query(
-        "UPDATE documents SET status = 'failed', error = $2,
-                reader_needed = coalesce($3, reader_needed), reader_task = NULL,
-                updated_at = now()
-          WHERE id = $1",
+        "UPDATE documents SET status = 'failed', error = ?,
+                reader_needed = coalesce(?, reader_needed), reader_task = NULL,
+                updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(input.document.id)
-    .bind(error)
-    .bind(reader)
+    .bind(error).bind(reader).bind(input.document.id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -989,23 +973,33 @@ pub async fn set_failed_if_current(
 /// 一个事务里改状态、排任务，于是不会有「状态改回 pending、任务却没排上」的半截。
 /// 返回 (文档, 库)，给调用方逐个推送列表更新
 pub async fn requeue_waiting_for_reader(
-    pool: &PgPool,
+    pool: &MySqlPool,
     workspace_id: Uuid,
     reader: &str,
 ) -> AppResult<Vec<(Uuid, Uuid)>> {
     let mut tx = pool.begin().await?;
+    // OB 没有 UPDATE ... FROM，也没有 RETURNING：先按同样的谓词把名单锁出来（FOR UPDATE），
+    // 再逐行改。锁住之后别的写插不进来，名单与被改的行是同一批
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE documents d SET status = 'pending', error = NULL, reader_needed = NULL,
-                reader_task = NULL, updated_at = now()
-           FROM knowledge_bases k
-          WHERE k.id = d.kb_id AND k.workspace_id = $1
-            AND d.reader_needed = $2 AND d.deleted_at IS NULL
-         RETURNING d.id, d.kb_id",
+        "SELECT d.id, d.kb_id FROM documents d
+           JOIN knowledge_bases k ON k.id = d.kb_id
+          WHERE k.workspace_id = ? AND d.reader_needed = ? AND d.deleted_at IS NULL
+          FOR UPDATE",
     )
     .bind(workspace_id)
     .bind(reader)
     .fetch_all(&mut *tx)
     .await?;
+    for (id, _) in &rows {
+        sqlx::query(
+            "UPDATE documents SET status = 'pending', error = NULL, reader_needed = NULL,
+                    reader_task = NULL, updated_at = now(6)
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     for (id, _) in &rows {
         crate::jobs::enqueue_with_max_attempts_tx(
             &mut tx,
@@ -1020,9 +1014,9 @@ pub async fn requeue_waiting_for_reader(
 }
 
 /// 正在读这份文件的远端任务（0040 第二刀，形状见迁移 0059）
-pub async fn reader_task(pool: &PgPool, id: Uuid) -> AppResult<Option<serde_json::Value>> {
+pub async fn reader_task(pool: &MySqlPool, id: Uuid) -> AppResult<Option<serde_json::Value>> {
     Ok(
-        sqlx::query_scalar("SELECT reader_task FROM documents WHERE id = $1")
+        sqlx::query_scalar("SELECT reader_task FROM documents WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await?
@@ -1033,37 +1027,34 @@ pub async fn reader_task(pool: &PgPool, id: Uuid) -> AppResult<Option<serde_json
 /// 记下刚提交的远端任务。**只在没有任务时记得上**：同一份文档被重复排队、两个处理任务
 /// 同时交了一份，只有先记上的那个算数，另一个挂回去问它——返回 false
 pub async fn claim_reader_task(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     task: &serde_json::Value,
 ) -> AppResult<bool> {
     let done =
-        sqlx::query("UPDATE documents SET reader_task = $2 WHERE id = $1 AND reader_task IS NULL")
-            .bind(id)
-            .bind(task)
+        sqlx::query("UPDATE documents SET reader_task = ? WHERE id = ? AND reader_task IS NULL")
+            .bind(task).bind(id)
             .execute(pool)
             .await?;
     Ok(done.rows_affected() == 1)
 }
 
 /// 作废远端任务（读完、换了文件、服务把它忘了）
-pub async fn clear_reader_task(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE documents SET reader_task = NULL WHERE id = $1")
+pub async fn clear_reader_task(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE documents SET reader_task = NULL WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-pub async fn set_ready(pool: &PgPool, id: Uuid, text_len: i32, chunk_count: i32) -> AppResult<()> {
+pub async fn set_ready(pool: &MySqlPool, id: Uuid, text_len: i32, chunk_count: i32) -> AppResult<()> {
     sqlx::query(
         "UPDATE documents SET status = 'ready', error = NULL, reader_needed = NULL, reader_task = NULL,
-                text_len = $2,
-                chunk_count = $3, updated_at = now() WHERE id = $1",
+                text_len = ?,
+                chunk_count = ?, updated_at = now(6) WHERE id = ?",
     )
-    .bind(id)
-    .bind(text_len)
-    .bind(chunk_count)
+    .bind(text_len).bind(chunk_count).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -1071,7 +1062,7 @@ pub async fn set_ready(pool: &PgPool, id: Uuid, text_len: i32, chunk_count: i32)
 
 /// 就绪、抽取状态和入队一起提交，过期任务不能留下新版的后续工作。
 pub async fn finish_processing_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     input: &ProcessingInput,
     text_len: i32,
     chunk_count: i32,
@@ -1083,15 +1074,12 @@ pub async fn finish_processing_if_current(
     }
     sqlx::query(
         "UPDATE documents SET status = 'ready', error = NULL, reader_needed = NULL, reader_task = NULL,
-                text_len = $2, chunk_count = $3,
-                graph_status = coalesce($4, graph_status),
-                graph_error = CASE WHEN $4 IS NULL THEN graph_error ELSE NULL END,
-                updated_at = now() WHERE id = $1",
+                text_len = ?, chunk_count = ?,
+                graph_status = coalesce(?, graph_status),
+                graph_error = CASE WHEN ? IS NULL THEN graph_error ELSE NULL END,
+                updated_at = now(6) WHERE id = ?",
     )
-    .bind(input.document.id)
-    .bind(text_len)
-    .bind(chunk_count)
-    .bind(graph_status)
+    .bind(text_len).bind(chunk_count).bind((graph_status).clone()).bind((graph_status).clone()).bind(input.document.id)
     .execute(&mut *tx)
     .await?;
     if graph_status == Some("queued") {
@@ -1128,17 +1116,26 @@ pub struct DeletionReport {
 /// 作废的事实与打标的分块记进 `document_deletions`，[`restore`] 原路读回。
 /// `actor` 为 None = 引擎（来源对账的批量清理）
 pub async fn delete(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
     actor: Option<Uuid>,
 ) -> AppResult<DeletionReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
+    // OB 的 `now(6)` 是「这条语句开始的时刻」，不是 PG 那个事务内恒定的 `now(6)`：删除是
+    // 一个事务里的好几条语句，文档打墓碑与事实作废各自 `now(6)` 就会差出几毫秒甚至跨秒。
+    // 复活时靠 `facts.invalidated_at = documents.deleted_at` 认出「是这次删除作废的」
+    // （后来人另行撤回的事实不能借旧名单复活），两个时间戳必须同源，所以先取一次、两处都绑它
+    let at: DateTime<Utc> = sqlx::query_scalar("SELECT now(6)")
+        .fetch_one(&mut *tx)
+        .await?;
     let hit = sqlx::query(
-        "UPDATE documents SET deleted_at = now(), updated_at = now()
-          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL",
+        "UPDATE documents SET deleted_at = ?, updated_at = ?
+          WHERE id = ? AND kb_id = ? AND deleted_at IS NULL",
     )
+    .bind(at)
+    .bind(at)
     .bind(id)
     .bind(kb_id)
     .execute(&mut *tx)
@@ -1146,12 +1143,20 @@ pub async fn delete(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // OB 没有 RETURNING：先按同样的谓词锁出名单（FOR UPDATE），再改；两步之间别的写插不进来
     let chunks: Vec<(Uuid,)> = sqlx::query_as(
-        "UPDATE chunks SET superseded_at = now()
-          WHERE document_id = $1 AND superseded_at IS NULL RETURNING id",
+        "SELECT id FROM chunks
+          WHERE document_id = ? AND superseded_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE chunks SET superseded_at = now(6)
+          WHERE document_id = ? AND superseded_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
     // 作废的事实可能是别的值的后任：它走了，关在它开始时的前任要重新接上；没作废、只是
     // 少了这份证据的，排序用的日期也可能变。牵连的时间线先按固定顺序锁上，再作废任何一行
@@ -1160,11 +1165,12 @@ pub async fn delete(
     // 先打了墓碑再算：这篇文档此刻已经算「已删除」，所以只剩它作出处的事实才落网；
     // 另一篇活着的文档里也有证据的一条不动——删一份重复上传不该掀掉半张图
     let facts: Vec<(Uuid,)> = sqlx::query_as(
-        "UPDATE facts f SET invalidated_at = now()
-          WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND f.id = ANY($3)
+        "SELECT f.id FROM facts f
+          WHERE f.kb_id = ? AND f.invalidated_at IS NULL
+            AND f.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
             AND EXISTS (SELECT 1 FROM fact_evidence fe
                         JOIN chunks c ON c.id = fe.chunk_id
-                        WHERE fe.fact_id = f.id AND c.document_id = $2)
+                        WHERE fe.fact_id = f.id AND c.document_id = ?)
             AND NOT EXISTS (SELECT 1 FROM fact_evidence fe
                             JOIN chunks c ON c.id = fe.chunk_id
                             JOIN documents d ON d.id = c.document_id
@@ -1174,16 +1180,26 @@ pub async fn delete(
             AND NOT EXISTS (SELECT 1 FROM relation_types nr
                              JOIN entities ne ON ne.id = f.subject_id
                             WHERE nr.id = f.predicate_id AND nr.builtin AND nr.key = 'known_as'
-                              AND lower(f.object_value->>'value') = lower(ne.canonical_name))
-          RETURNING f.id",
+                              AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = lower(ne.canonical_name))
+          FOR UPDATE",
     )
     .bind(kb_id)
+    .bind(crate::json_array(&cited))
     .bind(id)
-    .bind(&cited)
     .fetch_all(&mut *tx)
     .await?;
     let chunk_ids: Vec<Uuid> = chunks.into_iter().map(|(c,)| c).collect();
     let fact_ids: Vec<Uuid> = facts.into_iter().map(|(f,)| f).collect();
+    if !fact_ids.is_empty() {
+        sqlx::query(
+            "UPDATE facts SET invalidated_at = ?
+              WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
+        )
+        .bind(at)
+        .bind(crate::json_array(&fact_ids))
+        .execute(&mut *tx)
+        .await?;
+    }
     reattest_tx(&mut tx, kb_id, &cited).await?;
     crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
     let deletion_id = Uuid::now_v7();
@@ -1191,15 +1207,10 @@ pub async fn delete(
         "INSERT INTO document_deletions
             (id, kb_id, document_id, deleted_by, invalidated_facts, superseded_chunks,
              external_key, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6,
-                 (SELECT external_key FROM documents WHERE id = $3), clock_timestamp())",
+         VALUES (?, ?, ?, ?, ?, ?,
+                 (SELECT external_key FROM documents WHERE id = ?), SYSDATE(6))",
     )
-    .bind(deletion_id)
-    .bind(kb_id)
-    .bind(id)
-    .bind(actor)
-    .bind(&fact_ids)
-    .bind(&chunk_ids)
+    .bind(deletion_id).bind(kb_id).bind((id).clone()).bind(actor).bind(crate::json_array(&fact_ids)).bind(crate::json_array(&chunk_ids)).bind((id).clone())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1228,7 +1239,7 @@ pub async fn delete(
 /// - **其余**（人写的、这套分层之前写下的）：还在的文档里最早的文档日期；一份带日期的
 ///   文档都不剩的保留原值——那是别的来源（人写的）给的日期
 async fn reattest_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
 ) -> AppResult<()> {
@@ -1236,40 +1247,46 @@ async fn reattest_tx(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE facts f SET attested_from = w.at, attested_by = w.by
-           FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
-                        COALESCE(fe.attested_at, own.at) AS at,
-                        CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END AS by
-                   FROM fact_evidence fe
-                   JOIN documents d ON d.id = fe.document_id
-              LEFT JOIN document_versions v ON v.document_id = fe.document_id
-                                           AND v.version = fe.doc_version
-                  CROSS JOIN LATERAL (
-                        SELECT CASE WHEN d.doc_time_source IN ('content', 'source')
-                                    THEN COALESCE(v.doc_time, d.doc_time) END AS at) own
-                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL
-                  ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) w
-          WHERE f.id = w.fact_id AND f.layer = 'open' AND f.invalidated_at IS NULL
-            AND (f.attested_from IS DISTINCT FROM w.at OR f.attested_by IS DISTINCT FROM w.by)",
+        "UPDATE facts f
+           JOIN (SELECT fact_id, w_at, w_by FROM (
+                   SELECT s.fact_id AS fact_id, s.w_at, s.w_by,
+                          ROW_NUMBER() OVER (PARTITION BY s.fact_id
+                                             ORDER BY s.w_at IS NULL, s.w_at, s.chunk_id) AS rn
+                     FROM (SELECT fe.fact_id, fe.chunk_id,
+                                  COALESCE(fe.attested_at, CASE WHEN d.doc_time_source IN ('content', 'source')
+                                                                THEN COALESCE(v.doc_time, d.doc_time) END) AS w_at,
+                                  CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END AS w_by
+                             FROM fact_evidence fe
+                             JOIN documents d ON d.id = fe.document_id
+                        LEFT JOIN document_versions v ON v.document_id = fe.document_id
+                                                      AND v.version = fe.doc_version
+                            WHERE fe.fact_id IN (SELECT UUID_TO_BIN(_j.uid) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (uid VARCHAR(36) PATH '$')) _j)
+                              AND d.deleted_at IS NULL) s
+                 ) p WHERE p.rn = 1) w ON f.id = w.fact_id
+            SET f.attested_from = w.w_at, f.attested_by = w.w_by
+          WHERE f.layer = 'open' AND f.invalidated_at IS NULL
+            AND (NOT (f.attested_from <=> w.w_at) OR NOT (f.attested_by <=> w.w_by))",
     )
-    .bind(fact_ids)
+    .bind(crate::json_array(fact_ids))
     .execute(&mut **tx)
     .await?;
     crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids)).await?;
     sqlx::query(
-        "UPDATE facts f SET attested_from = e.first
-           FROM (SELECT fe.fact_id, min(d.doc_time) AS first
+        "UPDATE facts f
+           JOIN (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
                    JOIN chunks c ON c.id = fe.chunk_id
                    JOIN documents d ON d.id = c.document_id
-                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
-                  GROUP BY fe.fact_id) e
-          WHERE f.id = e.fact_id AND f.invalidated_at IS NULL AND f.layer <> 'open'
+                  WHERE fe.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                    AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
+                  GROUP BY fe.fact_id) e ON f.id = e.fact_id
+            SET f.attested_from = e.first
+          WHERE f.invalidated_at IS NULL AND f.layer <> 'open'
             AND NOT (f.implied
                      OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
-            AND f.attested_from IS DISTINCT FROM e.first",
+            AND NOT (f.attested_from <=> e.first)",
     )
-    .bind(fact_ids)
+    .bind(crate::json_array(fact_ids))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1285,7 +1302,7 @@ async fn reattest_tx(
 /// `also`：一并要锁的别的事实（撤销删除时要复活的那些）。**一次锁齐**：先锁引用的、
 /// 再锁复活的，分两轮拿锁的话，另一个按顺序拿同样两把锁的事务会和它互相等死
 async fn lock_cited_timelines(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     document_id: Uuid,
     also: &[Uuid],
@@ -1293,7 +1310,7 @@ async fn lock_cited_timelines(
     let cited_sql = "SELECT DISTINCT f.id FROM facts f
                        JOIN fact_evidence fe ON fe.fact_id = f.id
                        JOIN chunks c ON c.id = fe.chunk_id
-                      WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND c.document_id = $2";
+                      WHERE f.kb_id = ? AND f.invalidated_at IS NULL AND c.document_id = ?";
     let cited: Vec<Uuid> = sqlx::query_scalar(cited_sql)
         .bind(kb_id)
         .bind(document_id)
@@ -1324,7 +1341,7 @@ async fn lock_cited_timelines(
 /// 只救 `document_deletions` 名单上的（包括最后一个共同出处删除时的名单）——
 /// 更早版本的旧分块、删除之前就作废的事实
 /// 都不在名单里。三条路都从这里走：人点撤销、同步撞见墓碑、同内容重传
-pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document> {
+pub async fn restore(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
     let document = restore_tx(&mut tx, kb_id, id).await?;
     tx.commit().await?;
@@ -1332,22 +1349,26 @@ pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document
 }
 
 async fn restore_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     id: Uuid,
 ) -> AppResult<Document> {
     lock_document_source_tx(tx, id).await?;
     // 文档和这次删除作废的事实共用同一个事务时间，清墓碑前先记住它。
     let deleted_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT deleted_at FROM documents WHERE id = $1 FOR UPDATE",
+        "SELECT deleted_at FROM documents WHERE id = ? FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?
     .flatten();
-    let row: Option<(Uuid, Vec<Uuid>, Vec<Uuid>)> = sqlx::query_as(
+    let row: Option<(
+        Uuid,
+        sqlx::types::Json<Vec<Uuid>>,
+        sqlx::types::Json<Vec<Uuid>>,
+    )> = sqlx::query_as(
         "SELECT id, invalidated_facts, superseded_chunks FROM document_deletions
-          WHERE document_id = $1 AND kb_id = $2 AND reverted_at IS NULL
+          WHERE document_id = ? AND kb_id = ? AND reverted_at IS NULL
           ORDER BY created_at DESC LIMIT 1",
     )
     .bind(id)
@@ -1357,9 +1378,10 @@ async fn restore_tx(
     let Some((deletion_id, fact_ids, chunk_ids)) = row else {
         return Err(AppError::Conflict("Document is not deleted".into()));
     };
+    let (fact_ids, chunk_ids) = (fact_ids.0, chunk_ids.0);
     // 清过的没东西可复活：分块、原文都不在了
     let purged: bool =
-        sqlx::query_scalar("SELECT purged_at IS NOT NULL FROM documents WHERE id = $1")
+        sqlx::query_scalar("SELECT purged_at IS NOT NULL FROM documents WHERE id = ?")
             .bind(id)
             .fetch_one(&mut **tx)
             .await?;
@@ -1369,8 +1391,8 @@ async fn restore_tx(
         ));
     }
     let hit = sqlx::query(
-        "UPDATE documents SET deleted_at = NULL, updated_at = now()
-          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NOT NULL",
+        "UPDATE documents SET deleted_at = NULL, updated_at = now(6)
+          WHERE id = ? AND kb_id = ? AND deleted_at IS NOT NULL",
     )
     .bind(id)
     .bind(kb_id)
@@ -1379,8 +1401,8 @@ async fn restore_tx(
     if hit.rows_affected() == 0 {
         return Err(AppError::Conflict("Document is not deleted".into()));
     }
-    sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id = ANY($1)")
-        .bind(&chunk_ids)
+    sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+        .bind(crate::json_array(&&chunk_ids))
         .execute(&mut **tx)
         .await?;
     // 甲乙共同作证时，只有最后删除的乙会把事实记进作废名单。恢复甲也应救回它，
@@ -1389,15 +1411,16 @@ async fn restore_tx(
         "SELECT DISTINCT f.id, f.invalidated_at FROM facts f
            JOIN fact_evidence fe ON fe.fact_id = f.id
            JOIN chunks c ON c.id = fe.chunk_id
-          WHERE f.kb_id = $1 AND c.document_id = $2 AND f.invalidated_at IS NOT NULL
+          WHERE f.kb_id = ? AND c.document_id = ? AND f.invalidated_at IS NOT NULL
             AND EXISTS (SELECT 1 FROM document_deletions dd
                          JOIN documents d ON d.id = dd.document_id
-                        WHERE dd.kb_id = $1 AND dd.reverted_at IS NULL
-                          AND f.id = ANY(dd.invalidated_facts)
+                        WHERE dd.kb_id = ? AND dd.reverted_at IS NULL
+                          AND JSON_CONTAINS(dd.invalidated_facts, JSON_QUOTE(BIN_TO_UUID(f.id)))
                           AND f.invalidated_at = d.deleted_at)",
     )
     .bind(kb_id)
     .bind(id)
+    .bind(kb_id)
     .fetch_all(&mut **tx)
     .await?;
     let (shared_ids, shared_stamps): (Vec<_>, Vec<_>) = shared.into_iter().unzip();
@@ -1405,26 +1428,32 @@ async fn restore_tx(
     // 复活的事实回到各自的时间线上；一直引用着这篇文档的事实，排序用的日期也回来了。
     // 先锁、再复活、再重算（同删除）；等锁期间若又作废，不覆盖新的决定。
     let (cited, timelines) = lock_cited_timelines(tx, kb_id, id, &restored).await?;
+    // OB 没有 `unnest`，也没法把两个平行数组当行看；合成 [{id, at}] 一张 JSON 表再 EXISTS 匹配
+    let shared_pairs: Vec<serde_json::Value> = shared_ids
+        .iter()
+        .zip(&shared_stamps)
+        .map(|(id, at)| serde_json::json!({ "id": id, "at": at }))
+        .collect();
     sqlx::query(
         "UPDATE facts SET invalidated_at = NULL
           WHERE invalidated_at IS NOT NULL
-            AND ((id = ANY($1) AND invalidated_at = $4) OR (id, invalidated_at) IN
-                 (SELECT * FROM unnest($2::uuid[], $3::timestamptz[])))",
+            AND ((id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND invalidated_at = ?)
+                 OR EXISTS (SELECT 1 FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (uid VARCHAR(36) PATH '$.id', at DATETIME(6) PATH '$.at')) _s
+                             WHERE facts.id = UUID_TO_BIN(_s.uid) AND facts.invalidated_at = _s.at))",
     )
-    .bind(&fact_ids)
-    .bind(&shared_ids)
-    .bind(&shared_stamps)
+    .bind(crate::json_array(&fact_ids))
     .bind(deleted_at)
+    .bind(serde_json::to_string(&shared_pairs).map_err(anyhow::Error::from)?)
     .execute(&mut **tx)
     .await?;
     let touched: Vec<Uuid> = cited.iter().chain(&restored).copied().collect();
     reattest_tx(tx, kb_id, &touched).await?;
     crate::temporal::tidy_timelines_tx(tx, kb_id, &timelines).await?;
-    sqlx::query("UPDATE document_deletions SET reverted_at = now() WHERE id = $1")
+    sqlx::query("UPDATE document_deletions SET reverted_at = now(6) WHERE id = ?")
         .bind(deletion_id)
         .execute(&mut **tx)
         .await?;
-    Ok(sqlx::query_as("SELECT * FROM documents WHERE id = $1")
+    Ok(sqlx::query_as("SELECT * FROM documents WHERE id = ?")
         .bind(id)
         .fetch_one(&mut **tx)
         .await?)
@@ -1438,9 +1467,9 @@ pub struct PurgeReport {
     pub chunks: u64,
 }
 
-async fn lock_document_source_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResult<()> {
+async fn lock_document_source_tx(tx: &mut Transaction<'_, MySql>, id: Uuid) -> AppResult<()> {
     // Match RSS ordering: source, then activation/entry/document, never reverse it.
-    sqlx::query("SELECT id FROM sources WHERE id = (SELECT source_id FROM documents WHERE id = $1) FOR UPDATE")
+    sqlx::query("SELECT id FROM sources WHERE id = (SELECT source_id FROM documents WHERE id = ?) FOR UPDATE")
         .bind(id)
         .execute(&mut **tx)
         .await?;
@@ -1454,13 +1483,13 @@ async fn lock_document_source_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -
 /// 清空——身份让出来，同步源里若还有这篇，下次同步当新文档重新摄入；同一份内容也
 /// 可以再传（唯一索引只管没清的行）。事实保持作废，`document_deletions` 那条账留着：
 /// 「曾经有过这么一篇，某时被删、某时被清」
-pub async fn purge(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<PurgeReport> {
+pub async fn purge(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<PurgeReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
     type Stamp = Option<chrono::DateTime<chrono::Utc>>;
     let row: Option<(String, Stamp, Stamp)> = sqlx::query_as(
         "SELECT sha256, deleted_at, purged_at FROM documents
-          WHERE id = $1 AND kb_id = $2 FOR UPDATE",
+          WHERE id = ? AND kb_id = ? FOR UPDATE",
     )
     .bind(id)
     .bind(kb_id)
@@ -1478,27 +1507,27 @@ pub async fn purge(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<PurgeRepor
         ));
     }
     let mut shas: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT sha256 FROM document_versions WHERE document_id = $1")
+        sqlx::query_scalar("SELECT DISTINCT sha256 FROM document_versions WHERE document_id = ?")
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
     if !shas.contains(&sha) {
         shas.push(sha);
     }
-    let chunks = sqlx::query("DELETE FROM chunks WHERE document_id = $1")
+    let chunks = sqlx::query("DELETE FROM chunks WHERE document_id = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    sqlx::query("DELETE FROM document_versions WHERE document_id = $1")
+    sqlx::query("DELETE FROM document_versions WHERE document_id = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
         "UPDATE documents
-            SET purged_at = clock_timestamp(), external_key = NULL, text_len = 0, chunk_count = 0,
-                updated_at = now()
-          WHERE id = $1",
+            SET purged_at = SYSDATE(6), external_key = NULL, text_len = 0, chunk_count = 0,
+                updated_at = now(6)
+          WHERE id = ?",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -1512,12 +1541,13 @@ pub async fn purge(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<PurgeRepor
     // 来源锁与文档行锁的事务里；现在是一个往返，两问各走 0043 的 sha 索引。
     // 名单顺序照 shas：现行指纹排在历史之后，与从前一样。
     let blobs: Vec<String> = sqlx::query_scalar(
-        "SELECT s FROM unnest($1::text[]) WITH ORDINALITY AS u(s, n)
-          WHERE NOT EXISTS (SELECT 1 FROM documents WHERE sha256 = s AND purged_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM document_versions WHERE sha256 = s)
-          ORDER BY n",
+        "SELECT u.s FROM JSON_TABLE(CAST(? AS JSON), '$[*]'
+              COLUMNS (s VARCHAR(255) PATH '$', n FOR ORDINALITY)) u
+          WHERE NOT EXISTS (SELECT 1 FROM documents WHERE sha256 = u.s AND purged_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM document_versions WHERE sha256 = u.s)
+          ORDER BY u.n",
     )
-    .bind(&shas)
+    .bind(crate::json_array(&shas))
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1532,7 +1562,7 @@ pub async fn purge(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<PurgeRepor
 /// （superseded_at 打标）而非物理删除——fact_evidence 引用不断链、旧版可回放，
 /// embedding 清空（旧版不参与检索，向量是存储大头不留）。
 pub async fn replace_chunks(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
     pieces: &[ChunkPiece],
@@ -1547,7 +1577,7 @@ pub async fn replace_chunks(
 /// 慢读取不能覆盖新版本分块，也不能重新填入已删除文档。
 /// 返回 None 表示输入已过期，调用方应结束本次处理。
 pub async fn replace_chunks_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     input: &ProcessingInput,
     pieces: &[ChunkPiece],
 ) -> AppResult<Option<Vec<(String, String)>>> {
@@ -1562,7 +1592,7 @@ pub async fn replace_chunks_if_current(
 }
 
 async fn replace_chunks_for_snapshot(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
     pieces: &[ChunkPiece],
@@ -1581,13 +1611,13 @@ async fn replace_chunks_for_snapshot(
             return Ok(None);
         }
     } else {
-        sqlx::query("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+        sqlx::query("SELECT id FROM documents WHERE id = ? FOR UPDATE")
             .bind(document_id)
             .execute(&mut *tx)
             .await?;
     }
     let (version,): (i32,) = sqlx::query_as(
-        "SELECT COALESCE(MAX(version), 1) FROM document_versions WHERE document_id = $1",
+        "SELECT COALESCE(MAX(version), 1) FROM document_versions WHERE document_id = ?",
     )
     .bind(document_id)
     .fetch_one(&mut *tx)
@@ -1604,7 +1634,7 @@ async fn replace_chunks_for_snapshot(
     );
     let old: Vec<Stored> = sqlx::query_as(
         "SELECT id, text, origin, origin_model, anchor FROM chunks
-              WHERE document_id = $1 AND superseded_at IS NULL",
+              WHERE document_id = ? AND superseded_at IS NULL",
     )
     .bind(document_id)
     .fetch_all(&mut *tx)
@@ -1648,16 +1678,11 @@ async fn replace_chunks_for_snapshot(
             .and_then(|ids| ids.pop());
         if let Some(id) = claimed {
             sqlx::query(
-                "UPDATE chunks SET seq = $2, char_start = $3, char_end = $4, doc_version = $5,
-                        heading = $6
-                 WHERE id = $1",
+                "UPDATE chunks SET seq = ?, char_start = ?, char_end = ?, doc_version = ?,
+                        heading = ?
+                 WHERE id = ?",
             )
-            .bind(id)
-            .bind(piece.seq)
-            .bind(piece.char_start)
-            .bind(piece.char_end)
-            .bind(version)
-            .bind(&piece.heading)
+            .bind(piece.seq).bind(piece.char_start).bind(piece.char_end).bind(version).bind(&piece.heading).bind(id)
             .execute(&mut *tx)
             .await?;
             adopted.push(id);
@@ -1680,11 +1705,10 @@ async fn replace_chunks_for_snapshot(
     // `UTOPIA_SUPERSEDED_VECTOR_DAYS`，让 `retention::prune_superseded` 每天清掉被取代
     // 超过那么多天的向量；行与正文照旧留着（0019 的修订）。
     sqlx::query(
-        "UPDATE chunks SET superseded_at = now()
-         WHERE document_id = $1 AND superseded_at IS NULL AND NOT (id = ANY($2))",
+        "UPDATE chunks SET superseded_at = now(6)
+         WHERE document_id = ? AND superseded_at IS NULL AND id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(document_id)
-    .bind(&adopted)
+    .bind(document_id).bind(crate::json_array(&&adopted))
     .execute(&mut *tx)
     .await?;
 
@@ -1694,7 +1718,7 @@ async fn replace_chunks_for_snapshot(
             "INSERT INTO chunks
                 (id, kb_id, document_id, seq, text, char_start, char_end, doc_version, heading,
                  origin, origin_model, anchor)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb_id)
@@ -1716,8 +1740,8 @@ async fn replace_chunks_for_snapshot(
 }
 
 /// 抽取完成一个分块即打标（认领的块携带标记跳过重抽；也让中断的抽取可续跑）。
-pub async fn mark_chunk_extracted(pool: &PgPool, chunk_id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE chunks SET extracted_at = now() WHERE id = $1")
+pub async fn mark_chunk_extracted(pool: &MySqlPool, chunk_id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE chunks SET extracted_at = now(6) WHERE id = ?")
         .bind(chunk_id)
         .execute(pool)
         .await?;
@@ -1729,11 +1753,11 @@ pub async fn mark_chunk_extracted(pool: &PgPool, chunk_id: Uuid) -> AppResult<()
 ///
 /// 整体一个事务。分开做时任一步失败都会留下半截状态：清了标记却没换 epoch，
 /// 旧任务察觉不到自己已被顶替；或者置了 queued 却没建成任务，文档就此无人接手。
-pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult<i64> {
+pub async fn queue_extraction_one(pool: &MySqlPool, document_id: Uuid) -> AppResult<i64> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE chunks SET extracted_at = NULL
-         WHERE document_id = $1 AND superseded_at IS NULL",
+         WHERE document_id = ? AND superseded_at IS NULL",
     )
     .bind(document_id)
     .execute(&mut *tx)
@@ -1741,7 +1765,7 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     // 未开跑的旧任务顺手删掉：连点两次 Extract 不该攒出两个任务同抽一篇
     sqlx::query(
         "DELETE FROM jobs WHERE kind = 'extract_document' AND status = 'queued'
-           AND payload->>'document_id' = $1",
+           AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(document_id.to_string())
     .execute(&mut *tx)
@@ -1749,19 +1773,22 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     sqlx::query(
         "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
                 extract_epoch = extract_epoch + 1
-         WHERE id = $1",
+         WHERE id = ?",
     )
     .bind(document_id)
     .execute(&mut *tx)
     .await?;
-    let (job_id,): (i64,) = sqlx::query_as(
+    // OB 没有 RETURNING 也没有 jsonb_build_object：INSERT 之后取自增 id
+    sqlx::query(
         "INSERT INTO jobs (kind, payload)
-         VALUES ('extract_document', jsonb_build_object('document_id', $1::text))
-         RETURNING id",
+         VALUES ('extract_document', JSON_OBJECT('document_id', ?))",
     )
-    .bind(document_id)
-    .fetch_one(&mut *tx)
+    .bind(document_id.to_string())
+    .execute(&mut *tx)
     .await?;
+    let (job_id,): (i64,) = sqlx::query_as("SELECT CAST(LAST_INSERT_ID() AS SIGNED)")
+        .fetch_one(&mut *tx)
+        .await?;
     crate::jobs::notify_worker_tx(&mut tx).await?;
     tx.commit().await?;
     Ok(job_id)
@@ -1769,12 +1796,12 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
 
 /// 文档查看器：全部分块（按顺序）。
 pub async fn chunks_full(
-    pool: &PgPool,
+    pool: &MySqlPool,
     document_id: Uuid,
 ) -> AppResult<Vec<utopia_core::models::ChunkFull>> {
     let rows = sqlx::query_as(
         "SELECT id, seq, text, origin, origin_model, anchor FROM chunks
-         WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+         WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(document_id)
     .fetch_all(pool)
@@ -1788,19 +1815,20 @@ pub struct ChunkForExtract {
     pub id: Uuid,
     pub seq: i32,
     pub text: String,
+    #[sqlx(json(nullable))]
     pub embedding: Option<Vector>,
     /// 这块文字从哪来（0040）：看图描述出来的事实不能单独改写账本
     pub origin: String,
 }
 
 pub async fn chunks_for_extraction(
-    pool: &PgPool,
+    pool: &MySqlPool,
     document_id: Uuid,
 ) -> AppResult<Vec<ChunkForExtract>> {
     // 只取未抽取的分块：认领的未变段落携带 extracted_at 跳过（增量抽取 + 断点续抽）
     let rows = sqlx::query_as(
         "SELECT id, seq, text, embedding, origin FROM chunks
-         WHERE document_id = $1 AND superseded_at IS NULL AND extracted_at IS NULL
+         WHERE document_id = ? AND superseded_at IS NULL AND extracted_at IS NULL
          ORDER BY seq",
     )
     .bind(document_id)
@@ -1813,10 +1841,10 @@ pub async fn chunks_for_extraction(
 ///
 /// 不能拿 [`chunks_for_extraction`] 的第一条代替：那只是还没抽的第一块——改过的文件
 /// 重抽时第 7 块会拿到第 3 块，失败重试时后面的块会拿到失败的那块
-pub async fn opening_chunk(pool: &PgPool, document_id: Uuid) -> AppResult<Option<(Uuid, String)>> {
+pub async fn opening_chunk(pool: &MySqlPool, document_id: Uuid) -> AppResult<Option<(Uuid, String)>> {
     let row = sqlx::query_as(
         "SELECT id, text FROM chunks
-         WHERE document_id = $1 AND superseded_at IS NULL
+         WHERE document_id = ? AND superseded_at IS NULL
          ORDER BY seq LIMIT 1",
     )
     .bind(document_id)
@@ -1826,13 +1854,12 @@ pub async fn opening_chunk(pool: &PgPool, document_id: Uuid) -> AppResult<Option
 }
 
 /// 推进抽取状态（顺带清空上一轮的失败原因——重跑即翻篇）。
-pub async fn set_graph_status(pool: &PgPool, id: Uuid, status: &str) -> AppResult<()> {
+pub async fn set_graph_status(pool: &MySqlPool, id: Uuid, status: &str) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET graph_status = $2, graph_error = NULL, updated_at = now()
-         WHERE id = $1",
+        "UPDATE documents SET graph_status = ?, graph_error = NULL, updated_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
-    .bind(status)
+    .bind(status).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -1840,12 +1867,12 @@ pub async fn set_graph_status(pool: &PgPool, id: Uuid, status: &str) -> AppResul
 
 /// 该文档尚未 embedding 的分块（id + 文本）。
 pub async fn chunks_pending_embedding(
-    pool: &PgPool,
+    pool: &MySqlPool,
     document_id: Uuid,
 ) -> AppResult<Vec<(Uuid, String)>> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, text FROM chunks
-         WHERE document_id = $1 AND embedding IS NULL AND superseded_at IS NULL ORDER BY seq",
+         WHERE document_id = ? AND embedding IS NULL AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(document_id)
     .fetch_all(pool)
@@ -1853,13 +1880,13 @@ pub async fn chunks_pending_embedding(
     Ok(rows)
 }
 
-pub async fn set_embeddings(pool: &PgPool, items: &[(Uuid, Vec<f32>)]) -> AppResult<()> {
+pub async fn set_embeddings(pool: &MySqlPool, items: &[(Uuid, Vec<f32>)]) -> AppResult<()> {
     set_embeddings_for_input(pool, items, None).await?;
     Ok(())
 }
 
 pub async fn set_embeddings_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     input: &ProcessingInput,
     items: &[(Uuid, Vec<f32>)],
 ) -> AppResult<bool> {
@@ -1867,7 +1894,7 @@ pub async fn set_embeddings_if_current(
 }
 
 async fn set_embeddings_for_input(
-    pool: &PgPool,
+    pool: &MySqlPool,
     items: &[(Uuid, Vec<f32>)],
     input: Option<&ProcessingInput>,
 ) -> AppResult<bool> {
@@ -1877,12 +1904,19 @@ async fn set_embeddings_for_input(
             return Ok(false);
         }
     }
-    for (id, emb) in items {
-        sqlx::query("UPDATE chunks SET embedding = $2 WHERE id = $1")
-            .bind(id)
-            .bind(Vector::from(emb.clone()))
-            .execute(&mut *tx)
-            .await?;
+    for chunk in items.chunks(64) {
+        // 一批一次往返：OB 远端逐行 UPDATE 的 RTT 会盖过嵌入本身的等待。
+        // CASE 会把向量参数和列类型合并，OB 不支持，改成先连出文本值再整批写入。
+        let mut sql = String::from("UPDATE chunks c JOIN (SELECT ? AS id, ? AS emb");
+        for _ in &chunk[1..] {
+            sql.push_str(" UNION ALL SELECT ?, ?");
+        }
+        sql.push_str(") v ON c.id = v.id SET c.embedding = v.emb");
+        let mut query = sqlx::query(&sql);
+        for (id, emb) in chunk {
+            query = query.bind(*id).bind(Vector::from(emb.clone()));
+        }
+        query.execute(&mut *tx).await?;
     }
     tx.commit().await?;
     // 第一次写下这个维度的向量，索引就该排上了（0035）。在了的话这一句是一次查找
@@ -1903,7 +1937,7 @@ async fn set_embeddings_for_input(
 /// `documents`：只在这些文档的块里找。条件在近邻 CTE 里面，`LIMIT` 数的就只是
 /// 允许的块；放到外层，库里别的块会先占满名额
 pub async fn vector_search(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     embedding: &[f32],
     limit: i64,
@@ -1917,40 +1951,46 @@ pub async fn vector_search(
     let query_vec = Vector::from(embedding.to_vec());
     let mut tx = pool.begin().await?;
     crate::vector_index::relaxed_order(pool, &mut tx).await?;
-    let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
-        "WITH nearest AS MATERIALIZED (
+    // OB 的 `?` 是位置参数：向量在 SELECT 与 ORDER BY 各出现一次，就各绑一次；
+    // `{only}` 在中间，只在传了 documents 时才占一个位置
+    let sql = format!(
+        "WITH nearest AS (
              SELECT id, {distance} AS distance FROM chunks c
-             WHERE c.kb_id = $1 AND c.embedding IS NOT NULL AND {live}
+             WHERE c.kb_id = ? AND c.embedding IS NOT NULL AND {live}
                AND {same_dims}{only}
              ORDER BY {distance}
-             LIMIT $3
+             LIMIT ?
          )
          SELECT id FROM nearest ORDER BY {resort}",
-        live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 4)),
+        live = crate::record_axis::chunk_live_at("c", as_of),
         only = if documents.is_some() {
-            " AND c.document_id = ANY($5)"
+            " AND c.document_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)"
         } else {
             ""
         },
         same_dims = crate::vector_index::same_dims("c.embedding", dims),
-        distance = crate::vector_index::distance("c.embedding", 2, dims),
+        distance = crate::vector_index::distance("c.embedding"),
         resort = crate::vector_index::RESORT,
-    ))
-    .bind(kb_id)
-    .bind(&query_vec)
-    .bind(limit)
-    .bind(as_of)
-    .bind(documents)
-    .fetch_all(&mut *tx)
-    .await?;
+    );
+    let mut query = sqlx::query_as::<_, (Uuid,)>(&sql)
+        .bind(&query_vec)
+        .bind(kb_id);
+    if let Some(documents) = documents {
+        query = query.bind(crate::json_array(documents));
+    }
+    let rows: Vec<(Uuid,)> = query
+        .bind(&query_vec)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 /// 检索按来源过滤时允许的文档：库里这个来源当时活着的文档，给了 `key_prefix` 就只要
-/// `external_key` 以它开头的。比较用 `starts_with`：路径里的 `_` 和 `%` 进了 LIKE 就是通配符
+/// `external_key` 以它开头的。比较用 `LOCATE`：路径里的 `_` 和 `%` 进了 LIKE 就是通配符
 pub async fn ids_in_source(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     source_id: Uuid,
     key_prefix: Option<&str>,
@@ -1958,14 +1998,11 @@ pub async fn ids_in_source(
 ) -> AppResult<Vec<Uuid>> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
         "SELECT d.id FROM documents d
-         WHERE d.kb_id = $1 AND d.source_id = $2 AND {doc_live}
-           AND ($3::text IS NULL OR starts_with(d.external_key, $3))",
-        doc_live = crate::record_axis::document_live_at("d", as_of.map(|_| 4)),
+         WHERE d.kb_id = ? AND d.source_id = ? AND {doc_live}
+           AND (CAST(? AS CHAR) IS NULL OR LOCATE(?, d.external_key) = 1)",
+        doc_live = crate::record_axis::document_live_at("d", as_of),
     ))
-    .bind(kb_id)
-    .bind(source_id)
-    .bind(key_prefix)
-    .bind(as_of)
+    .bind(kb_id).bind(source_id).bind(key_prefix).bind(key_prefix)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -1976,7 +2013,7 @@ pub async fn ids_in_source(
 /// `as_of`：记录轴（0019）——那一刻还活着的块、还没被删的文档。文档的删除
 /// 同样是记录轴上的事件（#268 留了墓碑），所以两个条件一起倒。
 pub async fn chunks_by_ids(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ids: &[Uuid],
     as_of: Option<DateTime<Utc>>,
@@ -1986,14 +2023,13 @@ pub async fn chunks_by_ids(
                 s.kind AS source_kind, d.external_key
          FROM chunks c JOIN documents d ON d.id = c.document_id
          LEFT JOIN sources s ON s.id = d.source_id
-         WHERE c.kb_id = $1 AND c.id = ANY($2)
+         WHERE c.kb_id = ? AND c.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
            AND {live} AND {doc_live}",
-        live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 3)),
-        doc_live = crate::record_axis::document_live_at("d", as_of.map(|_| 3)),
+        live = crate::record_axis::chunk_live_at("c", as_of),
+        doc_live = crate::record_axis::document_live_at("d", as_of),
     ))
     .bind(kb_id)
-    .bind(ids)
-    .bind(as_of)
+    .bind(crate::json_array(ids))
     .fetch_all(pool)
     .await?;
     // 恢复 RRF 排名顺序
@@ -2004,14 +2040,14 @@ pub async fn chunks_by_ids(
 
 /// 一篇文档的现行分块（带文档名），按 seq 排。kb_id 进 WHERE 而不是查回来再比。
 pub async fn chunks_in_document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
 ) -> AppResult<Vec<ChunkView>> {
     Ok(sqlx::query_as(
         "SELECT c.id, c.document_id, c.seq, c.text, d.filename
          FROM chunks c JOIN documents d ON d.id = c.document_id
-         WHERE c.kb_id = $1 AND c.document_id = $2 AND c.superseded_at IS NULL
+         WHERE c.kb_id = ? AND c.document_id = ? AND c.superseded_at IS NULL
          ORDER BY c.seq",
     )
     .bind(kb_id)
@@ -2030,7 +2066,7 @@ pub async fn chunks_in_document(
 /// 建任务与置状态同事务：分开做时，中途出错会留下一批 graph_status=queued
 /// 却没有任务的文档——不会有 worker 来接，界面上永远停在"排队中"。
 pub async fn queue_extraction(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     source_id: Option<Uuid>,
 ) -> AppResult<Vec<Uuid>> {
@@ -2041,13 +2077,12 @@ pub async fn queue_extraction(
     let ids: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT d.id FROM documents d
          LEFT JOIN sources s ON s.id = d.source_id
-         WHERE d.kb_id = $1 AND d.deleted_at IS NULL AND d.status = 'ready'
-           AND ($2::uuid IS NULL OR d.source_id = $2)
-           AND NOT coalesce(s.config -> 'extract' = 'false'::jsonb, false)
+         WHERE d.kb_id = ? AND d.deleted_at IS NULL AND d.status = 'ready'
+           AND (? IS NULL OR d.source_id = ?)
+           AND NOT coalesce(JSON_EXTRACT(s.config, '$.extract') = CAST('false' AS JSON), false)
          ORDER BY d.created_at",
     )
-    .bind(kb_id)
-    .bind(source_id)
+    .bind(kb_id).bind((source_id).clone()).bind((source_id).clone())
     .fetch_all(&mut *tx)
     .await?;
     let ids: Vec<Uuid> = ids.into_iter().map(|(id,)| id).collect();
@@ -2058,33 +2093,33 @@ pub async fn queue_extraction(
 
     sqlx::query(
         "DELETE FROM jobs WHERE kind = 'extract_document' AND status = 'queued'
-           AND payload->>'document_id' = ANY($1)",
+           AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) MEMBER OF (CAST(? AS JSON))",
     )
-    .bind(ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+    .bind(crate::json_array(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>()))
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "UPDATE chunks SET extracted_at = NULL
-         WHERE document_id = ANY($1) AND superseded_at IS NULL",
+         WHERE document_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND superseded_at IS NULL",
     )
-    .bind(&ids)
+    .bind(crate::json_array(&&ids))
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
                 extract_epoch = extract_epoch + 1
-         WHERE id = ANY($1)",
+         WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(&ids)
+    .bind(crate::json_array(&&ids))
     .execute(&mut *tx)
     .await?;
     // payload 形状与 jobs::enqueue(json!({"document_id": id})) 一致：uuid 序列化为字符串
     sqlx::query(
         "INSERT INTO jobs (kind, payload)
-         SELECT 'extract_document', jsonb_build_object('document_id', id::text)
-         FROM unnest($1::uuid[]) AS t(id)",
+         SELECT 'extract_document', JSON_OBJECT('document_id', _j.v)
+         FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j",
     )
-    .bind(&ids)
+    .bind(crate::json_array(&ids))
     .execute(&mut *tx)
     .await?;
     crate::jobs::notify_worker_tx(&mut tx).await?;
@@ -2093,13 +2128,12 @@ pub async fn queue_extraction(
 }
 
 /// 抽取失败：状态与原因一起落库，界面才有东西可展示。
-pub async fn set_graph_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
+pub async fn set_graph_failed(pool: &MySqlPool, id: Uuid, error: &str) -> AppResult<()> {
     sqlx::query(
-        "UPDATE documents SET graph_status = 'failed', graph_error = $2, updated_at = now()
-         WHERE id = $1",
+        "UPDATE documents SET graph_status = 'failed', graph_error = ?, updated_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
-    .bind(error)
+    .bind(error).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -2109,8 +2143,8 @@ pub async fn set_graph_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult
 ///
 /// 单靠 graph_status 认领无效——旧任务回读时，接手的新任务可能已把状态写回
 /// extracting，旧任务会误判自己仍在岗。epoch 单调递增，旧任务一比即知已被接管。
-pub async fn extract_epoch(pool: &PgPool, id: Uuid) -> AppResult<i32> {
-    let (epoch,): (i32,) = sqlx::query_as("SELECT extract_epoch FROM documents WHERE id = $1")
+pub async fn extract_epoch(pool: &MySqlPool, id: Uuid) -> AppResult<i32> {
+    let (epoch,): (i32,) = sqlx::query_as("SELECT extract_epoch FROM documents WHERE id = ?")
         .bind(id)
         .fetch_one(pool)
         .await?;
@@ -2121,7 +2155,7 @@ pub async fn extract_epoch(pool: &PgPool, id: Uuid) -> AppResult<i32> {
 ///
 /// **一次全取**：这条只在启动发现索引落空时跑，那时候要的正是全部；
 /// 而它跑完之后就再也不跑了。
-pub async fn all_chunks_for_index(pool: &PgPool) -> AppResult<Vec<(Uuid, Uuid, Uuid, String)>> {
+pub async fn all_chunks_for_index(pool: &MySqlPool) -> AppResult<Vec<(Uuid, Uuid, Uuid, String)>> {
     Ok(sqlx::query_as(
         "SELECT kb_id, document_id, id, text FROM chunks
           WHERE superseded_at IS NULL
@@ -2132,7 +2166,7 @@ pub async fn all_chunks_for_index(pool: &PgPool) -> AppResult<Vec<(Uuid, Uuid, U
 }
 
 /// 库里一共有多少条在用的分块。启动时拿它跟索引对账。
-pub async fn live_chunk_count(pool: &PgPool) -> AppResult<i64> {
+pub async fn live_chunk_count(pool: &MySqlPool) -> AppResult<i64> {
     Ok(
         sqlx::query_scalar("SELECT count(*) FROM chunks WHERE superseded_at IS NULL")
             .fetch_one(pool)

@@ -45,7 +45,7 @@ async fn stored_exchange(f: &Fx) -> anyhow::Result<serde_json::Value> {
     Ok(sqlx::query_scalar(
         "SELECT m.tool_exchange FROM conversation_messages m
            JOIN conversations c ON c.id = m.conversation_id
-          WHERE c.kb_id = $1 AND m.role = 'assistant'",
+          WHERE c.kb_id = ? AND m.role = 'assistant'",
     )
     .bind(f.kb)
     .fetch_one(&f.pool)

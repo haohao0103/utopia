@@ -62,7 +62,7 @@ async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResp
 }
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -81,19 +81,19 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let ids: Vec<Uuid> = (0..6).map(|_| Uuid::now_v7()).collect();
         let (org, ws, kb, doc, chunk0, chunk1) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
         // 插进去的只有本地生成的 UUID
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','open-known-flow');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','open-known-flow');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','open-known-flow');
-             INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES ('{doc}','{kb}','acme.txt','x','ready');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'open-known-flow');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'open-known-flow');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'open-known-flow');
+             INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'acme.txt','x','ready');
              INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-                 ('{chunk0}','{kb}','{doc}',0,'Acme is based in London.'),
-                 ('{chunk1}','{kb}','{doc}',1,'Acme runs the harbour facility.');"
+                 (UUID_TO_BIN('{chunk0}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'Acme is based in London.'),
+                 (UUID_TO_BIN('{chunk1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),1,'Acme runs the harbour facility.');"
         ))
         .execute(&pool)
         .await?;
@@ -144,12 +144,12 @@ impl Fx {
 
     async fn cleanup(&self) -> anyhow::Result<()> {
         self._server.abort();
-        sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.doc.to_string())
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -181,7 +181,7 @@ async fn extract_and_read_the_second_prompt(f: &Fx) -> anyhow::Result<String> {
     crate::extraction::extract_document(&f.state, f.doc, utopia_core::models::Proposer::default())
         .await?;
     let acme: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=$1 AND canonical_name='Acme'")
+        sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=? AND canonical_name='Acme'")
             .bind(f.kb)
             .fetch_all(&f.pool)
             .await?;
@@ -191,7 +191,7 @@ async fn extract_and_read_the_second_prompt(f: &Fx) -> anyhow::Result<String> {
         acme.len()
     );
     let subjects: Vec<Uuid> =
-        sqlx::query_scalar("SELECT subject_id FROM facts WHERE kb_id=$1 AND layer='open'")
+        sqlx::query_scalar("SELECT subject_id FROM facts WHERE kb_id=? AND layer='open'")
             .bind(f.kb)
             .fetch_all(&f.pool)
             .await?;
@@ -251,7 +251,8 @@ enum Interruption {
     PurgeDuringApply,
 }
 
-// facts 上的触发器 DDL 会锁整张表，两条屏障用例必须串行到清理结束。
+// facts 上的屏障行锁要全局串行（OB 触发器只支持简单语句，屏障改成锁表行），
+// 两条屏障用例必须串行到清理结束。
 static FACTS_TRIGGER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 第一块留下缓存的 Acme id；重建会删掉它，单篇重抽则保留实体、重置分块。
@@ -273,15 +274,10 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
     let rebuild = interruption != Interruption::ReextractInFlight;
     let barrier = format!("pause_extraction_{}", f.doc.simple());
     let mut gate = None;
-    let mut gate_pid = 0i32;
     if during_apply {
         let mut tx = f.pool.begin().await?;
-        gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *tx)
-            .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(1361, $1)")
-            .bind(gate_pid)
-            .execute(&mut *tx)
+        // 键与下面触发器的 SHA2(CONCAT('extraction_test_barrier:', BIN_TO_UUID(NEW.kb_id))) 一致
+        utopia_store::locks::xact_lock(&mut tx, "extraction_test_barrier", &f.kb.to_string())
             .await?;
         gate = Some(tx);
     }
@@ -296,30 +292,29 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
             _ = pause.arrived.notified() => {}
         }
         if during_apply {
-            // 标识符和条件都来自本夹具的 UUID；别的知识库不会等这把锁。
-            sqlx::raw_sql(&format!(
-                "CREATE FUNCTION {barrier}() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN
-                   IF NEW.kb_id = '{}'::uuid THEN
-                     PERFORM pg_advisory_xact_lock(1361, {gate_pid});
-                   END IF;
-                   RETURN NEW;
-                 END $$;
-                 CREATE TRIGGER {barrier} BEFORE INSERT ON facts
-                 FOR EACH ROW EXECUTE FUNCTION {barrier}();",
-                f.kb
-            ))
-            .execute(&f.pool)
-            .await?;
+            // 屏障：facts 的 BEFORE INSERT 触发器把这一行插进锁表——gate 事务抱着
+            // 同一把行锁，插入撞主键阻塞等它（ODKU 实测语义）。键来自本夹具的 UUID，
+            // 别的知识库的 INSERT 撞不到这一行
+            let barrier_sql = format!(
+                "CREATE TRIGGER {barrier} BEFORE INSERT ON facts FOR EACH ROW
+                 INSERT INTO advisory_locks (lock_key, acquired_at)
+                 VALUES (SHA2(CONCAT('extraction_test_barrier:', BIN_TO_UUID(NEW.kb_id)), 256), NOW(6))
+                 ON DUPLICATE KEY UPDATE acquired_at = advisory_locks.acquired_at"
+            );
+            sqlx::query(&barrier_sql).execute(&f.pool).await?;
             pause.resume.notify_one();
+            let barrier_wait = std::time::Instant::now();
             loop {
-                let blocked: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                // OB 的 INSERT 撞行锁不登记进 GV$OB_LOCKS（探针 18 实测），改看
+                // information_schema.processlist：抽取会话的 INSERT 停在执行态
+                // 超过 300ms（正常毫秒级完成）就是在等 gate 的行锁
+                let stuck: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.processlist
+                      WHERE INFO LIKE 'INSERT INTO facts%' AND TIME >= 1",
                 )
-                .bind(gate_pid)
                 .fetch_one(&f.pool)
                 .await?;
-                if blocked {
+                if stuck > 0 {
                     break;
                 }
                 tokio::select! {
@@ -327,7 +322,10 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
                         result?;
                         anyhow::bail!("extraction finished before the INSERT barrier");
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+                if barrier_wait.elapsed() > Duration::from_secs(10) {
+                    anyhow::bail!("extraction never reached the INSERT barrier");
                 }
             }
         }
@@ -357,14 +355,14 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
         anyhow::ensure!(doc.graph_status == "queued", "the new job keeps its status");
         anyhow::ensure!(doc.graph_error.is_none(), "superseded work is not a failure");
         let extracted: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM chunks WHERE document_id=$1 AND extracted_at IS NOT NULL",
+            "SELECT count(*) FROM chunks WHERE document_id=? AND extracted_at IS NOT NULL",
         )
         .bind(f.doc)
         .fetch_one(&f.pool)
         .await?;
         anyhow::ensure!(extracted == 0, "the old reply must not mark a chunk extracted");
         let statements: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='open'")
+            sqlx::query_scalar("SELECT count(*) FROM facts WHERE kb_id=? AND layer='open'")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
@@ -373,7 +371,7 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
             "only statements from before re-extract may remain, got {statements}"
         );
         let jobs: Vec<(String, String)> = sqlx::query_as(
-            "SELECT kind, status FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2",
+            "SELECT kind, status FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(f.doc.to_string())
         .bind(f.kb.to_string())
@@ -391,11 +389,14 @@ async fn interrupt_the_second_chunk(interruption: Interruption) -> anyhow::Resul
         tx.rollback().await?;
     }
     if during_apply {
-        sqlx::raw_sql(&format!(
-            "DROP TRIGGER IF EXISTS {barrier} ON facts; DROP FUNCTION IF EXISTS {barrier}();"
-        ))
-        .execute(&f.pool)
-        .await?;
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS {barrier}"))
+            .execute(&f.pool)
+            .await?;
+        // 触发器可能在 gate 放行后补插了锁行，清掉，别留给下一轮
+        sqlx::query("DELETE FROM advisory_locks WHERE lock_key = SHA2(?, 256)")
+            .bind(format!("extraction_test_barrier:{}", f.kb))
+            .execute(&f.pool)
+            .await?;
     }
     f.cleanup().await?;
     run?
@@ -426,14 +427,17 @@ async fn an_apply_error_without_a_replacement_epoch_is_still_returned() -> anyho
 /// 才列出它——从前清单从空的起步，第二块的 `Acme` 重新走跨文档消解，灰区宁分勿合，
 /// 于是多一个 `Acme` 和一条审核对。现在上一次认下的实体一开始就在清单上，第二块认回它
 async fn extract_twice(f: &Fx) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE chunks SET embedding = CASE seq WHEN 0 THEN '[1,0,0]'::vector
-                                                 ELSE '[0.4,0.9165,0]'::vector END
-          WHERE document_id = $1",
-    )
-    .bind(f.doc)
-    .execute(&f.pool)
-    .await?;
+    // OB 没有 `::vector` 转换，也没有 `$1`；向量列定维 VECTOR(1024)，短字面量写不进去
+    sqlx::query("UPDATE chunks SET embedding = ? WHERE document_id = ? AND seq = 0")
+        .bind(utopia_store::test_db::unit_vector(0))
+        .bind(f.doc)
+        .execute(&f.pool)
+        .await?;
+    sqlx::query("UPDATE chunks SET embedding = ? WHERE document_id = ? AND seq <> 0")
+        .bind(utopia_store::test_db::padded_vector(&[0.4, 0.9165, 0.0]))
+        .bind(f.doc)
+        .execute(&f.pool)
+        .await?;
     crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
     utopia_store::documents::queue_extraction_one(&f.pool, f.doc).await?;
     crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
@@ -474,14 +478,14 @@ async fn reextracting_an_unchanged_document_reuses_the_entities_it_named() -> an
         extract_twice(&f).await?;
         let acme: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM entities
-              WHERE kb_id=$1 AND canonical_name='Acme' AND merged_into IS NULL",
+              WHERE kb_id=? AND canonical_name='Acme' AND merged_into IS NULL",
         )
         .bind(f.kb)
         .fetch_all(&f.pool)
         .await?;
         anyhow::ensure!(acme.len() == 1, "re-extract made a second Acme: {acme:?}");
         let reviews: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=$1")
+            sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=?")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
@@ -516,12 +520,12 @@ async fn the_rerun_seed_follows_a_merge_to_the_survivor() -> anyhow::Result<()> 
     let run = async {
         crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
         let acme: Uuid =
-            sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=$1 AND canonical_name='Acme'")
+            sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=? AND canonical_name='Acme'")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
         let holdings = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'Acme Holdings')")
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES (?,?,'Acme Holdings')")
             .bind(holdings)
             .bind(f.kb)
             .execute(&f.pool)

@@ -11,18 +11,10 @@
 --
 -- 所以别丢。这一列存那一轮完整的消息尾巴——带 `tool_calls` 的助手消息，
 -- 以及配套的 tool 结果消息——回放时原样发回去。
-ALTER TABLE conversation_messages
-    -- 形如 `[{"role":"assistant","tool_calls":[...]}, {"role":"tool","tool_call_id":...}, ...]`。
-    --
-    -- **存已经截断过的那一份**：工具结果在发给模型之前就按
-    -- `TOOL_CHUNK_CHARS` 截过，这里存的是同一份，不是原始返回。存原始的等于
-    -- 让回放比当初那一轮还占地方。
-    --
-    -- 只对 assistant 行有意义；user 行恒为空数组
-    ADD COLUMN tool_exchange JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE conversation_messages ADD COLUMN tool_exchange JSON NOT NULL;
 
 -- **只回放最近一轮。** 这一列是为了让模型知道「我刚做过什么」，
 -- 而不是把二十轮的工具输出都搬回上下文——那正是当初只存正文的理由。
 -- 所以没有索引：查的时候本来就带着 conversation_id 和时间序。
-COMMENT ON COLUMN conversation_messages.tool_exchange IS
-    'The assistant turn''s tool calls and their results, replayed for the most recent turn so the model knows what it already did.';
+-- [OB-TODO] COMMENT ON COLUMN conversation_messages.tool_exchange IS
+-- [OB-TODO]     'The assistant turn''s tool calls and their results, replayed for the most recent turn so the model knows what it already did.'

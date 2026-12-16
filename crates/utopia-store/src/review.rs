@@ -10,7 +10,7 @@
 //! 八个 COUNT 合成一条查询而不是发八次：它们都在同一个 kb 上，一次往返把
 //! 左栏一次性填满，而分开发会让切换知识库时左栏一档一档地跳出来。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::ReviewCounts;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -59,53 +59,58 @@ pub fn unconfirmed_fact() -> String {
     )
 }
 
-pub async fn counts(pool: &PgPool, kb_id: Uuid) -> AppResult<ReviewCounts> {
+pub async fn counts(pool: &MySqlPool, kb_id: Uuid) -> AppResult<ReviewCounts> {
+    // MySQL 的 ? 是位置绑定：kb_id 出现 18 次、lowconf 阈值 1 次（第 8 个 ?），按序绑
     let sql = format!(
         "SELECT
-           (SELECT count(*) FROM pending_facts WHERE kb_id = $1) AS pending,
+           (SELECT count(*) FROM pending_facts WHERE kb_id = ?) AS pending,
            (SELECT count(*) FROM resolution_reviews
-             WHERE kb_id = $1 AND status = 'pending') AS duplicates,
+             WHERE kb_id = ? AND status = 'pending') AS duplicates,
            (SELECT count(*) FROM resolution_reviews rr
              JOIN entities a ON a.id = rr.left_id JOIN entities b ON b.id = rr.right_id
-             WHERE rr.kb_id = $1 AND rr.status = 'pending' AND {same}) AS duplicates_same_type,
+             WHERE rr.kb_id = ? AND rr.status = 'pending' AND {same}) AS duplicates_same_type,
            (SELECT count(*) FROM resolution_reviews rr
              JOIN entities a ON a.id = rr.left_id JOIN entities b ON b.id = rr.right_id
-             WHERE rr.kb_id = $1 AND rr.status = 'pending' AND {conflict}) AS duplicates_type_conflict,
+             WHERE rr.kb_id = ? AND rr.status = 'pending' AND {conflict}) AS duplicates_type_conflict,
            (SELECT count(*) FROM fact_conflicts
-             WHERE kb_id = $1 AND status = 'open') AS conflicts,
+             WHERE kb_id = ? AND status = 'open') AS conflicts,
            (SELECT count(*) FROM facts f
-             WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND {unconfirmed}) AS unconfirmed,
+             WHERE f.kb_id = ? AND f.invalidated_at IS NULL AND {unconfirmed}) AS unconfirmed,
            (SELECT count(*) FROM facts
-             WHERE kb_id = $1 AND invalidated_at IS NULL
-               AND confidence < $2 AND derived_by_rule IS NULL) AS lowconf,
+             WHERE kb_id = ? AND invalidated_at IS NULL
+               AND confidence < ? AND derived_by_rule IS NULL) AS lowconf,
            (SELECT count(*) FROM concept_mappings
-             WHERE kb_id = $1 AND status = 'proposed') AS mappings,
+             WHERE kb_id = ? AND status = 'proposed') AS mappings,
            (SELECT count(*) FROM axiom_violations
-             WHERE kb_id = $1 AND status = 'open') AS violations,
+             WHERE kb_id = ? AND status = 'open') AS violations,
            (SELECT count(*) FROM ontology_defects
-             WHERE kb_id = $1 AND status = 'open') AS defects,
-           (SELECT count(*) FROM entity_merges WHERE kb_id = $1) AS merges,
+             WHERE kb_id = ? AND status = 'open') AS defects,
+           (SELECT count(*) FROM entity_merges WHERE kb_id = ?) AS merges,
            (SELECT count(*) FROM agent_decisions
-             WHERE kb_id = $1 AND status = 'proposed') AS agent,
-           (SELECT count(*) FROM agent_decisions WHERE kb_id = $1) AS agent_rows,
+             WHERE kb_id = ? AND status = 'proposed') AS agent,
+           (SELECT count(*) FROM agent_decisions WHERE kb_id = ?) AS agent_rows,
            EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'govern' AND j.status = 'running'
-                     AND j.payload->>'kb_id' = $1::text) AS agent_running,
+                     AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = BIN_TO_UUID(?)) AS agent_running,
            (SELECT count(*) FROM resolution_reviews rr
-             WHERE rr.kb_id = $1 AND rr.status = 'pending'
+             WHERE rr.kb_id = ? AND rr.status = 'pending'
                AND NOT EXISTS (SELECT 1 FROM agent_decisions d
                                 WHERE d.target_kind = 'review' AND d.target_id = rr.id
                                   AND d.status = 'proposed')) AS agent_queue,
-           (SELECT count(*) FROM (SELECT 1 FROM phrase_bindings b WHERE b.kb_id = $1 AND {waiting_phrase}
-                                  UNION ALL SELECT 1 FROM type_bindings WHERE kb_id = $1 AND status = 'undecided') a) AS alignment,
-           (SELECT count(*) FROM errata_actions WHERE kb_id = $1 AND status = 'held') AS errata",
+           (SELECT count(*) FROM (SELECT 1 FROM phrase_bindings b WHERE b.kb_id = ? AND {waiting_phrase}
+                                  UNION ALL SELECT 1 FROM type_bindings WHERE kb_id = ? AND status = 'undecided') a) AS alignment,
+           (SELECT count(*) FROM errata_actions WHERE kb_id = ? AND status = 'held') AS errata",
         unconfirmed = unconfirmed_fact(),
         waiting_phrase = crate::alignment_queue::WAITING_PHRASE,
         same = crate::resolution::TypeFilter::Same.clause(),
         conflict = crate::resolution::TypeFilter::Conflict.clause(),
     );
-    Ok(sqlx::query_as(&sql)
-        .bind(kb_id)
-        .bind(LOW_CONFIDENCE_BELOW)
-        .fetch_one(pool)
-        .await?)
+    let mut q = sqlx::query_as(&sql);
+    for _ in 0..7 {
+        q = q.bind(kb_id);
+    }
+    q = q.bind(LOW_CONFIDENCE_BELOW);
+    for _ in 0..11 {
+        q = q.bind(kb_id);
+    }
+    Ok(q.fetch_one(pool).await?)
 }

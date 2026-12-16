@@ -12,7 +12,7 @@
 //! - **`last_used_at` 会被写上**。撤之前人要答得出「这把还在用吗」
 
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::tokens;
 use uuid::Uuid;
 
@@ -23,23 +23,23 @@ struct Fixture {
     kb_b: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let org = Uuid::now_v7();
     let ws = Uuid::now_v7();
     let user = Uuid::now_v7();
     let (kb_a, kb_b) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'token-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'token-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'token-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'token-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for (kb, name) in [(kb_a, "kb-a"), (kb_b, "kb-b")] {
-        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
             .bind(kb)
             .bind(ws)
             .bind(name)
@@ -48,7 +48,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name)
-         VALUES ($1, $2, $3, 'x', 'Token Test')",
+         VALUES (?, ?, ?, 'x', 'Token Test')",
     )
     .bind(user)
     .bind(org)
@@ -69,7 +69,7 @@ async fn a_token_is_the_person_but_not_all_of_them() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -80,7 +80,7 @@ async fn a_token_is_the_person_but_not_all_of_them() -> anyhow::Result<()> {
         assert!(view.revoked_at.is_none());
 
         let stored: String =
-            sqlx::query_scalar("SELECT token_hash FROM personal_tokens WHERE id = $1")
+            sqlx::query_scalar("SELECT token_hash FROM personal_tokens WHERE id = ?")
                 .bind(view.id)
                 .fetch_one(&pool)
                 .await?;
@@ -95,7 +95,7 @@ async fn a_token_is_the_person_but_not_all_of_them() -> anyhow::Result<()> {
         assert_eq!(auth.user_id, f.user, "令牌以发它的人的身份行事");
         assert!(!auth.can_write(), "read 的令牌不能写");
         let used: Option<chrono::DateTime<Utc>> =
-            sqlx::query_scalar("SELECT last_used_at FROM personal_tokens WHERE id = $1")
+            sqlx::query_scalar("SELECT last_used_at FROM personal_tokens WHERE id = ?")
                 .bind(view.id)
                 .fetch_one(&pool)
                 .await?;
@@ -135,7 +135,7 @@ async fn a_token_is_the_person_but_not_all_of_them() -> anyhow::Result<()> {
             "**撤了就立刻不认**——判断在 SQL 里，不在取回来之后"
         );
         let still_there: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM personal_tokens WHERE id = $1")
+            sqlx::query_scalar("SELECT count(*) FROM personal_tokens WHERE id = ?")
                 .bind(view.id)
                 .fetch_one(&pool)
                 .await?;
@@ -184,7 +184,7 @@ async fn a_token_is_the_person_but_not_all_of_them() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

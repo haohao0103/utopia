@@ -232,14 +232,14 @@ pub async fn install(
     let pool = &state.pool;
     // 库里已有的键（先装的标准包、前一个场景包）：撞上的跳过，声明可以指向它们
     let mut classes: HashMap<String, Uuid> =
-        sqlx::query_as::<_, (String, Uuid)>("SELECT key, id FROM entity_types WHERE kb_id = $1")
+        sqlx::query_as::<_, (String, Uuid)>("SELECT `key`, id FROM entity_types WHERE kb_id = ?")
             .bind(kb_id)
             .fetch_all(pool)
             .await?
             .into_iter()
             .collect();
     let mut properties: HashMap<String, Uuid> =
-        sqlx::query_as::<_, (String, Uuid)>("SELECT key, id FROM relation_types WHERE kb_id = $1")
+        sqlx::query_as::<_, (String, Uuid)>("SELECT `key`, id FROM relation_types WHERE kb_id = ?")
             .bind(kb_id)
             .fetch_all(pool)
             .await?
@@ -357,7 +357,7 @@ pub async fn install(
         // 规则排在类与属性之后：条件与结论指向的键此时都已建好。同名的跳过，
         // 与类/属性同一条规矩；认不出的键丢掉那条规则并报告，不装半截的
         let existing_rules: HashSet<String> = sqlx::query_as::<_, (String,)>(
-            "SELECT name FROM attribute_rules WHERE kb_id = $1",
+            "SELECT name FROM attribute_rules WHERE kb_id = ?",
         )
         .bind(kb_id)
         .fetch_all(pool)

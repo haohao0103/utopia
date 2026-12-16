@@ -15,8 +15,8 @@ async fn metadata_patch_preserves_computed_definition_through_authenticated_rout
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb, user, class, input, output) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -40,13 +40,13 @@ async fn metadata_patch_preserves_computed_definition_through_authenticated_rout
         "test-only".into(),
     );
     let result = async {
-        sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES('{org}','metadata-test');
-        INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','metadata-test');
-        INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','metadata-test');
-        INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES('{user}','{org}','{user}@example.test','unused','Test');
-        INSERT INTO kb_members(kb_id,user_id,role) VALUES('{kb}','{user}','editor');
-        INSERT INTO entity_types(id,kb_id,key,label) VALUES('{class}','{kb}','thing','Thing');
-        INSERT INTO relation_types(id,kb_id,key,label,kind,datatype) VALUES('{input}','{kb}','input','Input','attribute','number'),('{output}','{kb}','output','Output','attribute','number');"))
+        sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'metadata-test');
+        INSERT INTO workspaces(id,org_id,name) VALUES(UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'metadata-test');
+        INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'metadata-test');
+        INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@example.test','unused','Test');
+        INSERT INTO kb_members(kb_id,user_id,role) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor');
+        INSERT INTO entity_types(id,kb_id,`key`,label) VALUES(UUID_TO_BIN('{class}'),UUID_TO_BIN('{kb}'),'thing','Thing');
+        INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES(UUID_TO_BIN('{input}'),UUID_TO_BIN('{kb}'),'input','Input','attribute','number'),(UUID_TO_BIN('{output}'),UUID_TO_BIN('{kb}'),'output','Output','attribute','number');"))
             .execute(&pool).await?;
         let token = crate::auth::issue_token(&state, user)?;
         let call = |method: &'static str, path: String, body: Value| {
@@ -83,13 +83,13 @@ async fn metadata_patch_preserves_computed_definition_through_authenticated_rout
         anyhow::ensure!(after["rules"][0]["name"] == "Renamed");
         // Rejecting a name or permission never writes a partial definition.
         anyhow::ensure!(call("PATCH",path.clone(),json!({"name":" "})).await?.0 == StatusCode::UNPROCESSABLE_ENTITY);
-        sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=$1").bind(user).execute(&pool).await?;
+        sqlx::query("UPDATE kb_members SET role='viewer' WHERE user_id=?").bind(user).execute(&pool).await?;
         anyhow::ensure!(call("PATCH",path,json!({"name":"Forbidden"})).await?.0 == StatusCode::FORBIDDEN);
         let (_, unchanged) = call("GET",base,json!(null)).await?;
         anyhow::ensure!(unchanged == after);
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

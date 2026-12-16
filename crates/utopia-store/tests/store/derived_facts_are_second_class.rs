@@ -10,7 +10,7 @@
 //! 还有一条只有连库才验得出：派生事实要过 `facts` 的两条精度 CHECK。
 //! 交集把某一端算成无界时，那一端的精度必须跟着清掉，否则整条 INSERT 被拒。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -23,38 +23,38 @@ struct Fixture {
     c: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let part_of = Uuid::now_v7();
     let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'derive-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'derive-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'derive-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'derive-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'derive-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'derive-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_transitive)
-         VALUES ($1, $2, 'part_of', 'part of', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_transitive)
+         VALUES (?, ?, 'part_of', 'part of', TRUE)",
     )
     .bind(part_of)
     .bind(kb)
@@ -62,7 +62,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(a, "Acme"), (b, "Beta"), (c, "Cyrus")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -88,7 +88,7 @@ const ATTESTED: &str = "2026-01-01T00:00:00Z";
 
 /// 落一条断言事实，可带区间与精度。
 async fn assert_fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     s: Uuid,
     o: Uuid,
@@ -100,7 +100,7 @@ async fn assert_fact(
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                     valid_from, valid_from_precision, attested_from)
-                 VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7, $8::timestamptz)",
+                 VALUES (?, ?, ?, ?, ?, CAST(? AS DATETIME), ?, CAST(? AS DATETIME))",
             )
             .bind(id)
             .bind(f.kb)
@@ -116,7 +116,7 @@ async fn assert_fact(
         None => {
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, attested_from)
-                 VALUES ($1, $2, $3, $4, $5, $6::timestamptz)",
+                 VALUES (?, ?, ?, ?, ?, CAST(? AS DATETIME))",
             )
             .bind(id)
             .bind(f.kb)
@@ -132,10 +132,10 @@ async fn assert_fact(
 }
 
 /// 活着的派生事实：(主, 宾)
-async fn live_derived(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+async fn live_derived(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
     Ok(sqlx::query_as(
         "SELECT subject_id, object_id FROM derived_facts
-          WHERE kb_id = $1 AND invalidated_at IS NULL
+          WHERE kb_id = ? AND invalidated_at IS NULL
           ORDER BY subject_id, object_id",
     )
     .bind(kb)
@@ -148,7 +148,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -162,13 +162,13 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         assert_eq!(live_derived(&pool, f.kb).await?, vec![(f.a, f.c)]);
 
         // 证明：两条前提，按顺序
-        let derived: Uuid = sqlx::query_scalar("SELECT id FROM derived_facts WHERE kb_id = $1")
+        let derived: Uuid = sqlx::query_scalar("SELECT id FROM derived_facts WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
         let premises: Vec<Uuid> = sqlx::query_scalar(
             "SELECT premise_fact_id FROM fact_derivations
-              WHERE derived_fact_id = $1 ORDER BY seq",
+              WHERE derived_fact_id = ? ORDER BY seq",
         )
         .bind(derived)
         .fetch_all(&pool)
@@ -176,14 +176,14 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         assert_eq!(premises, vec![ab, bc], "证明要按推导顺序记直接前提");
 
         // ---- 二、重跑幂等，规则 id 不变
-        let rule_before: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = $1")
+        let rule_before: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
         let again = reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(again.inserted, 0, "同一条派生第二次跑不该再插一份");
         assert_eq!(again.invalidated, 0);
-        let rule_after: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = $1")
+        let rule_after: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
@@ -198,7 +198,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         // 作废不是删——记录轴上留着
         let ghost: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM derived_facts
-              WHERE kb_id = $1 AND invalidated_at IS NOT NULL",
+              WHERE kb_id = ? AND invalidated_at IS NOT NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -207,7 +207,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
 
         // ---- 四、前提撤了，派生跟着走
         sqlx::query(
-            "UPDATE facts SET invalidated_at = now() WHERE subject_id = $1 AND object_id = $2",
+            "UPDATE facts SET invalidated_at = now(6) WHERE subject_id = ? AND object_id = ?",
         )
         .bind(f.a)
         .bind(f.c)
@@ -215,7 +215,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         .await?;
         let back = reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(back.inserted, 1, "断言撤了，派生该回来");
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(bc)
             .execute(&pool)
             .await?;
@@ -225,20 +225,20 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
 
         // ---- 五、精度：交集把结束端算成无界，那一端的精度必须跟着清掉，
         // 否则撞上 facts_to_precision_matches_date
-        sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = ?")
             .bind(bc)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "UPDATE facts SET valid_from = '2020-01-01'::timestamptz,
-                                      valid_from_precision = 'year' WHERE id = $1",
+            "UPDATE facts SET valid_from = CAST('2020-01-01' AS DATETIME),
+                                      valid_from_precision = 'year' WHERE id = ?",
         )
         .bind(ab)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "UPDATE facts SET valid_from = '2022-06-01'::timestamptz,
-                                      valid_from_precision = 'day' WHERE id = $1",
+            "UPDATE facts SET valid_from = CAST('2022-06-01' AS DATETIME),
+                                      valid_from_precision = 'day' WHERE id = ?",
         )
         .bind(bc)
         .execute(&pool)
@@ -251,7 +251,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
             Option<String>,
         ) = sqlx::query_as(
             "SELECT valid_from, valid_from_precision, valid_to_precision FROM derived_facts
-              WHERE kb_id = $1 AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -272,7 +272,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         assert_eq!(tp, None, "结束端无界，精度必须是空");
 
         // ---- 六、公理撤了：据它推出的事实作废，而规则行**留着**
-        sqlx::query("UPDATE relation_types SET is_transitive = FALSE WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET is_transitive = 0 WHERE id = ?")
             .bind(f.part_of)
             .execute(&pool)
             .await?;
@@ -280,7 +280,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
         assert_eq!(blind.rules, 0, "没有公理就编不出规则");
         assert_eq!(blind.invalidated, 1, "据它推出来的事实要作废");
         assert!(live_derived(&pool, f.kb).await?.is_empty());
-        let rules_left: i64 = sqlx::query_scalar("SELECT count(*) FROM rules WHERE kb_id = $1")
+        let rules_left: i64 = sqlx::query_scalar("SELECT count(*) FROM rules WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
@@ -289,14 +289,14 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
             "规则行留着——刚作废的那些派生仍指着它，解释「当时靠哪条规则推的」需要它还在"
         );
         // 公理加回来，派生也要回来（规则 id 还是原来那个）
-        sqlx::query("UPDATE relation_types SET is_transitive = TRUE WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET is_transitive = 1 WHERE id = ?")
             .bind(f.part_of)
             .execute(&pool)
             .await?;
         let revived = reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(revived.rules, 1);
         assert_eq!(revived.inserted, 1, "公理回来，推导也回来");
-        let rule_now: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = $1")
+        let rule_now: Uuid = sqlx::query_scalar("SELECT id FROM rules WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
@@ -305,7 +305,7 @@ async fn what_the_engine_adds_it_can_also_take_back() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

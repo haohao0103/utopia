@@ -113,7 +113,24 @@ pub async fn govern(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
     // 一个库一次只跑一个治理任务。每篇文档抽完都排一个，而排队的去重只挡排着的、不挡在跑的：
     // 抢不到锁就说明有人在治理这个库，它会把队列走完，走完还有积压会再排一个。它读完队头
     // 之后才进来的对它看不见，所以这里隔一分钟再排一个——排着的至多一个，跑着的也只有它
-    let Some(base_lock) = gov::try_lock_base(&state.pool, kb_id).await? else {
+    let ctx = Ctx {
+        state,
+        kb_id,
+        run_id: Uuid::now_v7(),
+        client: &client,
+        settings: &settings,
+    };
+    let Some(outcome) = gov::with_base_lock(&state.pool, kb_id, async {
+        // 上一次任务半路留下的锁先放掉；跑完（不管怎么结束的）再放一次
+        gov::release_locks(&state.pool, kb_id).await?;
+        let outcome = rounds(&ctx).await;
+        if let Err(e) = gov::release_locks(&state.pool, kb_id).await {
+            tracing::warn!(%kb_id, error = %e, "治理：放锁失败");
+        }
+        outcome
+    })
+    .await?
+    else {
         tracing::info!(%kb_id, "治理：这个库已有任务在跑，一分钟后再看一眼");
         utopia_store::jobs::enqueue_unless_queued_after(
             &state.pool,
@@ -124,21 +141,6 @@ pub async fn govern(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
         .await?;
         return Ok(());
     };
-    let ctx = Ctx {
-        state,
-        kb_id,
-        run_id: Uuid::now_v7(),
-        client: &client,
-        settings: &settings,
-    };
-
-    // 上一次任务半路留下的锁先放掉；跑完（不管怎么结束的）再放一次
-    gov::release_locks(&state.pool, kb_id).await?;
-    let outcome = rounds(&ctx).await;
-    if let Err(e) = gov::release_locks(&state.pool, kb_id).await {
-        tracing::warn!(%kb_id, error = %e, "治理：放锁失败");
-    }
-    base_lock.release().await;
     state.emit_review(kb_id);
     let more = outcome?;
 

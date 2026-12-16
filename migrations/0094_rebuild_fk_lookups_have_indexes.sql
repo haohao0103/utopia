@@ -7,37 +7,58 @@
 -- 与仓库里其他建索引的迁移一样不用 CONCURRENTLY：迁移在事务里跑，起服务时图还没人写。
 
 -- facts 指向 entities / facts
-CREATE INDEX IF NOT EXISTS facts_kb_subject_fk_idx ON facts (kb_id, subject_id);
-CREATE INDEX IF NOT EXISTS facts_kb_object_fk_idx ON facts (kb_id, object_id);
-CREATE INDEX IF NOT EXISTS facts_kb_supersedes_fk_idx ON facts (kb_id, supersedes) WHERE supersedes IS NOT NULL;
+CREATE INDEX facts_kb_subject_fk_idx ON facts (kb_id, subject_id);
+
+CREATE INDEX facts_kb_object_fk_idx ON facts (kb_id, object_id);
+
+CREATE INDEX facts_kb_supersedes_fk_idx ON facts (kb_id, supersedes);
 
 -- 实体互指、合并与裁决记录
-CREATE INDEX IF NOT EXISTS entities_merged_into_fk_idx ON entities (merged_into);
-CREATE INDEX IF NOT EXISTS resolution_reviews_left_fk_idx ON resolution_reviews (left_id);
-CREATE INDEX IF NOT EXISTS resolution_reviews_right_fk_idx ON resolution_reviews (right_id);
-CREATE INDEX IF NOT EXISTS entity_merges_source_fk_idx ON entity_merges (source_id);
-CREATE INDEX IF NOT EXISTS entity_merges_target_fk_idx ON entity_merges (target_id);
-CREATE INDEX IF NOT EXISTS entity_retypes_entity_fk_idx ON entity_retypes (entity_id);
+CREATE INDEX entities_merged_into_fk_idx ON entities (merged_into);
+
+CREATE INDEX resolution_reviews_left_fk_idx ON resolution_reviews (left_id);
+
+CREATE INDEX resolution_reviews_right_fk_idx ON resolution_reviews (right_id);
+
+CREATE INDEX entity_merges_source_fk_idx ON entity_merges (source_id);
+
+CREATE INDEX entity_merges_target_fk_idx ON entity_merges (target_id);
+
+CREATE INDEX entity_retypes_entity_fk_idx ON entity_retypes (entity_id);
 
 -- 限定词、采纳、冲突、公理违规、概念映射
-CREATE INDEX IF NOT EXISTS statement_qualifiers_entity_fk_idx ON statement_qualifiers (entity_id);
-CREATE INDEX IF NOT EXISTS fact_qualifiers_entity_fk_idx ON fact_qualifiers (entity_id);
-CREATE INDEX IF NOT EXISTS fact_adoptions_new_fk_idx ON fact_adoptions (new_fact_id);
-CREATE INDEX IF NOT EXISTS fact_conflicts_new_fact_fk_idx ON fact_conflicts (new_fact_id);
-CREATE INDEX IF NOT EXISTS axiom_violations_left_fact_fk_idx ON axiom_violations (left_fact);
-CREATE INDEX IF NOT EXISTS axiom_violations_right_fact_fk_idx ON axiom_violations (right_fact);
-CREATE INDEX IF NOT EXISTS concept_mappings_concept_fk_idx ON concept_mappings (concept_id);
+CREATE INDEX statement_qualifiers_entity_fk_idx ON statement_qualifiers (entity_id);
+
+CREATE INDEX fact_qualifiers_entity_fk_idx ON fact_qualifiers (entity_id);
+
+CREATE INDEX fact_adoptions_new_fk_idx ON fact_adoptions (new_fact_id);
+
+CREATE INDEX fact_conflicts_new_fact_fk_idx ON fact_conflicts (new_fact_id);
+
+CREATE INDEX axiom_violations_left_fact_fk_idx ON axiom_violations (left_fact);
+
+CREATE INDEX axiom_violations_right_fact_fk_idx ON axiom_violations (right_fact);
+
+CREATE INDEX concept_mappings_concept_fk_idx ON concept_mappings (concept_id);
 
 -- 待确认 / 已拒绝 / 推出的事实（现有索引以 kb_id 打头或只覆盖未作废的）
-CREATE INDEX IF NOT EXISTS pending_facts_subject_fk_idx ON pending_facts (subject_id);
-CREATE INDEX IF NOT EXISTS pending_facts_object_fk_idx ON pending_facts (object_id);
-CREATE INDEX IF NOT EXISTS rejected_facts_subject_fk_idx ON rejected_facts (subject_id);
-CREATE INDEX IF NOT EXISTS rejected_facts_object_fk_idx ON rejected_facts (object_id);
-CREATE INDEX IF NOT EXISTS derived_facts_kb_subject_fk_idx ON derived_facts (kb_id, subject_id);
-CREATE INDEX IF NOT EXISTS derived_facts_kb_object_fk_idx ON derived_facts (kb_id, object_id);
+CREATE INDEX pending_facts_subject_fk_idx ON pending_facts (subject_id);
+
+CREATE INDEX pending_facts_object_fk_idx ON pending_facts (object_id);
+
+CREATE INDEX rejected_facts_subject_fk_idx ON rejected_facts (subject_id);
+
+CREATE INDEX rejected_facts_object_fk_idx ON rejected_facts (object_id);
+
+CREATE INDEX derived_facts_kb_subject_fk_idx ON derived_facts (kb_id, subject_id);
+
+CREATE INDEX derived_facts_kb_object_fk_idx ON derived_facts (kb_id, object_id);
 
 -- 0073 的读数缓存、蕴含来源、勘误动作（现有部分索引只覆盖 applied 的 retract/revise）
-CREATE INDEX IF NOT EXISTS phrase_readings_kb_entity_fk_idx ON phrase_readings (kb_id, entity_id);
-CREATE INDEX IF NOT EXISTS implied_fact_sources_entity_fk_idx ON implied_fact_sources (entity_id);
-CREATE INDEX IF NOT EXISTS errata_actions_kb_statement_fk_idx ON errata_actions (kb_id, statement_id);
-CREATE INDEX IF NOT EXISTS errata_actions_kb_new_fact_fk_idx ON errata_actions (kb_id, new_fact_id) WHERE new_fact_id IS NOT NULL;
+CREATE INDEX phrase_readings_kb_entity_fk_idx ON phrase_readings (kb_id, entity_id);
+
+CREATE INDEX implied_fact_sources_entity_fk_idx ON implied_fact_sources (entity_id);
+
+CREATE INDEX errata_actions_kb_statement_fk_idx ON errata_actions (kb_id, statement_id);
+
+CREATE INDEX errata_actions_kb_new_fact_fk_idx ON errata_actions (kb_id, new_fact_id);

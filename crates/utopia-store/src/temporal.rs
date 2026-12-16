@@ -24,7 +24,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{MySqlPool, MySql, Transaction};
 use utopia_core::models::ConflictView;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -226,7 +226,7 @@ fn same_value(side: Uniqueness, a: &Row, b: &Row) -> bool {
 }
 
 async fn lock_timeline(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timeline: Timeline,
 ) -> AppResult<()> {
@@ -236,17 +236,19 @@ async fn lock_timeline(
 /// 一次锁的时间线超过这么多条，改拿谓词一级的排他锁（见 [`lock_timelines`]）
 const BULK_TIMELINES: usize = 256;
 
-/// 拿下几条时间线的咨询锁，**按固定顺序**。一次要动多条时间线的事务都走这里：
-/// 大家按同一个顺序排队，谁也不会拿着一条去等另一条。同一事务里重复拿同一把锁无妨。
+/// 拿下几条时间线的锁表行锁（原 PG 咨询锁，见 `crate::locks`），**按固定顺序**。
+/// 一次要动多条时间线的事务都走这里：大家按同一个顺序排队，谁也不会拿着一条去等另一条。
+/// 同一事务里重复拿同一把锁无妨。
 ///
-/// **锁分两级。** 平常先拿谓词一级的共享锁，再拿时间线一级的排他锁——同一个谓词上
-/// 不同持有者的时间线互不相干，照旧并行。一次要锁的时间线太多时（删一篇给几千个实体
-/// 各记了一个属性的表格），改拿这些谓词的排他锁、不再逐条锁：逐条锁时 8000 条要拿
-/// 8000 把锁，两万条时 Postgres 的锁表（`max_locks_per_transaction`）直接装不下，
-/// 文档就删不掉了（#679 第四轮评审）。谓词锁在前、时间线锁在后，各自排序，
-/// 两级之间不会反着等
+/// **锁分两级。** 平常先拿谓词一级的锁，再拿时间线一级的锁。PG 时代谓词级是共享锁，
+/// 同一谓词上不同持有者的时间线照旧并行；OB 没有行级共享的咨询锁（`INSERT IGNORE` 撞
+/// 已存在行会持排他锁到事务结束，实测两个「共享者」互相挡），谓词级降级为排他——
+/// 同一谓词的不同持有者从并行变串行，正确性不变，吞吐在真实负载下复核。
+/// 一次要锁的时间线太多时（删一篇给几千个实体各记了一个属性的表格），只拿这些谓词的
+/// 锁、不再逐条锁：逐条锁时 8000 条要拿 8000 把行锁（#679 第四轮评审）。
+/// 谓词锁在前、时间线锁在后，各自排序，两级之间不会反着等
 pub async fn lock_timelines(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timelines: &[Timeline],
 ) -> AppResult<()> {
@@ -260,34 +262,18 @@ pub async fn lock_timelines(
     predicates.sort();
     predicates.dedup();
     let bulk = timelines.len() > BULK_TIMELINES;
-    let predicate_lock = if bulk {
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
-    } else {
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
-    };
-    for key in predicates {
-        sqlx::query(predicate_lock)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-    }
+    crate::locks::xact_lock_many(tx, &predicates).await?;
     if bulk {
         return Ok(());
     }
     let mut keys: Vec<String> = timelines.iter().map(|t| t.lock_key(kb_id)).collect();
     keys.sort();
     keys.dedup();
-    for key in keys {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(())
+    crate::locks::xact_lock_many(tx, &keys).await
 }
 
 async fn load_timeline(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timeline: Timeline,
 ) -> AppResult<Vec<Row>> {
@@ -301,10 +287,10 @@ async fn load_timeline(
                 f.attested_to, f.end_derived, {DATED_AT} AS dated_at,
                 f.valid_from_grade, {DESCRIBED} AS described
          FROM facts f
-         WHERE f.kb_id = $1 AND {holder_column} = $2 AND f.predicate_id = $3
+         WHERE f.kb_id = ? AND {holder_column} = ? AND f.predicate_id = ?
            AND f.invalidated_at IS NULL
          ORDER BY f.recorded_at
-         FOR UPDATE OF f"
+         FOR UPDATE"
     ))
     .bind(kb_id)
     .bind(timeline.holder)
@@ -326,7 +312,7 @@ pub async fn timelines_of<'e, E>(
     swap: Option<(&[Uuid], Uuid)>,
 ) -> AppResult<Vec<Timeline>>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: sqlx::MySqlExecutor<'e>,
 {
     #[derive(sqlx::FromRow)]
     struct Placed {
@@ -342,11 +328,10 @@ where
     let placed: Vec<Placed> = sqlx::query_as(
         "SELECT DISTINCT f.subject_id, f.object_id, f.predicate_id, r.functional, r.inverse_functional
          FROM facts f JOIN relation_types r ON r.id = f.predicate_id
-         WHERE f.kb_id = $1 AND f.id = ANY($2)
+         WHERE f.kb_id = ? AND f.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
            AND r.temporal = 'state' AND (r.functional OR r.inverse_functional)",
     )
-    .bind(kb_id)
-    .bind(fact_ids)
+    .bind(kb_id).bind(crate::json_array(&fact_ids))
     .fetch_all(executor)
     .await?;
     let swapped = |id: Uuid| {
@@ -393,7 +378,7 @@ where
 /// 这条事实的时间、置信度从库里读，参数只用来决定对哪条时间线
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_new_fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     new_fact_id: Uuid,
     subject_id: Uuid,
@@ -412,7 +397,7 @@ pub async fn reconcile_new_fact(
         },
     };
     let both_sides: bool = sqlx::query_scalar(
-        "SELECT functional AND inverse_functional FROM relation_types WHERE id = $1",
+        "SELECT functional AND inverse_functional FROM relation_types WHERE id = ?",
     )
     .bind(predicate_id)
     .fetch_optional(pool)
@@ -441,7 +426,7 @@ pub async fn reconcile_new_fact(
 ///
 /// `settled`：同一批里已经来过的事实，不再与它们重复成对
 async fn arrive(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timeline: Timeline,
     fact_id: Uuid,
@@ -556,7 +541,7 @@ fn diff(rows: &[Row], mut ends: HashMap<Uuid, End>) -> Vec<(Uuid, End)> {
 /// 把一条时间线重算到 [`desired_ends`] 说的样子（调用方已持锁）。两侧都唯一的关系，
 /// 每一行再按它另一侧的时间线推一次，取早的那个终点
 async fn tidy(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timeline: Timeline,
     report: &mut ReconcileReport,
@@ -614,7 +599,7 @@ async fn tidy(
 /// 检查会报的矛盾。只看实体宾语的边，与一致性检查（`utopia_reason::check`）同一个口径。
 /// 返回谓词标签，按标签排
 pub async fn merge_would_overlap(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     a: Uuid,
     b: Uuid,
@@ -633,17 +618,15 @@ pub async fn merge_would_overlap(
          FROM facts x
          JOIN facts y ON y.predicate_id = x.predicate_id AND y.kb_id = x.kb_id
          JOIN relation_types r ON r.id = x.predicate_id
-         WHERE x.kb_id = $1
+         WHERE x.kb_id = ?
            AND x.invalidated_at IS NULL AND y.invalidated_at IS NULL
            AND x.object_id IS NOT NULL AND y.object_id IS NOT NULL
-           AND ((r.functional AND x.subject_id = $2 AND y.subject_id = $3
+           AND ((r.functional AND x.subject_id = ? AND y.subject_id = ?
                  AND x.object_id <> y.object_id)
-             OR (r.inverse_functional AND x.object_id = $2 AND y.object_id = $3
+             OR (r.inverse_functional AND x.object_id = ? AND y.object_id = ?
                  AND x.subject_id <> y.subject_id))",
     )
-    .bind(kb_id)
-    .bind(a)
-    .bind(b)
+    .bind(kb_id).bind((a).clone()).bind((b).clone()).bind((a).clone()).bind((b).clone())
     .fetch_all(pool)
     .await?;
 
@@ -667,12 +650,10 @@ pub async fn merge_would_overlap(
                         f.attested_to, f.end_derived, {DATED_AT} AS dated_at,
                         f.valid_from_grade, {DESCRIBED} AS described
                  FROM facts f
-                 WHERE f.kb_id = $1 AND {holder_column} = ANY($2) AND f.predicate_id = $3
+                 WHERE f.kb_id = ? AND {holder_column} IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND f.predicate_id = ?
                    AND f.invalidated_at IS NULL AND f.object_id IS NOT NULL"
             ))
-            .bind(kb_id)
-            .bind(vec![a, b])
-            .bind(s.predicate_id)
+            .bind(kb_id).bind(crate::json_array(&vec![a, b])).bind(s.predicate_id)
             .fetch_all(pool)
             .await?;
             // **只算合并带进来的冲突。** 一边持有的值另一边全都已经持有，合起来还是那几个值：
@@ -753,7 +734,7 @@ fn still_overlaps(side: Uniqueness, rows: &[Row], placed: bool) -> bool {
 /// 把几条时间线各自重算一遍（调用方已按 [`lock_timelines`] 拿到锁）。撤回合并、删除或
 /// 恢复文档在自己的事务里改完行之后调
 pub async fn tidy_timelines_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     timelines: &[Timeline],
 ) -> AppResult<ReconcileReport> {
@@ -768,7 +749,7 @@ pub async fn tidy_timelines_tx(
 /// 两个对象折成一个之后，唯一性不变量才第一次看得到它们相撞。人改过区间之后也走这里。
 /// 返回的修正行 id 由调用方记入合并账本，供审计
 pub async fn reconcile_moved_facts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_ids: &[Uuid],
 ) -> AppResult<ReconcileReport> {
@@ -779,7 +760,7 @@ pub async fn reconcile_moved_facts(
 /// 重算一遍。一条时间线一个事务。物化把陈述算成类型化行之后也走这里（#899）：
 /// 这些行是「新落库的观察」，和抽取、点头写下的一样要对账
 pub(crate) async fn reconcile_facts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_ids: &[Uuid],
 ) -> AppResult<ReconcileReport> {
@@ -810,13 +791,13 @@ pub(crate) async fn reconcile_facts(
 ///
 /// 没有声明的谓词拒绝：引擎不替人推断（bootstrap_ontology.rs 写了为什么）。
 pub async fn reconcile_predicate(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     predicate_id: Uuid,
 ) -> AppResult<ReconcileReport> {
     let declared: Option<(bool, bool, String)> = sqlx::query_as(
         "SELECT functional, inverse_functional, temporal FROM relation_types
-         WHERE kb_id = $1 AND id = $2",
+         WHERE kb_id = ? AND id = ?",
     )
     .bind(kb_id)
     .bind(predicate_id)
@@ -839,7 +820,7 @@ pub async fn reconcile_predicate(
     }
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM facts
-         WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NULL
+         WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NULL
            AND (object_id IS NOT NULL OR object_value IS NOT NULL)",
     )
     .bind(kb_id)
@@ -852,7 +833,7 @@ pub async fn reconcile_predicate(
 /// 撤掉一条事实（人判它是抽取错误）：它从来不在，时间线按剩下的行重算——关在它开始时的
 /// 前任重新接上。先锁时间线再作废（见模块头）。返回有没有撤掉一行；已经作废的不算
 pub async fn retract<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     kb_id: Uuid,
     fact_id: Uuid,
 ) -> AppResult<bool> {
@@ -860,8 +841,8 @@ pub async fn retract<'a>(
     let timelines = timelines_of(&mut *tx, kb_id, &[fact_id], None).await?;
     lock_timelines(&mut tx, kb_id, &timelines).await?;
     let retracted = sqlx::query(
-        "UPDATE facts SET invalidated_at = now()
-         WHERE id = $1 AND kb_id = $2 AND invalidated_at IS NULL",
+        "UPDATE facts SET invalidated_at = now(6)
+         WHERE id = ? AND kb_id = ? AND invalidated_at IS NULL",
     )
     .bind(fact_id)
     .bind(kb_id)
@@ -880,7 +861,7 @@ pub async fn retract<'a>(
 /// （世界轴），证据引用随行复制。人裁决把它关上走这里，拒绝早于起点的终点；原文写入
 /// 走 `close_stated`。这个终点此后不再由引擎重算。返回修正行 id；`None` = 已作废，没动。
 pub async fn close_superseded<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     fact_id: Uuid,
     valid_to: DateTime<Utc>,
     valid_to_precision: &str,
@@ -889,7 +870,7 @@ pub async fn close_superseded<'a>(
     let mut tx = pool.begin().await?;
     let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
         "SELECT valid_from, valid_from_precision FROM facts
-         WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE",
+         WHERE id = ? AND invalidated_at IS NULL FOR UPDATE",
     )
     .bind(fact_id)
     .fetch_optional(&mut *tx)
@@ -917,7 +898,7 @@ pub async fn close_superseded<'a>(
 /// [`close_superseded`]，外加这个终点是不是原文所说时段之后的那一刻（`end_after_period`，
 /// #994）：写入路径把「2024 年离开」关在 2025-01-01 时标上，读者才印得出 2024
 pub(crate) async fn close_stated<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     fact_id: Uuid,
     valid_to: DateTime<Utc>,
     valid_to_precision: &str,
@@ -940,7 +921,7 @@ pub(crate) async fn close_stated<'a>(
 /// 这是原文写明的结束，引擎不重算。证据引用随行复制。返回修正行 id；`None` = 这条已不是
 /// 开放行，没动。
 pub async fn close_with_unknown_end<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     fact_id: Uuid,
     attested_at: Option<DateTime<Utc>>,
 ) -> AppResult<Option<Uuid>> {
@@ -963,7 +944,7 @@ pub async fn close_with_unknown_end<'a>(
 /// 是那一刻之前的那个时段（#994）。返回修正行 id；行已作废，或它的终点本来就是写明的，
 /// 返回 `None`
 pub async fn state_derived_end<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     fact_id: Uuid,
     valid_to: Option<(DateTime<Utc>, &str)>,
     after_period: bool,
@@ -978,7 +959,7 @@ pub async fn state_derived_end<'a>(
     };
     let mut tx = pool.begin().await?;
     let derived: Option<bool> = sqlx::query_scalar(
-        "SELECT end_derived FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE",
+        "SELECT end_derived FROM facts WHERE id = ? AND invalidated_at IS NULL FOR UPDATE",
     )
     .bind(fact_id)
     .fetch_optional(&mut *tx)
@@ -1001,7 +982,7 @@ pub async fn state_derived_end<'a>(
 /// 已经标过的不再标。那一行带不带得了标记（引擎画的终点、没有起点的行带不了），读出来交给
 /// `graph::period_mark_fits` 判。返回修正行 id；不必标的返回 `None`
 pub(crate) async fn mark_end_after_period<'a>(
-    pool: impl sqlx::Acquire<'a, Database = Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = MySql>,
     fact_id: Uuid,
     precision: &str,
 ) -> AppResult<Option<Uuid>> {
@@ -1012,10 +993,10 @@ pub(crate) async fn mark_end_after_period<'a>(
             "SELECT f.valid_from, f.valid_to, f.end_derived,
                     COALESCE(r.temporal = 'state', false) AS declared_state
                FROM facts f LEFT JOIN relation_types r ON r.id = f.predicate_id
-              WHERE f.id = $1 AND f.invalidated_at IS NULL
-                AND f.valid_to_precision = $2 AND NOT f.end_after_period
+              WHERE f.id = ? AND f.invalidated_at IS NULL
+                AND f.valid_to_precision = ? AND NOT f.end_after_period
                 AND (f.corrected_ends IS NULL OR f.corrected_ends = 'start')
-              FOR UPDATE OF f",
+              FOR UPDATE",
         )
         .bind(fact_id)
         .bind(precision)
@@ -1043,7 +1024,7 @@ pub(crate) async fn mark_end_after_period<'a>(
 /// 不会各插一条修正行；往这一行上添证据的也要等它（`graph::add_evidence`），证据不会落在
 /// 刚被作废的旧行上。还没人裁的冲突跟着换到修正行上：问题还在，只是这一行换了终点
 async fn rewrite_end_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     fact_id: Uuid,
     end: &End,
     derived: bool,
@@ -1052,8 +1033,8 @@ async fn rewrite_end_tx(
 ) -> AppResult<Option<Uuid>> {
     let alive: Option<(Option<DateTime<Utc>>, Option<Uuid>)> = sqlx::query_as(
         "SELECT valid_from, predicate_id FROM facts
-         WHERE id = $1 AND invalidated_at IS NULL
-           AND (NOT $2 OR (valid_to IS NULL AND valid_to_precision IS NULL))
+         WHERE id = ? AND invalidated_at IS NULL
+           AND (NOT ? OR (valid_to IS NULL AND valid_to_precision IS NULL))
          FOR UPDATE",
     )
     .bind(fact_id)
@@ -1090,35 +1071,37 @@ async fn rewrite_end_tx(
         crate::graph::period_mark_fits(declared_state, from, valid_to, derived)
     };
     let corrected = Uuid::now_v7();
+    // OB 的 now(6) 是语句时刻而不是 PG 的事务时刻：同一次改写里两条语句各取一次会差
+    // 几微秒，新行的 recorded_at 就对不上旧行的 invalidated_at。改写在同一个连接上
+    // 先取一次，两条语句共用。
+    sqlx::query("SET @rewrite_at = now(6)")
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
                             valid_from, valid_from_precision, valid_from_grade,
                             valid_to, valid_to_precision, confidence, supersedes,
                             attested_from, attested_by, attested_to, end_derived,
-                            from_statement_id, implied, corrected_ends, end_after_period)
-         SELECT $1, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
-                valid_from, valid_from_precision, valid_from_grade, $3, $4, confidence, id,
+                            from_statement_id, implied, corrected_ends, end_after_period,
+                            recorded_at)
+         SELECT ?, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
+                valid_from, valid_from_precision, valid_from_grade, ?, ?, confidence, id,
                 attested_from, attested_by,
-                CASE WHEN $4::text = 'unknown' THEN COALESCE($5, now()) END, $6,
+                CASE WHEN CAST(? AS CHAR) = 'unknown' THEN COALESCE(?, now(6)) END, ?,
                 from_statement_id, implied,
                 -- 终点在这里被重新写下（文档说了终点，或时间线推了一个），人改过的终点就不在了；
                 -- 起点那一半照旧
                 CASE corrected_ends WHEN 'both' THEN 'start' WHEN 'end' THEN NULL
                      ELSE corrected_ends END,
-                $7
-         FROM facts WHERE id = $2",
+                ?,
+                @rewrite_at
+         FROM facts WHERE id = ?",
     )
-    .bind(corrected)
-    .bind(fact_id)
-    .bind(valid_to)
-    .bind(precision)
-    .bind(anchor)
-    .bind(derived)
-    .bind(after_period)
+    .bind(corrected).bind(valid_to).bind((precision).clone()).bind((precision).clone()).bind(anchor).bind(derived).bind(after_period).bind(fact_id)
     .execute(&mut **tx)
     .await?;
     carry_open_conflicts(tx, fact_id, corrected).await?;
-    sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE facts SET invalidated_at = @rewrite_at WHERE id = ?")
         .bind(fact_id)
         .execute(&mut **tx)
         .await?;
@@ -1133,26 +1116,24 @@ async fn rewrite_end_tx(
 /// `implied` 在 INSERT 里一起带过去。不带的话下一轮物化看见陈述没有活着的类型化行，
 /// 会再算一行——旧行的来源由物化自己清（它只删挂在作废行上的）
 async fn copy_materialization_links(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     from: Uuid,
     to: Uuid,
 ) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO typed_fact_sources (fact_id, statement_id)
-         SELECT $2, statement_id FROM typed_fact_sources WHERE fact_id = $1
-         ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO typed_fact_sources (fact_id, statement_id)
+         SELECT ?, statement_id FROM typed_fact_sources WHERE fact_id = ?
+         ",
     )
-    .bind(from)
-    .bind(to)
+    .bind(to).bind(from)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
-         SELECT $2, rule_id, statement_id, entity_id FROM implied_fact_sources WHERE fact_id = $1
-         ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
+         SELECT ?, rule_id, statement_id, entity_id FROM implied_fact_sources WHERE fact_id = ?
+         ",
     )
-    .bind(from)
-    .bind(to)
+    .bind(to).bind(from)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1162,13 +1143,13 @@ async fn copy_materialization_links(
 /// 撤回合并把合并之后才改写出来的行送回源实体时用——原地改主语，记录轴回放合并窗口时
 /// 就找不到它当时挂在哪（0027 只认合并账本上的行）。返回新行 id；`None` = 已作废
 pub async fn rehome_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     fact_id: Uuid,
     subject_id: Option<Uuid>,
     object_id: Option<Uuid>,
 ) -> AppResult<Option<Uuid>> {
     let alive: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE")
+        sqlx::query_as("SELECT id FROM facts WHERE id = ? AND invalidated_at IS NULL FOR UPDATE")
             .bind(fact_id)
             .fetch_optional(&mut **tx)
             .await?;
@@ -1176,28 +1157,30 @@ pub async fn rehome_tx(
         return Ok(None);
     }
     let moved = Uuid::now_v7();
+    sqlx::query("SET @rewrite_at = now(6)")
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
                             valid_from, valid_from_precision, valid_to, valid_to_precision,
                             confidence, derived_by_rule, supersedes,
                             attested_from, attested_by, attested_to, end_derived,
-                            from_statement_id, implied, corrected_ends, end_after_period)
-         SELECT $1, kb_id, COALESCE($3, subject_id), predicate_id, layer, phrase,
-                COALESCE($4, object_id), object_value, valid_from, valid_from_precision, valid_to, valid_to_precision,
+                            from_statement_id, implied, corrected_ends, end_after_period,
+                            recorded_at)
+         SELECT ?, kb_id, COALESCE(?, subject_id), predicate_id, layer, phrase,
+                COALESCE(?, object_id), object_value, valid_from, valid_from_precision, valid_to, valid_to_precision,
                 confidence, derived_by_rule, id, attested_from, attested_by,
-                attested_to, end_derived, from_statement_id, implied, corrected_ends, end_after_period
-         FROM facts WHERE id = $2",
+                attested_to, end_derived, from_statement_id, implied, corrected_ends, end_after_period,
+                @rewrite_at
+         FROM facts WHERE id = ?",
     )
-    .bind(moved)
-    .bind(fact_id)
-    .bind(subject_id)
-    .bind(object_id)
+    .bind(moved).bind(subject_id).bind(object_id).bind(fact_id)
     .execute(&mut **tx)
     .await?;
     // 开着的冲突先换到新行上：旧行一作废，0051 的触发器就把它们撤下，之后重算也不会
     // 再记同一天开始的那一对——撤回完两行叠在一起，审核队列却是空的（#679 第四轮评审）
     carry_open_conflicts(tx, fact_id, moved).await?;
-    sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE facts SET invalidated_at = @rewrite_at WHERE id = ?")
         .bind(fact_id)
         .execute(&mut **tx)
         .await?;
@@ -1210,28 +1193,26 @@ pub async fn rehome_tx(
 /// 还开着的冲突从旧行换到修正行上（旧行一作废，0051 的触发器就会把它们撤下）。
 /// 修正行上已经有同一对的，留着旧的那条随作废撤下
 async fn carry_open_conflicts(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     from: Uuid,
     to: Uuid,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE fact_conflicts c SET old_fact_id = $2
-          WHERE c.status = 'open' AND c.old_fact_id = $1
+        "UPDATE fact_conflicts c SET old_fact_id = ?
+          WHERE c.status = 'open' AND c.old_fact_id = ?
             AND NOT EXISTS (SELECT 1 FROM fact_conflicts d
-                             WHERE d.old_fact_id = $2 AND d.new_fact_id = c.new_fact_id)",
+                             WHERE d.old_fact_id = ? AND d.new_fact_id = c.new_fact_id)",
     )
-    .bind(from)
-    .bind(to)
+    .bind(to).bind(from).bind(to)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "UPDATE fact_conflicts c SET new_fact_id = $2
-          WHERE c.status = 'open' AND c.new_fact_id = $1
+        "UPDATE fact_conflicts c SET new_fact_id = ?
+          WHERE c.status = 'open' AND c.new_fact_id = ?
             AND NOT EXISTS (SELECT 1 FROM fact_conflicts d
-                             WHERE d.new_fact_id = $2 AND d.old_fact_id = c.old_fact_id)",
+                             WHERE d.new_fact_id = ? AND d.old_fact_id = c.old_fact_id)",
     )
-    .bind(from)
-    .bind(to)
+    .bind(to).bind(from).bind(to)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1240,15 +1221,15 @@ async fn carry_open_conflicts(
 /// 边上的属性随修正行复制（0037）：纠正的是时间区间，边上的金额、职务照旧——
 /// 不搬的话，闭合一段任职就丢了它的职务
 async fn copy_qualifiers(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     from: Uuid,
     to: Uuid,
 ) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, value, entity_id)
-         SELECT $1, qualifier_type_id, value, entity_id
-         FROM fact_qualifiers WHERE fact_id = $2
-         ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO fact_qualifiers (fact_id, qualifier_type_id, value, entity_id)
+         SELECT ?, qualifier_type_id, value, entity_id
+         FROM fact_qualifiers WHERE fact_id = ?
+         ",
     )
     .bind(to)
     .bind(from)
@@ -1261,17 +1242,17 @@ async fn copy_qualifiers(
 /// 章节日期也一起搬（0104）：开放陈述改挂、改区间之后删掉一篇文档，见证照还在的证据
 /// 重算（`documents::reattest_tx`），新行的证据没带章节日期就退回文档自己的日期
 async fn copy_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     from: Uuid,
     to: Uuid,
 ) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
+        "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
                                     quote_start, quote_end, attested_at, attested_by)
-         SELECT $1, chunk_id, quote, proposed_predicate, document_id, doc_version,
+         SELECT ?, chunk_id, quote, proposed_predicate, document_id, doc_version,
                 quote_start, quote_end, attested_at, attested_by
-         FROM fact_evidence WHERE fact_id = $2
-         ON CONFLICT DO NOTHING",
+         FROM fact_evidence WHERE fact_id = ?
+         ",
     )
     .bind(to)
     .bind(from)
@@ -1305,13 +1286,13 @@ async fn copy_evidence(
 ///
 /// 返回修正行 id；`None` 表示这条已被并发改写或作废，本次没有动手。
 pub async fn correct_interval(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact_id: Uuid,
     validity: crate::graph::Validity<'_>,
 ) -> AppResult<Option<Uuid>> {
     // 人改区间也按谓词的时间语义归一（0031）：给一个事件填了一段，落下的仍是它的那一刻
     let predicate: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT predicate_id FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT predicate_id FROM facts WHERE id = ?")
             .bind(fact_id)
             .fetch_optional(pool)
             .await?;
@@ -1327,53 +1308,60 @@ pub async fn correct_interval(
     let mut tx = pool.begin().await?;
     let corrected = Uuid::now_v7();
     // 标记变了也算终点变了（#994）：人把显示的 2024 改成 2025，存的时刻没动，说的却是另一年
-    let inserted: Option<(Uuid,)> = sqlx::query_as(
+    // OB 没有 RETURNING（corrected 是客户端预生成的，id 不用回查），
+    // 也没有 LATERAL 与 IS DISTINCT FROM：比较内联进派生表，NULL 安全不等写成 NOT (a <=> b)
+    sqlx::query("SET @rewrite_at = now(6)")
+        .execute(&mut *tx)
+        .await?;
+    let inserted = sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
                             valid_from, valid_from_precision,
                             valid_to, valid_to_precision, confidence, supersedes,
                             attested_from, attested_by, attested_to,
-                            from_statement_id, implied, corrected_ends, end_after_period)
-         SELECT $1, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
-                $3, $4, $5, $6, confidence, id,
+                            from_statement_id, implied, corrected_ends, end_after_period,
+                            recorded_at)
+         SELECT ?, kb_id, subject_id, predicate_id, layer, phrase, object_id, object_value,
+                ?, ?, ?, ?, confidence, id,
                 attested_from, attested_by,
-                CASE WHEN $6::text = 'unknown' THEN COALESCE(attested_to, now()) END,
+                CASE WHEN ? = 'unknown' THEN COALESCE(attested_to, now(6)) END,
                 from_statement_id, implied,
                 CASE WHEN start_marked AND end_marked THEN 'both'
                      WHEN start_marked THEN 'start'
                      WHEN end_marked THEN 'end' END,
-                $7
+                ?, @rewrite_at
          FROM (SELECT f.*,
-                      c.start_changed OR COALESCE(f.corrected_ends IN ('start', 'both'), false)
-                          AS start_marked,
-                      c.end_changed OR f.end_derived
-                          OR COALESCE(f.corrected_ends IN ('end', 'both'), false)
-                          AS end_marked
-                 FROM facts f,
-                      LATERAL (SELECT f.valid_from IS DISTINCT FROM $3::timestamptz
-                                          OR f.valid_from_precision IS DISTINCT FROM $4::text
-                                          AS start_changed,
-                                      f.valid_to IS DISTINCT FROM $5::timestamptz
-                                          OR f.valid_to_precision IS DISTINCT FROM $6::text
-                                          OR f.end_after_period IS DISTINCT FROM $7::boolean
-                                          AS end_changed) c
-                WHERE f.id = $2 AND f.invalidated_at IS NULL) old
-         RETURNING id",
+                      ((NOT (f.valid_from <=> ?)
+                        OR NOT (f.valid_from_precision <=> ?))
+                       OR COALESCE(f.corrected_ends IN ('start', 'both'), false)) AS start_marked,
+                      ((NOT (f.valid_to <=> ?)
+                        OR NOT (f.valid_to_precision <=> ?)
+                        OR NOT (f.end_after_period <=> ?))
+                       OR f.end_derived
+                       OR COALESCE(f.corrected_ends IN ('end', 'both'), false)) AS end_marked
+                 FROM facts f
+                WHERE f.id = ? AND f.invalidated_at IS NULL) old",
     )
     .bind(corrected)
-    .bind(fact_id)
+    .bind(validity.from)
+    .bind(validity.from_precision)
+    .bind(validity.to)
+    .bind(validity.to_precision)
+    .bind(validity.to_precision)
+    .bind(validity.end_after_period)
     .bind(validity.from)
     .bind(validity.from_precision)
     .bind(validity.to)
     .bind(validity.to_precision)
     .bind(validity.end_after_period)
-    .fetch_optional(&mut *tx)
+    .bind(fact_id)
+    .execute(&mut *tx)
     .await?;
     // 已被并发修正过：不重复动手（与 close_superseded 同一防线）
-    if inserted.is_none() {
+    if inserted.rows_affected() == 0 {
         tx.rollback().await?;
         return Ok(None);
     }
-    sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE facts SET invalidated_at = @rewrite_at WHERE id = ?")
         .bind(fact_id)
         .execute(&mut *tx)
         .await?;
@@ -1387,7 +1375,7 @@ pub async fn correct_interval(
 /// 记一对冲突。返回这一对是不是第一次记：时间线每次重算都会再看见同一对，
 /// 已经在队列里（或人已经裁过）的不再算作新冲突
 async fn record_conflict_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     old_fact_id: Uuid,
     new_fact_id: Uuid,
@@ -1396,15 +1384,15 @@ async fn record_conflict_tx(
     // 人已经裁过「两个都留着」的，不因为两行后来被改写（换了 id）就再问一遍：
     // 顺着 supersedes 往上找两行的前身，那一对裁过就不记（#679 第三轮评审）
     let inserted = sqlx::query(
-        "INSERT INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason)
-         SELECT $1, $2, $3, $4, $5
+        "INSERT IGNORE INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason)
+         SELECT ?, ?, ?, ?, ?
          WHERE NOT EXISTS (
              WITH RECURSIVE a(id) AS (
-                     SELECT $3::uuid
+                     SELECT ?
                      UNION SELECT f.supersedes FROM facts f JOIN a ON f.id = a.id
                       WHERE f.supersedes IS NOT NULL),
                  b(id) AS (
-                     SELECT $4::uuid
+                     SELECT ?
                      UNION SELECT f.supersedes FROM facts f JOIN b ON f.id = b.id
                       WHERE f.supersedes IS NOT NULL)
              SELECT 1 FROM fact_conflicts c
@@ -1414,14 +1402,10 @@ async fn record_conflict_tx(
            -- 同一对反过来记过的也算记过：重算按时间线顺序看，谁是「旧」谁是「新」
            -- 随到达顺序变，不去重的话一次全量重算会翻出一堆方向相反的重复
            AND NOT EXISTS (SELECT 1 FROM fact_conflicts r
-                            WHERE r.old_fact_id = $4 AND r.new_fact_id = $3 AND r.status = 'open')
-         ON CONFLICT (old_fact_id, new_fact_id) DO NOTHING",
+                            WHERE r.old_fact_id = ? AND r.new_fact_id = ? AND r.status = 'open')
+         ",
     )
-    .bind(Uuid::now_v7())
-    .bind(kb_id)
-    .bind(old_fact_id)
-    .bind(new_fact_id)
-    .bind(reason)
+    .bind(Uuid::now_v7()).bind(kb_id).bind((old_fact_id).clone()).bind((new_fact_id).clone()).bind(reason).bind((old_fact_id).clone()).bind((new_fact_id).clone()).bind((new_fact_id).clone()).bind((old_fact_id).clone())
     .execute(&mut **tx)
     .await?;
     Ok(inserted.rows_affected() > 0)
@@ -1431,13 +1415,13 @@ async fn record_conflict_tx(
 /// 惰性清理：任一方已被作废（被驳回/被别的闭合改写）的冲突已无意义，
 /// 自动出队标 stale——防止在僵尸冲突上误裁（如把 Eve 闭合在已驳回的 Ivan 上）。
 pub async fn list_conflicts(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ConflictView>> {
     // **这里从前有一条 UPDATE。**读之前先把「有一边已经作废」的冲突改成
-    // resolved / stale / now()——清理是对的，位置是错的：`resolved_at` 于是记的是
+    // resolved / stale / now(6)——清理是对的，位置是错的：`resolved_at` 于是记的是
     // 有人打开这一页的时刻，而没人打开的库里陈冲突永远开着。退场现在钉在作废
     // 发生的地方（0051 的触发器），这里只读
     let rows: Vec<ConflictView> = sqlx::query_as(
@@ -1455,13 +1439,11 @@ pub async fn list_conflicts(
          JOIN relation_types r ON r.id = fo.predicate_id
          LEFT JOIN entities oo ON oo.id = fo.object_id
          LEFT JOIN entities no_ ON no_.id = fn_.object_id
-         WHERE c.kb_id = $1 AND c.status = 'open'
+         WHERE c.kb_id = ? AND c.status = 'open'
          ORDER BY c.created_at DESC, c.id DESC
-         LIMIT $2 OFFSET $3",
+         LIMIT ? OFFSET ?",
     )
-    .bind(kb_id)
-    .bind(limit)
-    .bind(offset)
+    .bind(kb_id).bind(limit).bind(offset)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -1516,7 +1498,7 @@ pub struct OpenValue {
 const EXAMPLE_HOLDERS: usize = 3;
 
 pub async fn uniqueness_candidates(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
 ) -> AppResult<Vec<UniquenessCandidate>> {
     #[derive(sqlx::FromRow)]
@@ -1540,10 +1522,10 @@ pub async fn uniqueness_candidates(
     let subject_side: Vec<Row> = sqlx::query_as(
         "WITH open AS (
              SELECT f.id, f.predicate_id, f.subject_id AS holder, f.object_id, f.object_value,
-                    COALESCE(f.object_id::text, f.object_value::text) AS value_key,
+                    COALESCE(CAST(f.object_id AS CHAR), CAST(f.object_value AS CHAR)) AS value_key,
                     f.valid_from, f.valid_from_grade, f.confidence, f.recorded_at
              FROM facts f JOIN relation_types r ON r.id = f.predicate_id
-             WHERE f.kb_id = $1 AND f.invalidated_at IS NULL
+             WHERE f.kb_id = ? AND f.invalidated_at IS NULL
                AND f.valid_to IS NULL AND f.valid_to_precision IS NULL
                AND r.temporal = 'state'
                -- 名字不算：一个实体有两个名字是常态，不是「这个属性该唯一」的证据（0041）
@@ -1562,7 +1544,7 @@ pub async fn uniqueness_candidates(
          JOIN relation_types r ON r.id = o.predicate_id
          JOIN entities h ON h.id = o.holder
          LEFT JOIN entities e ON e.id = o.object_id
-         ORDER BY r.key, h.canonical_name, o.valid_from ASC NULLS LAST, o.recorded_at ASC",
+         ORDER BY r.key, h.canonical_name, (o.valid_from IS NULL), o.valid_from ASC, o.recorded_at ASC",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -1572,7 +1554,7 @@ pub async fn uniqueness_candidates(
              SELECT f.id, f.predicate_id, f.object_id AS holder, f.subject_id,
                     f.valid_from, f.valid_from_grade, f.confidence, f.recorded_at
              FROM facts f JOIN relation_types r ON r.id = f.predicate_id
-             WHERE f.kb_id = $1 AND f.invalidated_at IS NULL
+             WHERE f.kb_id = ? AND f.invalidated_at IS NULL
                AND f.valid_to IS NULL AND f.valid_to_precision IS NULL
                AND r.temporal = 'state' AND r.kind = 'relation'
                AND f.object_id IS NOT NULL
@@ -1583,13 +1565,13 @@ pub async fn uniqueness_candidates(
          )
          SELECT o.id, o.predicate_id, r.key, r.label, r.kind, r.inverse_functional AS declared,
                 h.canonical_name AS holder_name, e.canonical_name AS other_name,
-                NULL::jsonb AS object_value, o.valid_from, o.valid_from_grade, o.confidence
+                CAST(NULL AS JSON) AS object_value, o.valid_from, o.valid_from_grade, o.confidence
          FROM open o
          JOIN crowded c ON c.predicate_id = o.predicate_id AND c.holder = o.holder
          JOIN relation_types r ON r.id = o.predicate_id
          JOIN entities h ON h.id = o.holder
          JOIN entities e ON e.id = o.subject_id
-         ORDER BY r.key, h.canonical_name, o.valid_from ASC NULLS LAST, o.recorded_at ASC",
+         ORDER BY r.key, h.canonical_name, (o.valid_from IS NULL), o.valid_from ASC, o.recorded_at ASC",
     )
     .bind(kb_id)
     .fetch_all(pool)

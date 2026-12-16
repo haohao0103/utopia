@@ -14,7 +14,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -26,7 +26,7 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, user, person_type) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -51,17 +51,17 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     // 张伟 c 上的事实：5 月记下（晚于合并）
     let f_c_new = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'as-of-peers-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'as-of-peers-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'as-of-peers-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'as-of-peers-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'as-of-peers-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'as-of-peers-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -69,7 +69,7 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Peers Tester', 'x')",
+         VALUES (?, ?, ?, 'Peers Tester', 'x')",
     )
     .bind(user)
     .bind(org)
@@ -77,7 +77,7 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
     )
     .bind(person_type)
     .bind(kb)
@@ -89,8 +89,8 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
         (zhang_wei_c, "Zhang Wei"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at, attrs)
+             VALUES (?, ?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -105,8 +105,8 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
         (other_entity, "Other Co"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, canonical_name, created_at, attrs)
+             VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -116,7 +116,7 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'works_at', 'works at')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'works_at', 'works at')",
     )
     .bind(works_at)
     .bind(kb)
@@ -130,7 +130,7 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                confidence, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, 0.9, $6)",
+             VALUES (?, ?, ?, ?, ?, 0.9, ?)",
         )
         .bind(fid)
         .bind(kb)
@@ -142,16 +142,15 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
         .await?;
     }
     // 张伟 a 上 1 月记下那条事实在 3 月作废（之后被合并覆盖之前先收掉）
-    sqlx::query("UPDATE facts SET invalidated_at = $2 WHERE id = $1 AND invalidated_at IS NULL")
-        .bind(f_a_old)
-        .bind(t("2026-03-10T00:00:00Z"))
+    sqlx::query("UPDATE facts SET invalidated_at = ? WHERE id = ? AND invalidated_at IS NULL")
+        .bind(t("2026-03-10T00:00:00Z")).bind(f_a_old)
         .execute(&pool)
         .await?;
     // 3 月合并 a → b（直接写 merged_into；本来这一步由 resolution::merge_entities
     // 内部做，但这里是测同名列的可见性，没必要把整条合并路径走一遍）
     sqlx::query(
-        "INSERT INTO entity_merges (id, kb_id, source_id, target_id, merged_by, reason, created_at)
-         VALUES ($1, $2, $3, $4, $5, 'duplicate person', $6)",
+        "INSERT INTO entity_merges (id, kb_id, source_id, target_id, merged_by, reason, created_at, moved_subject_facts, moved_object_facts, invalidated_facts, temporal_corrections, copied_evidence_facts, copied_evidence_chunks)
+         VALUES (?, ?, ?, ?, ?, 'duplicate person', ?, CAST('[]' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON))",
     )
     .bind(merge_id)
     .bind(kb)
@@ -161,9 +160,8 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     .bind(t("2026-03-15T00:00:00Z"))
     .execute(&pool)
     .await?;
-    sqlx::query("UPDATE entities SET merged_into = $2 WHERE id = $1")
-        .bind(zhang_wei_a)
-        .bind(zhang_wei_b)
+    sqlx::query("UPDATE entities SET merged_into = ? WHERE id = ?")
+        .bind(zhang_wei_b).bind(zhang_wei_a)
         .execute(&pool)
         .await?;
 
@@ -210,15 +208,15 @@ async fn same_name_peers_respects_as_of() -> anyhow::Result<()> {
     );
 
     // 拆夹具：合并记录的 merged_by 指着 user，先删它和 user，再删 organization（级联到库）
-    sqlx::query("DELETE FROM entity_merges WHERE id = $1")
+    sqlx::query("DELETE FROM entity_merges WHERE id = ?")
         .bind(merge_id)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -233,7 +231,7 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, person, works_at) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -247,17 +245,17 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'as-of-peers-merge')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'as-of-peers-merge')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'as-of-peers-merge')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'as-of-peers-merge')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'as-of-peers-merge')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'as-of-peers-merge')",
     )
     .bind(kb)
     .bind(ws)
@@ -265,14 +263,14 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
     .await?;
     let run = async {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
         )
         .bind(person)
         .bind(kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'works_at', 'works at')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'works_at', 'works at')",
         )
         .bind(works_at)
         .bind(kb)
@@ -285,8 +283,8 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
             (other, "Other Co", false),
         ] {
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at)
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at, attrs)
+                 VALUES (?, ?, ?, ?, ?, CAST('{}' AS JSON))",
             )
             .bind(id)
             .bind(kb)
@@ -299,7 +297,7 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
         for (subject, object) in [(a, acme), (b, other)] {
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence, recorded_at)
-                 VALUES ($1, $2, $3, $4, $5, 0.9, $6)",
+                 VALUES (?, ?, ?, ?, ?, 0.9, ?)",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -311,9 +309,8 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
             .await?;
         }
         utopia_store::resolution::merge_entities(&pool, kb, a, b, None, "test").await?;
-        sqlx::query("UPDATE entity_merges SET created_at = $2 WHERE source_id = $1")
-            .bind(a)
-            .bind(t("2026-04-01T00:00:00Z"))
+        sqlx::query("UPDATE entity_merges SET created_at = ? WHERE source_id = ?")
+            .bind(t("2026-04-01T00:00:00Z")).bind(a)
             .execute(&pool)
             .await?;
 
@@ -329,11 +326,11 @@ async fn a_merged_peer_keeps_its_degree_before_the_merge() -> anyhow::Result<()>
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

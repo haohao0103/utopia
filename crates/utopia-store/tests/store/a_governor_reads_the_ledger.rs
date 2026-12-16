@@ -15,7 +15,7 @@
 //! 台账只增不删，种下的几行留在库里（kb 已删，kb_id 悬空，本就允许）。
 
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::governance::{self, Gate, NewDecision};
 use uuid::Uuid;
 
@@ -35,31 +35,31 @@ struct Seed {
     zw23: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Seed> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, company) = (Uuid::now_v7(), Uuid::now_v7());
     let user = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'governor-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'governor-test')")
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Governor Tester', 'x')",
+         VALUES (?, ?, ?, 'Governor Tester', 'x')",
     )
     .bind(user)
     .bind(org)
     .bind(format!("governor-{}@test.local", user.simple()))
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'governor-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'governor-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name, governance)
-         VALUES ($1, $2, 'governor-test', TRUE)",
+         VALUES (?, ?, 'governor-test', TRUE)",
     )
     .bind(kb)
     .bind(ws)
@@ -69,7 +69,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         (person, "person", "Person"),
         (company, "org", "Organization"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -83,7 +83,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         let pool = pool.clone();
         async move {
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(kb)
@@ -116,7 +116,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
             sqlx::query(
                 "INSERT INTO resolution_reviews
                     (id, kb_id, left_id, right_id, score, reason, stage, created_at)
-                 VALUES ($1, $2, $3, $4, 1.0, 'namesake', 'human', $5)",
+                 VALUES (?, ?, ?, ?, 1.0, 'namesake', 'human', ?)",
             )
             .bind(id)
             .bind(kb)
@@ -141,7 +141,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         async move {
             sqlx::query(
                 "INSERT INTO audit_events (id, kb_id, actor_id, action, target_kind, detail)
-                 VALUES ($1, $2, $3, $4, 'review', $5)",
+                 VALUES (?, ?, ?, ?, 'review', ?)",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -175,7 +175,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         sqlx::query(
             "INSERT INTO resolution_reviews
                 (id, kb_id, left_id, right_id, score, stage, status, decided_at, decided_by)
-             VALUES ($1, $2, $3, $4, 1.0, 'human', $5, now(), $6)",
+             VALUES (?, ?, ?, ?, 1.0, 'human', ?, now(6), ?)",
         )
         .bind(Uuid::now_v7())
         .bind(kb)
@@ -199,19 +199,19 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     })
 }
 
-async fn teardown(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, s: &Seed) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(s.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(s.org)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
+async fn run(pool: &MySqlPool, s: &Seed) -> anyhow::Result<()> {
     // 先进先出
     let q = governance::queue(pool, s.kb, 10).await?;
     let ids: Vec<Uuid> = q.iter().map(|i| i.id).collect();
@@ -486,7 +486,7 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     // 合并历史里撤回 agent 的合并，那一行也记成 reverted
     let (a, b) = (alike_id(pool, s.kb).await?, {
         let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = 'Someone' LIMIT 1",
+            "SELECT id FROM entities WHERE kb_id = ? AND canonical_name = 'Someone' LIMIT 1",
         )
         .bind(s.kb)
         .fetch_one(pool)
@@ -536,14 +536,14 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     );
     assert!(governance::trip(pool, s.kb).await?, "开着：关了");
     assert!(!governance::trip(pool, s.kb).await?, "已经关了：不再算跳闸");
-    sqlx::query("UPDATE knowledge_bases SET governance = TRUE WHERE id = $1")
+    sqlx::query("UPDATE knowledge_bases SET governance = 1 WHERE id = ?")
         .bind(s.kb)
         .execute(pool)
         .await?;
 
     // agent 正在裁的一簇锁住（0025 第五刀）：任务在跑 + 标着 adjudicating + 开关开着，
     // 三样齐了人才裁不了；任务一停，标记只是标记
-    sqlx::query("INSERT INTO jobs (kind, payload, status) VALUES ('govern', $1, 'running')")
+    sqlx::query("INSERT INTO jobs (kind, payload, status) VALUES ('govern', ?, 'running')")
         .bind(serde_json::json!({ "kb_id": s.kb }))
         .execute(pool)
         .await?;
@@ -559,7 +559,7 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     );
     assert_eq!(governance::release_locks(pool, s.kb).await?, 1);
     assert!(!governance::locked_by_agent(pool, s.kb, mercury.id).await?);
-    sqlx::query("DELETE FROM jobs WHERE kind = 'govern' AND payload->>'kb_id' = $1")
+    sqlx::query("DELETE FROM jobs WHERE kind = 'govern' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(s.kb.to_string())
         .execute(pool)
         .await?;
@@ -572,7 +572,7 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
 
     // 定时扫描：开关开着且有没看过的对 → 在；关了 → 不在
     assert!(governance::due(pool).await?.contains(&s.kb));
-    sqlx::query("UPDATE knowledge_bases SET governance = FALSE WHERE id = $1")
+    sqlx::query("UPDATE knowledge_bases SET governance = 0 WHERE id = ?")
         .bind(s.kb)
         .execute(pool)
         .await?;
@@ -581,9 +581,9 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
 }
 
 /// 随便一个张伟的 id：原文工具要一个实体
-async fn alike_id(pool: &PgPool, kb: Uuid) -> anyhow::Result<Uuid> {
+async fn alike_id(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Uuid> {
     let id: Uuid = sqlx::query_scalar(
-        "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = 'Zhang Wei' LIMIT 1",
+        "SELECT id FROM entities WHERE kb_id = ? AND canonical_name = 'Zhang Wei' LIMIT 1",
     )
     .bind(kb)
     .fetch_one(pool)
@@ -596,7 +596,7 @@ async fn a_governor_reads_the_ledger() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let s = seed(&pool).await?;
     let outcome = run(&pool, &s).await;
     teardown(&pool, &s).await?;

@@ -17,7 +17,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, Validity};
 use uuid::Uuid;
 
@@ -51,10 +51,10 @@ fn side(v: &Validity<'_>) -> Value {
 }
 
 /// 一行活着的那一版的标记
-async fn ends(pool: &PgPool, kb: Uuid, subject: Uuid) -> anyhow::Result<Option<String>> {
+async fn ends(pool: &MySqlPool, kb: Uuid, subject: Uuid) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT corrected_ends FROM facts
-          WHERE kb_id = $1 AND subject_id = $2 AND invalidated_at IS NULL",
+          WHERE kb_id = ? AND subject_id = ? AND invalidated_at IS NULL",
     )
     .bind(kb)
     .bind(subject)
@@ -67,7 +67,7 @@ async fn a_row_corrected_before_the_column_gets_its_ends_back() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let ids: Vec<Uuid> = (0..11).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, user, person, project, leads) =
         (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
@@ -82,21 +82,21 @@ async fn a_row_corrected_before_the_column_gets_its_ends_back() -> anyhow::Resul
     let aurora = Uuid::now_v7();
     // Only locally generated UUIDs are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations (id, name) VALUES ('{org}', 'corrected-ends');
-         INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'corrected-ends');
-         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', 'corrected-ends');
+        "INSERT INTO organizations (id, name) VALUES (UUID_TO_BIN('{org}'), 'corrected-ends');
+         INSERT INTO workspaces (id, org_id, name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'), 'corrected-ends');
+         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'), 'corrected-ends');
          INSERT INTO users (id, org_id, email, display_name, password_hash)
-              VALUES ('{user}', '{org}', '{user}@ends.test', 'editor', 'unused');
-         INSERT INTO entity_types (id, kb_id, key, label, color, shape) VALUES
-             ('{person}', '{kb}', 'person', 'person', '#7fd0ff', 'circle'),
-             ('{project}', '{kb}', 'project', 'project', '#7fd0ff', 'circle');
-         INSERT INTO relation_types (id, kb_id, key, label, temporal)
-              VALUES ('{leads}', '{kb}', 'leads', 'leads', 'state');
+              VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'), '{user}@ends.test', 'editor', 'unused');
+         INSERT INTO entity_types (id, kb_id, `key`, label, color, shape) VALUES
+             (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'), 'person', 'person', '#7fd0ff', 'circle'),
+             (UUID_TO_BIN('{project}'),UUID_TO_BIN('{kb}'), 'project', 'project', '#7fd0ff', 'circle');
+         INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+              VALUES (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'), 'leads', 'leads', 'state');
          INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-             ('{aurora}', '{kb}', '{project}', 'Aurora'),
-             ('{zhang}', '{kb}', '{person}', 'Zhang San'), ('{li}', '{kb}', '{person}', 'Li Si'),
-             ('{wang}', '{kb}', '{person}', 'Wang Wu'), ('{zhao}', '{kb}', '{person}', 'Zhao Liu'),
-             ('{qian}', '{kb}', '{person}', 'Qian Qi'), ('{sun}', '{kb}', '{person}', 'Sun Ba');",
+             (UUID_TO_BIN('{aurora}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'), 'Aurora'),
+             (UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Zhang San'), (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Li Si'),
+             (UUID_TO_BIN('{wang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Wang Wu'), (UUID_TO_BIN('{zhao}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Zhao Liu'),
+             (UUID_TO_BIN('{qian}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Qian Qi'), (UUID_TO_BIN('{sun}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Sun Ba');",
         zhang = people[0],
         li = people[1],
         wang = people[2],
@@ -168,7 +168,7 @@ async fn a_row_corrected_before_the_column_gets_its_ends_back() -> anyhow::Resul
 
         // 时间线推出来的终点（这里直接标上），人只改起点、终点照抄
         let s = row(sun, first).await?;
-        sqlx::query("UPDATE facts SET end_derived = TRUE WHERE id = $1")
+        sqlx::query("UPDATE facts SET end_derived = 1 WHERE id = ?")
             .bind(s)
             .execute(&pool)
             .await?;
@@ -197,14 +197,14 @@ async fn a_row_corrected_before_the_column_gets_its_ends_back() -> anyhow::Resul
 
         // 这一列出现之前的样子：没有标记。王五那一行已经有一个（与审计说的不一样）的标记，
         // 回填不动它
-        sqlx::query("UPDATE facts SET corrected_ends = NULL WHERE kb_id = $1 AND subject_id <> $2")
+        sqlx::query("UPDATE facts SET corrected_ends = NULL WHERE kb_id = ? AND subject_id <> ?")
             .bind(kb)
             .bind(wang)
             .execute(&pool)
             .await?;
         sqlx::query(
             "UPDATE facts SET corrected_ends = 'both'
-              WHERE kb_id = $1 AND subject_id = $2 AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND subject_id = ? AND invalidated_at IS NULL",
         )
         .bind(kb)
         .bind(wang)
@@ -240,7 +240,7 @@ async fn a_row_corrected_before_the_column_gets_its_ends_back() -> anyhow::Resul
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -13,7 +13,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ struct Fixture {
     initech: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -45,49 +45,48 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'contradiction-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'contradiction-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'contradiction-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'contradiction-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@contradiction.test', 'c', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@contradiction.test'), 'c', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name, materialize_inferences)
-         VALUES ($1, $2, 'contradiction-test', TRUE)",
+         VALUES (?, ?, 'contradiction-test', TRUE)",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, functional)
-         VALUES ($1, $2, 'works_at', 'works at', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, functional)
+         VALUES (?, ?, 'works_at', 'works at', TRUE)",
     )
     .bind(works_at)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, sub_property_of)
-         VALUES ($1, $2, 'ceo_of', 'CEO of', $3)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, sub_property_of)
+         VALUES (?, ?, 'ceo_of', 'CEO of', ?)",
     )
     .bind(ceo_of)
     .bind(kb)
@@ -101,7 +100,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (initech, "Initech"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -124,7 +123,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 async fn asserted(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     predicate: Uuid,
@@ -135,23 +134,18 @@ async fn asserted(
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence,
                             valid_from, valid_from_precision)
-         VALUES ($1, $2, $3, $4, $5, 0.9, $6::timestamptz, CASE WHEN $6 IS NULL THEN NULL ELSE 'day' END)",
+         VALUES (?, ?, ?, ?, ?, 0.9, CAST(? AS DATETIME), CASE WHEN ? IS NULL THEN NULL ELSE 'day' END)",
     )
-    .bind(id)
-    .bind(f.kb)
-    .bind(subject)
-    .bind(predicate)
-    .bind(object)
-    .bind(from)
+    .bind(id).bind(f.kb).bind(subject).bind(predicate).bind(object).bind((from).clone()).bind((from).clone())
     .execute(pool)
     .await?;
     Ok(id)
 }
 
-async fn live_derived(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+async fn live_derived(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
     Ok(sqlx::query_as(
         "SELECT subject_id, object_id FROM derived_facts
-          WHERE kb_id = $1 AND invalidated_at IS NULL ORDER BY subject_id, object_id",
+          WHERE kb_id = ? AND invalidated_at IS NULL ORDER BY subject_id, object_id",
     )
     .bind(f.kb)
     .fetch_all(pool)
@@ -159,12 +153,12 @@ async fn live_derived(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<(Uuid, U
 }
 
 async fn open_contradictions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
 ) -> anyhow::Result<Vec<(Uuid, Uuid, serde_json::Value)>> {
     Ok(sqlx::query_as(
         "SELECT id, left_fact, detail FROM axiom_violations
-          WHERE kb_id = $1 AND kind = 'derived_contradiction' AND status = 'open'",
+          WHERE kb_id = ? AND kind = 'derived_contradiction' AND status = 'open'",
     )
     .bind(f.kb)
     .fetch_all(pool)
@@ -176,7 +170,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -209,7 +203,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         assert_eq!(detail["via_label"], "CEO of");
         assert_eq!(detail["premises"][0], serde_json::json!(ceo));
         let (right,): (Uuid,) =
-            sqlx::query_as("SELECT right_fact FROM axiom_violations WHERE id = $1")
+            sqlx::query_as("SELECT right_fact FROM axiom_violations WHERE id = ?")
                 .bind(vid)
                 .fetch_one(&pool)
                 .await?;
@@ -275,8 +269,8 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
 
         // 2. 修了就落：给旧断言一个结束日期，区间不再重叠
         sqlx::query(
-            "UPDATE facts SET valid_to = '2023-06-30'::timestamptz, valid_to_precision = 'day'
-              WHERE id = $1",
+            "UPDATE facts SET valid_to = CAST('2023-06-30' AS DATETIME), valid_to_precision = 'day'
+              WHERE id = ?",
         )
         .bind(old)
         .execute(&pool)
@@ -295,7 +289,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         );
 
         // 3. 认可就落：把结束日期拿掉，矛盾回来；人说两边都对，派生照常落地
-        sqlx::query("UPDATE facts SET valid_to = NULL, valid_to_precision = NULL WHERE id = $1")
+        sqlx::query("UPDATE facts SET valid_to = NULL, valid_to_precision = NULL WHERE id = ?")
             .bind(old)
             .execute(&pool)
             .await?;
@@ -319,8 +313,8 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         // 4. 派生之间互撞：先把旧断言闭合掉，让断言不再参与；再来一个 ceo_of Initech，
         //    两条 works_at 由同一条规则推出、互斥——按规则对报一次，两条都不落
         sqlx::query(
-            "UPDATE facts SET valid_to = '2023-06-30'::timestamptz, valid_to_precision = 'day'
-              WHERE id = $1",
+            "UPDATE facts SET valid_to = CAST('2023-06-30' AS DATETIME), valid_to_precision = 'day'
+              WHERE id = ?",
         )
         .bind(old)
         .execute(&pool)
@@ -336,7 +330,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         assert_eq!(r.rules_disagree, 1);
         let defects: Vec<(Uuid, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
             "SELECT subject, other, detail FROM ontology_defects
-              WHERE kb_id = $1 AND kind = 'rules_disagree' AND status = 'open'",
+              WHERE kb_id = ? AND kind = 'rules_disagree' AND status = 'open'",
         )
         .bind(f.kb)
         .fetch_all(&pool)
@@ -357,14 +351,14 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         assert_eq!(card.other_label.as_deref(), Some("CEO of"));
 
         // 撤掉第二个 ceo：规则对的那一行清掉，第一条派生重新落地
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(ceo2)
             .execute(&pool)
             .await?;
         reasoning::run(&pool, f.kb).await?;
         let (n,): (i64,) = sqlx::query_as(
             "SELECT count(*) FROM ontology_defects
-              WHERE kb_id = $1 AND kind = 'rules_disagree' AND status = 'open'",
+              WHERE kb_id = ? AND kind = 'rules_disagree' AND status = 'open'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -377,7 +371,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

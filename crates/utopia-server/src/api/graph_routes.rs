@@ -404,7 +404,7 @@ pub async fn update_fact_time(
                 f.end_after_period, COALESCE(r.temporal = 'state', false) AS declared_state
          FROM facts f
          LEFT JOIN relation_types r ON r.id = f.predicate_id
-         WHERE f.id = $1 AND f.kb_id = $2 AND f.invalidated_at IS NULL
+         WHERE f.id = ? AND f.kb_id = ? AND f.invalidated_at IS NULL
            AND f.derived_by_rule IS NULL",
     )
     .bind(fact_id)

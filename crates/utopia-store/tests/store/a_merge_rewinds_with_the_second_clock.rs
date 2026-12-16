@@ -10,7 +10,7 @@
 //!   当前行里看不见这件事，只能从数组里读出来
 //! - **现在**：一切照旧，且不能因为加了映射就变慢或变样
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -31,7 +31,7 @@ struct Fixture {
     fact_c: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, company) = (Uuid::now_v7(), Uuid::now_v7());
     let works_for = Uuid::now_v7();
@@ -39,17 +39,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (zhang_a, zhang_b, zhang_c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (fact_a, fact_b, fact_c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'merge-rewind-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'merge-rewind-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'merge-rewind-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'merge-rewind-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'merge-rewind-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'merge-rewind-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -59,7 +59,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (person, "person", "Person"),
         (company, "company", "Company"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -68,7 +68,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'works_for', 'works for')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'works_for', 'works for')",
     )
     .bind(works_for)
     .bind(kb)
@@ -84,7 +84,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -102,7 +102,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence,
                                 recorded_at)
-             VALUES ($1, $2, $3, $4, $5, 0.9, $6)",
+             VALUES (?, ?, ?, ?, ?, 0.9, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -144,24 +144,22 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-/// 合并的时刻由 `now()` 落库，测试要的是确定的日期。
+/// 合并的时刻由 `now(6)` 落库，测试要的是确定的日期。
 async fn backdate(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source: Uuid,
     created: &str,
     reverted: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE entity_merges SET created_at = $2, reverted_at = $3 WHERE source_id = $1")
-        .bind(source)
-        .bind(t(created))
-        .bind(reverted.map(t))
+    sqlx::query("UPDATE entity_merges SET created_at = ?, reverted_at = ? WHERE source_id = ?")
+        .bind(t(created)).bind(reverted.map(t)).bind(source)
         .execute(pool)
         .await?;
     Ok(())
 }
 
 async fn facts_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     entity: Uuid,
     as_of: Option<&str>,
@@ -183,7 +181,7 @@ async fn a_merged_entity_comes_back_before_the_merge() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let nodes = |as_of: Option<&'static str>| {
@@ -244,11 +242,11 @@ async fn a_merged_entity_comes_back_before_the_merge() -> anyhow::Result<()> {
     assert!(ids.is_empty(), "一月这些实体还不存在");
     assert_eq!(total, 0);
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

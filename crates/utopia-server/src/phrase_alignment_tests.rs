@@ -55,8 +55,9 @@ async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> axum::respons
         .into_response()
 }
 
-/// 脚本化的嵌入端点：每段文字一个由字节算出的四维向量。只要求确定、条数对得上——
-/// 这里测的是「向量有没有」，不是近不近
+/// 脚本化的嵌入端点：每段文字一个由字节算出的向量（头部四维算出来，其余补零到
+/// VECTOR_DIMS，OB 向量列维度写死）。只要求确定、条数对得上——这里测的是「向量有没有」，
+/// 不是近不近
 async fn embed(State(m): State<Model>, Json(body): Json<Value>) -> axum::response::Response {
     m.embeds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if m.embeds_broke.load(std::sync::atomic::Ordering::SeqCst) {
@@ -69,7 +70,7 @@ async fn embed(State(m): State<Model>, Json(body): Json<Value>) -> axum::respons
         .iter()
         .map(|t| {
             let bytes = t.as_str().unwrap_or("").as_bytes();
-            let v: Vec<f32> = (0..4)
+            let head: Vec<f32> = (0..4)
                 .map(|i| {
                     bytes
                         .iter()
@@ -80,14 +81,14 @@ async fn embed(State(m): State<Model>, Json(body): Json<Value>) -> axum::respons
                         / 255.0
                 })
                 .collect();
-            json!({ "embedding": v })
+            json!({ "embedding": utopia_store::test_db::padded_vec(&head) })
         })
         .collect();
     Json(json!({ "data": data })).into_response()
 }
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     ws: Uuid,
@@ -109,8 +110,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, legal_entity, organization, place, acme, london, based_in, statement) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -124,23 +125,23 @@ impl Fx {
             Uuid::now_v7(),
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','phrase-lifecycle');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','phrase-lifecycle');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','phrase-lifecycle');
-             INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-                 ('{legal_entity}','{kb}','legal_entity','Legal entity','#000','circle'),
-                 ('{organization}','{kb}','organization','Organization','#000','circle'),
-                 ('{place}','{kb}','place','Place','#000','circle');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'phrase-lifecycle');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'phrase-lifecycle');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'phrase-lifecycle');
+             INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+                 (UUID_TO_BIN('{legal_entity}'),UUID_TO_BIN('{kb}'),'legal_entity','Legal entity','#000','circle'),
+                 (UUID_TO_BIN('{organization}'),UUID_TO_BIN('{kb}'),'organization','Organization','#000','circle'),
+                 (UUID_TO_BIN('{place}'),UUID_TO_BIN('{kb}'),'place','Place','#000','circle');
              INSERT INTO entity_type_parents(child_id,parent_id,is_primary) VALUES
-                 ('{organization}','{legal_entity}',true);
-             INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description) VALUES
-                 ('{based_in}','{kb}','based_in','based in','relation','state','where an entity is based');
-             INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES ('{based_in}','{legal_entity}');
-             INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES ('{based_in}','{place}');
+                 (UUID_TO_BIN('{organization}'),UUID_TO_BIN('{legal_entity}'),true);
+             INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description) VALUES
+                 (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{kb}'),'based_in','based in','relation','state','where an entity is based');
+             INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{legal_entity}'));
+             INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{place}'));
              INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES
-                 ('{acme}','{kb}','Acme','{organization}'), ('{london}','{kb}','London','{place}');
+                 (UUID_TO_BIN('{acme}'),UUID_TO_BIN('{kb}'),'Acme',UUID_TO_BIN('{organization}')), (UUID_TO_BIN('{london}'),UUID_TO_BIN('{kb}'),'London',UUID_TO_BIN('{place}'));
              INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES
-                 ('{statement}','{kb}','{acme}','{london}','open','based in');"
+                 (UUID_TO_BIN('{statement}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{london}'),'open','based in');"
         ))
         .execute(&pool)
         .await?;
@@ -227,14 +228,14 @@ impl Fx {
     async fn editor(&self) -> anyhow::Result<utopia_core::models::User> {
         let id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'x','Editor')",
+            "INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'x','Editor')",
         )
         .bind(id)
         .bind(self.org)
         .bind(format!("editor-{id}@example.test"))
         .execute(&self.pool)
         .await?;
-        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES($1,$2,'editor')")
+        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES(?,?,'editor')")
             .bind(self.kb)
             .bind(id)
             .execute(&self.pool)
@@ -252,7 +253,7 @@ impl Fx {
     /// 这个库排着的任务，按先后
     async fn queued(&self) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT kind FROM jobs WHERE status='queued' AND payload->>'kb_id'=$1 ORDER BY run_at, id",
+            "SELECT kind FROM jobs WHERE status='queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? ORDER BY run_at, id",
         )
         .bind(self.kb.to_string())
         .fetch_all(&self.pool)
@@ -261,7 +262,7 @@ impl Fx {
     /// 一条关系/属性有没有向量，以及嵌的是哪段字
     async fn vector_of(&self, id: Uuid) -> anyhow::Result<(bool, Option<String>)> {
         Ok(sqlx::query_as(
-            "SELECT embedding IS NOT NULL, embedded_text FROM relation_types WHERE id=$1",
+            "SELECT embedding IS NOT NULL, embedded_text FROM relation_types WHERE id=?",
         )
         .bind(id)
         .fetch_one(&self.pool)
@@ -289,7 +290,7 @@ impl Fx {
     }
     /// 这条签名落库时记的原因（`votes.reason`）：结构性结果不问模型，原因写在票里
     async fn reason(&self) -> anyhow::Result<Option<String>> {
-        Ok(sqlx::query_scalar("SELECT votes->>'reason' FROM phrase_bindings WHERE kb_id=$1 ORDER BY decided_at DESC LIMIT 1")
+        Ok(sqlx::query_scalar("SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(votes, '$.reason')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM phrase_bindings WHERE kb_id=? ORDER BY decided_at DESC LIMIT 1")
             .bind(self.kb)
             .fetch_one(&self.pool)
             .await?)
@@ -300,7 +301,7 @@ impl Fx {
     /// 这一轮结束后有没有再排一次对齐：收敛的判据
     async fn requeued(&self) -> anyhow::Result<bool> {
         let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND status='queued' AND payload->>'kb_id'=$1",
+            "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND status='queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(self.kb.to_string())
         .fetch_one(&self.pool)
@@ -308,7 +309,7 @@ impl Fx {
         Ok(n > 0)
     }
     async fn clear_jobs(&self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
@@ -317,7 +318,7 @@ impl Fx {
     async fn cleanup(self) -> anyhow::Result<()> {
         self.server.abort();
         self.clear_jobs().await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -359,16 +360,20 @@ async fn agreeing_votes_cannot_bind_a_direction_outside_the_declared_ends() -> a
         let run = async {
             let invalid = match shape {
                 "reverse-only" => {
-                    sqlx::query("UPDATE facts SET subject_id=object_id,object_id=subject_id WHERE kb_id=$1 AND layer='open'")
+                    // MySQL/OB 的单表 UPDATE 赋值从左到右求值，后一格读到的是已改过的前一格，
+                    // `SET a=b, b=a` 会把两列都写成旧的 b，交换不了。自连接读旧值才换得成。
+                    sqlx::query("UPDATE facts f JOIN facts g ON g.id = f.id
+                                 SET f.subject_id = g.object_id, f.object_id = g.subject_id
+                                 WHERE f.kb_id = ? AND f.layer = 'open'")
                         .bind(f.kb).execute(&f.pool).await?;
                     "forward"
                 }
                 "literal" => {
-                    sqlx::query("DELETE FROM relation_type_ranges WHERE relation_type_id=$1")
+                    sqlx::query("DELETE FROM relation_type_ranges WHERE relation_type_id=?")
                         .bind(f.based_in).execute(&f.pool).await?;
-                    sqlx::query("UPDATE relation_types SET kind='attribute' WHERE id=$1")
+                    sqlx::query("UPDATE relation_types SET kind='attribute' WHERE id=?")
                         .bind(f.based_in).execute(&f.pool).await?;
-                    sqlx::query("UPDATE facts SET object_id=NULL,object_value='{\"value\":\"London\"}' WHERE kb_id=$1 AND layer='open'")
+                    sqlx::query("UPDATE facts SET object_id=NULL,object_value='{\"value\":\"London\"}' WHERE kb_id=? AND layer='open'")
                         .bind(f.kb).execute(&f.pool).await?;
                     "reverse"
                 }
@@ -380,7 +385,7 @@ async fn agreeing_votes_cannot_bind_a_direction_outside_the_declared_ends() -> a
             let b = f.binding().await?;
             assert_eq!(b.status, "undecided", "{shape}: agreement is not structural validity");
             assert!(b.relation_type_id.is_none() && b.direction.is_none() && b.marks.is_none());
-            let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=$1")
+            let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=?")
                 .bind(f.kb).fetch_one(&f.pool).await?;
             assert_eq!(votes["reason"], "invalid_direction");
             assert_eq!(votes["first"]["direction"], invalid);
@@ -390,7 +395,7 @@ async fn agreeing_votes_cannot_bind_a_direction_outside_the_declared_ends() -> a
             assert!(!f.requeued().await?);
             f.run().await?;
             assert_eq!(f.requests().len(), 2, "unchanged undecided stays in review");
-            sqlx::query("UPDATE relation_types SET updated_at=clock_timestamp() WHERE id=$1")
+            sqlx::query("UPDATE relation_types SET updated_at=SYSDATE(6) WHERE id=?")
                 .bind(f.based_in).execute(&f.pool).await?;
             let allowed = if shape == "reverse-only" { "reverse" } else { "forward" };
             let answer = vote(Some("based_in"), Some(allowed));
@@ -437,14 +442,14 @@ async fn a_cached_invalid_direction_is_redecided_without_an_input_edit() -> anyh
         f.script(bound());
         // This cache also predates the marks question: repairing its direction
         // must not be narrowed to a marks-only request by the unchanged basis.
-        sqlx::query("UPDATE phrase_bindings SET marks=NULL,marks_asked_at=NULL WHERE kb_id=$1")
+        sqlx::query("UPDATE phrase_bindings SET marks=NULL,marks_asked_at=NULL WHERE kb_id=?")
             .bind(f.kb).execute(&f.pool).await?;
         f.run().await?;
         let b = f.binding().await?;
         assert_eq!((b.status.as_str(), b.direction.as_deref()), ("bound", Some("forward")));
         assert_eq!(b.basis.as_deref(), Some(basis.as_str()));
         assert_eq!(f.requests().len(), 4, "two fresh votes despite the unchanged fingerprint");
-        let correct: i64 = sqlx::query_scalar("SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed' AND invalidated_at IS NULL AND subject_id=$2")
+        let correct: i64 = sqlx::query_scalar("SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed' AND invalidated_at IS NULL AND subject_id=?")
             .bind(f.kb).bind(f.acme).fetch_one(&f.pool).await?;
         assert_eq!(correct, 1, "the corrected projection follows the statement direction");
         assert!(!f.requeued().await?);
@@ -470,7 +475,7 @@ async fn an_unreadable_repair_cannot_keep_an_invalid_cached_projection() -> anyh
         );
         assert_eq!(b.basis.as_deref(), Some(basis.as_str()));
         assert_eq!(f.typed().await?, 0);
-        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=$1")
+        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -532,7 +537,7 @@ async fn phrase_alignment_waits_while_a_kind_word_round_is_pending() -> anyhow::
     };
     let run = async {
         f.script(bound());
-        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('align_types', $1)")
+        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('align_types', ?)")
             .bind(json!({ "kb_id": f.kb }))
             .execute(&f.pool)
             .await?;
@@ -543,8 +548,8 @@ async fn phrase_alignment_waits_while_a_kind_word_round_is_pending() -> anyhow::
             "nothing is asked while kind words are still being decided"
         );
         let deferred: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT status, run_at > now() FROM jobs
-             WHERE kind='align_phrases' AND payload->>'kb_id'=$1",
+            "SELECT status, run_at > now(6) FROM jobs
+             WHERE kind='align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(f.kb.to_string())
         .fetch_all(&f.pool)
@@ -622,7 +627,7 @@ async fn removing_the_parent_edge_retires_the_projection_without_a_model_call() 
         f.script(bound());
         f.run().await?;
         assert_eq!(f.typed().await?, 1);
-        sqlx::query("DELETE FROM entity_type_parents WHERE child_id=$1")
+        sqlx::query("DELETE FROM entity_type_parents WHERE child_id=?")
             .bind(f.organization)
             .execute(&f.pool)
             .await?;
@@ -647,7 +652,7 @@ async fn adding_a_parent_edge_reopens_a_structural_none() -> anyhow::Result<()> 
         return Ok(());
     };
     let run = async {
-        sqlx::query("DELETE FROM entity_type_parents WHERE child_id=$1")
+        sqlx::query("DELETE FROM entity_type_parents WHERE child_id=?")
             .bind(f.organization)
             .execute(&f.pool)
             .await?;
@@ -656,7 +661,7 @@ async fn adding_a_parent_edge_reopens_a_structural_none() -> anyhow::Result<()> 
         assert_eq!(f.binding().await?.status, "none");
         assert!(!f.requeued().await?);
         sqlx::query(
-            "INSERT INTO entity_type_parents(child_id,parent_id,is_primary) VALUES($1,$2,true)",
+            "INSERT INTO entity_type_parents(child_id,parent_id,is_primary) VALUES(?,?,true)",
         )
         .bind(f.organization)
         .bind(f.legal_entity)
@@ -687,8 +692,8 @@ async fn overflow_is_recorded_for_a_person_and_recovers_when_candidates_shrink(
     let run = async {
         // 61 条不声明域/值域的关系：哪一端都接受，加上 based_in 共 62 > 60
         for i in 0..61 {
-            sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES($1,$2,$3,$3,'relation','state')")
-                .bind(Uuid::now_v7()).bind(f.kb).bind(format!("filler_{i}")).execute(&f.pool).await?;
+            sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES(?,?,?,?,'relation','state')")
+                .bind(Uuid::now_v7()).bind(f.kb).bind((format!("filler_{i}")).clone()).bind((format!("filler_{i}")).clone()).execute(&f.pool).await?;
         }
         f.run().await?;
         assert_eq!(f.requests().len(), 0, "too many to ask");
@@ -696,7 +701,7 @@ async fn overflow_is_recorded_for_a_person_and_recovers_when_candidates_shrink(
         assert_eq!(b.status, "undecided");
         assert_eq!(f.reason().await?.as_deref(), Some("too_many_candidates"));
         assert!(!f.requeued().await?, "overflow must not queue a run it cannot execute");
-        sqlx::query("DELETE FROM relation_types WHERE kb_id=$1 AND key LIKE 'filler_%'")
+        sqlx::query("DELETE FROM relation_types WHERE kb_id=? AND `key` LIKE 'filler_%'")
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
@@ -723,8 +728,8 @@ async fn signatures_are_not_embedded_while_no_property_has_a_vector() -> anyhow:
         f.enable_embeddings().await?;
         // 12 条不声明域/值域的关系，加上 based_in 共 13 > SHORTLIST：这条签名要开短名单
         for i in 0..12 {
-            sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES($1,$2,$3,$3,'relation','state')")
-                .bind(Uuid::now_v7()).bind(f.kb).bind(format!("filler_{i}")).execute(&f.pool).await?;
+            sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES(?,?,?,?,'relation','state')")
+                .bind(Uuid::now_v7()).bind(f.kb).bind((format!("filler_{i}")).clone()).bind((format!("filler_{i}")).clone()).execute(&f.pool).await?;
         }
         f.script(bound());
         f.run().await?;
@@ -735,7 +740,9 @@ async fn signatures_are_not_embedded_while_no_property_has_a_vector() -> anyhow:
             "without a shortlist the model sees every fitting candidate"
         );
 
-        sqlx::query("UPDATE relation_types SET embedding = '[1,0,0,0]' WHERE kb_id=$1")
+        // 向量列定维 VECTOR(1024)：短字面量写不进去（7600 inconsistent dimension）
+        sqlx::query("UPDATE relation_types SET embedding = ? WHERE kb_id=?")
+            .bind(utopia_store::test_db::unit_vector(0))
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
@@ -761,10 +768,12 @@ async fn an_empty_balance_fails_the_run_instead_of_queueing_another() -> anyhow:
         f.enable_embeddings().await?;
         // 13 > SHORTLIST 条候选、属性都有向量：这条签名要嵌入
         for i in 0..12 {
-            sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES($1,$2,$3,$3,'relation','state')")
-                .bind(Uuid::now_v7()).bind(f.kb).bind(format!("filler_{i}")).execute(&f.pool).await?;
+            sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES(?,?,?,?,'relation','state')")
+                .bind(Uuid::now_v7()).bind(f.kb).bind((format!("filler_{i}")).clone()).bind((format!("filler_{i}")).clone()).execute(&f.pool).await?;
         }
-        sqlx::query("UPDATE relation_types SET embedding = '[1,0,0,0]' WHERE kb_id=$1")
+        // 向量列定维 VECTOR(1024)：短字面量写不进去（7600 inconsistent dimension）
+        sqlx::query("UPDATE relation_types SET embedding = ? WHERE kb_id=?")
+            .bind(utopia_store::test_db::unit_vector(0))
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
@@ -803,16 +812,18 @@ async fn a_second_run_over_an_unchanged_base_makes_no_embedding_call() -> anyhow
         f.enable_embeddings().await?;
         // 12 条不声明域/值域的关系，加上 based_in 共 13 > SHORTLIST：这条签名要开短名单
         for i in 0..12 {
-            sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES($1,$2,$3,$3,'relation','state')")
-                .bind(Uuid::now_v7()).bind(f.kb).bind(format!("filler_{i}")).execute(&f.pool).await?;
+            sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES(?,?,?,?,'relation','state')")
+                .bind(Uuid::now_v7()).bind(f.kb).bind((format!("filler_{i}")).clone()).bind((format!("filler_{i}")).clone()).execute(&f.pool).await?;
         }
-        sqlx::query("UPDATE relation_types SET embedding = '[1,0,0,0]' WHERE kb_id=$1")
+        // 向量列定维 VECTOR(1024)：短字面量写不进去（7600 inconsistent dimension）
+        sqlx::query("UPDATE relation_types SET embedding = ? WHERE kb_id=?")
+            .bind(utopia_store::test_db::unit_vector(0))
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
         let cached = || async {
             sqlx::query_scalar::<_, String>(
-                "SELECT model FROM signature_vectors WHERE kb_id=$1 ORDER BY model",
+                "SELECT model FROM signature_vectors WHERE kb_id=? ORDER BY model",
             )
             .bind(f.kb)
             .fetch_all(&f.pool)
@@ -834,7 +845,7 @@ async fn a_second_run_over_an_unchanged_base_makes_no_embedding_call() -> anyhow
         assert_eq!(f.requests().len(), asked, "and asks the model nothing");
         assert_eq!(cached().await?, vec!["scripted-embed".to_string()]);
 
-        sqlx::query("UPDATE llm_settings SET embed_model='scripted-embed-2' WHERE workspace_id=$1")
+        sqlx::query("UPDATE llm_settings SET embed_model='scripted-embed-2' WHERE workspace_id=?")
             .bind(f.ws)
             .execute(&f.pool)
             .await?;
@@ -860,7 +871,7 @@ async fn an_endpoint_class_change_moves_the_signature_and_the_old_row_stops_loop
     };
     let run = async {
         // Acme 还没有类：签名 (based in, ?, place)，声明了域的属性不接受空的一端
-        sqlx::query("UPDATE entities SET type_id=NULL WHERE id=$1")
+        sqlx::query("UPDATE entities SET type_id=NULL WHERE id=?")
             .bind(f.acme)
             .execute(&f.pool)
             .await?;
@@ -869,9 +880,8 @@ async fn an_endpoint_class_change_moves_the_signature_and_the_old_row_stops_loop
         let old = f.binding().await?;
         assert_eq!((old.status.as_str(), old.subject_type_id), ("none", None));
         // 类别词绑上了：签名换成 (based in, organization, place)，旧行成了孤儿
-        sqlx::query("UPDATE entities SET type_id=$2 WHERE id=$1")
-            .bind(f.acme)
-            .bind(f.organization)
+        sqlx::query("UPDATE entities SET type_id=? WHERE id=?")
+            .bind(f.organization).bind(f.acme)
             .execute(&f.pool)
             .await?;
         f.script(bound());
@@ -913,7 +923,7 @@ async fn an_edit_during_the_model_request_leaves_the_decision_stale() -> anyhow:
         let worker = tokio::spawn(async move { align_phrases_reasking(&state, kb, 0).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), f.model.entered.notified()).await?;
         // 模型还在答，定义改了：两票读的都是旧定义
-        sqlx::query("UPDATE relation_types SET description='NEW definition', updated_at=clock_timestamp() WHERE id=$1")
+        sqlx::query("UPDATE relation_types SET description='NEW definition', updated_at=SYSDATE(6) WHERE id=?")
             .bind(f.based_in)
             .execute(&f.pool)
             .await?;
@@ -1078,8 +1088,8 @@ async fn an_unreadable_reply_is_asked_again_a_bounded_number_of_times() -> anyho
             "an unreadable reply writes no decision"
         );
         let reasks: Vec<(String, Option<i64>)> = sqlx::query_as(
-            "SELECT status, (payload->>'reask')::bigint FROM jobs
-             WHERE kind='align_phrases' AND payload->>'kb_id'=$1 ORDER BY id",
+            "SELECT status, CAST(((CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.reask')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) AS SIGNED) FROM jobs
+             WHERE kind='align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? ORDER BY id",
         )
         .bind(f.kb.to_string())
         .fetch_all(&f.pool)
@@ -1094,7 +1104,7 @@ async fn an_unreadable_reply_is_asked_again_a_bounded_number_of_times() -> anyho
         align_phrases_reasking(&f.state, f.kb, MAX_REASK).await?;
         assert_eq!(f.requests().len(), 2, "the last allowed round still asks");
         let after: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND payload->>'kb_id'=$1",
+            "SELECT count(*) FROM jobs WHERE kind='align_phrases' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(f.kb.to_string())
         .fetch_one(&f.pool)
@@ -1175,7 +1185,7 @@ async fn a_property_created_in_the_editor_has_its_vector_before_phrases_are_alig
             "the three classes twice over (full text and label) plus based_in and the new property"
         );
         sqlx::query(
-            "UPDATE jobs SET status='done' WHERE kind='embed_ontology' AND payload->>'kb_id'=$1",
+            "UPDATE jobs SET status='done' WHERE kind='embed_ontology' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(f.kb.to_string())
         .execute(&f.pool)
@@ -1264,7 +1274,7 @@ async fn a_state_binding_carries_what_a_single_date_marks() -> anyhow::Result<()
             (b.status.as_str(), b.marks.as_deref()),
             ("bound", Some("start"))
         );
-        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=$1")
+        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -1329,7 +1339,7 @@ async fn two_votes_that_do_not_agree_on_the_date_bind_and_leave_it_to_a_person(
             );
             assert!(b.marks_asked_at.is_some(), "{label}: asked");
             let votes: Value =
-                sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=$1")
+                sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE kb_id=?")
                     .bind(f.kb)
                     .fetch_one(&f.pool)
                     .await?;
@@ -1356,7 +1366,7 @@ impl Fx {
     /// 把绑定改回这一问出现之前的样子：没有 marks，也没问过
     async fn as_before_the_question(&self) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE phrase_bindings SET marks = NULL, marks_asked_at = NULL WHERE kb_id=$1",
+            "UPDATE phrase_bindings SET marks = NULL, marks_asked_at = NULL WHERE kb_id=?",
         )
         .bind(self.kb)
         .execute(&self.pool)
@@ -1366,9 +1376,11 @@ impl Fx {
     /// 绑定里补问不该动的部分：属性、方向、状态、谁判的、何时判的、指纹、两票
     async fn decision(&self) -> anyhow::Result<Value> {
         Ok(sqlx::query_scalar(
-            "SELECT jsonb_build_array(relation_type_id, direction, status, decided_by,
+            // relation_type_id 是 BINARY(16)：直接塞进 JSON_ARRAY 会把原始字节写进 JSON 文本，
+            // 取回来按 UTF-8 解码当场炸（invalid utf-8）。OB 没有 `::text`，用 BIN_TO_UUID 转。
+            "SELECT JSON_ARRAY(BIN_TO_UUID(relation_type_id), direction, status, decided_by,
                                       decided_at, basis, votes)
-               FROM phrase_bindings WHERE kb_id=$1",
+               FROM phrase_bindings WHERE kb_id=?",
         )
         .bind(self.kb)
         .fetch_one(&self.pool)
@@ -1540,7 +1552,7 @@ async fn a_negative_case_follows_ordinary_rejudgement_and_keeps_human_binding() 
     let run = async {
         use utopia_store::ontology_regressions as cases;
         let actor = f.editor().await?.id;
-        let statement_id = sqlx::query_scalar("SELECT id FROM facts WHERE kb_id=$1 AND layer='open'")
+        let statement_id = sqlx::query_scalar("SELECT id FROM facts WHERE kb_id=? AND layer='open'")
             .bind(f.kb).fetch_one(&f.pool).await?;
         let id = cases::add(&f.pool,f.kb,cases::NewCase { statement_id, expected_property_id: None,
             expected_direction: None, created_by: actor, origin: "person" }).await?;
@@ -1548,7 +1560,7 @@ async fn a_negative_case_follows_ordinary_rejudgement_and_keeps_human_binding() 
         assert_eq!(cases::get(&f.pool,f.kb,id).await?.unwrap().last_result.unwrap()["passed"],true);
         assert_eq!(f.requests().len(),1);
         f.clear_jobs().await?;
-        sqlx::query("UPDATE relation_types SET description='New definition',updated_at=clock_timestamp() WHERE id=$1")
+        sqlx::query("UPDATE relation_types SET description='New definition',updated_at=SYSDATE(6) WHERE id=?")
             .bind(f.based_in).execute(&f.pool).await?;
         f.script(bound()); f.run().await?;
         let result = cases::get(&f.pool,f.kb,id).await?.unwrap().last_result.unwrap();
@@ -1579,28 +1591,28 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
         return Ok(());
     };
     let run = async {
-        sqlx::query("DELETE FROM relation_type_domains WHERE relation_type_id=$1")
+        sqlx::query("DELETE FROM relation_type_domains WHERE relation_type_id=?")
             .bind(f.based_in)
             .execute(&f.pool)
             .await?;
-        sqlx::query("DELETE FROM relation_type_ranges WHERE relation_type_id=$1")
+        sqlx::query("DELETE FROM relation_type_ranges WHERE relation_type_id=?")
             .bind(f.based_in)
             .execute(&f.pool)
             .await?;
-        sqlx::query("DELETE FROM relation_types WHERE kb_id=$1")
+        sqlx::query("DELETE FROM relation_types WHERE kb_id=?")
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
         for n in 0..crate::ontology_agent::TRIGGER_UNBOUND {
             let place = Uuid::now_v7();
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES($1,$2,$3,$4)")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES(?,?,?,?)")
                 .bind(place)
                 .bind(f.kb)
                 .bind(format!("Place {n}"))
                 .bind(f.place)
                 .execute(&f.pool)
                 .await?;
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES($1,$2,$3,$4,'open',$5)")
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(?,?,?,?,'open',?)")
                 .bind(Uuid::now_v7())
                 .bind(f.kb)
                 .bind(f.acme)

@@ -5,7 +5,7 @@
 //! 判法：**同库但不在导出集**也是越界——与越库同一处置，整份拒导。不
 //! 重写指向留下的实体（那是另一个语义动作），也不静默省略。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -21,19 +21,19 @@ struct Fixture {
 
 /// 一个库、留着的实体与已合并的实体、一条事实、一条指向已合并实体的
 /// 派生——merged 是合法状态（没有触发器拦它），要拦的是导出侧
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'merged-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'merged-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'merged-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'merged-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'merged-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'merged-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -41,13 +41,13 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
 
     let (survivor, merged) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'survivor')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'survivor')")
         .bind(survivor)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, canonical_name, merged_into) VALUES ($1, $2, 'gone', $3)",
+        "INSERT INTO entities (id, kb_id, canonical_name, merged_into) VALUES (?, ?, 'gone', ?)",
     )
     .bind(merged)
     .bind(kb)
@@ -57,14 +57,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 
     let (rel, attr) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'knows', 'knows')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'knows', 'knows')",
     )
     .bind(rel)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind) VALUES ($1, $2, 'since', 'since', 'attribute')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind) VALUES (?, ?, 'since', 'since', 'attribute')",
     )
     .bind(attr)
     .bind(kb)
@@ -74,18 +74,15 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let fact = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $3, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
-    .bind(fact)
-    .bind(kb)
-    .bind(survivor)
-    .bind(rel)
+    .bind(fact).bind(kb).bind((survivor).clone()).bind(rel).bind((survivor).clone())
     .execute(pool)
     .await?;
 
     let rule = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule)
     .bind(kb)
@@ -105,12 +102,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -118,7 +115,7 @@ async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
 }
 
 async fn insert_derived(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     object: Uuid,
@@ -126,7 +123,7 @@ async fn insert_derived(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -145,8 +142,8 @@ async fn a_merged_entity_is_not_emitted() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     let page = utopia_store::export::entities_page(&mut pool.begin().await?, f.kb, None).await?;
@@ -165,13 +162,13 @@ async fn a_qualifier_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact)
     .bind(f.attr)
@@ -193,7 +190,7 @@ async fn a_qualifier_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
         "事实页也要拦下同一条边"
     );
 
-    sqlx::query("DELETE FROM fact_qualifiers WHERE fact_id = $1")
+    sqlx::query("DELETE FROM fact_qualifiers WHERE fact_id = ?")
         .bind(f.fact)
         .execute(&pool)
         .await?;
@@ -206,8 +203,8 @@ async fn a_derived_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     let d_subj = insert_derived(&pool, &f, f.merged, f.survivor).await?;
@@ -218,7 +215,7 @@ async fn a_derived_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
         msg.contains("derived.subject(merged)"),
         "要报 derived.subject(merged): {msg}"
     );
-    sqlx::query("DELETE FROM derived_facts WHERE id = $1")
+    sqlx::query("DELETE FROM derived_facts WHERE id = ?")
         .bind(d_subj)
         .execute(&pool)
         .await?;
@@ -231,7 +228,7 @@ async fn a_derived_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
         msg.contains("derived.object(merged)"),
         "要报 derived.object(merged): {msg}"
     );
-    sqlx::query("DELETE FROM derived_facts WHERE id = $1")
+    sqlx::query("DELETE FROM derived_facts WHERE id = ?")
         .bind(d_obj)
         .execute(&pool)
         .await?;
@@ -248,14 +245,14 @@ async fn a_fact_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     let bad_fact = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(bad_fact)
     .bind(f.kb)
@@ -279,7 +276,7 @@ async fn a_fact_on_a_merged_entity_fails_closed() -> anyhow::Result<()> {
         "事实页也要拦下同一条边"
     );
 
-    sqlx::query("DELETE FROM facts WHERE id = $1")
+    sqlx::query("DELETE FROM facts WHERE id = ?")
         .bind(bad_fact)
         .execute(&pool)
         .await?;

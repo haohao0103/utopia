@@ -10,7 +10,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgPool, Postgres};
+use sqlx::{MySqlPool, MySql};
 use utopia_core::models::{AgentDecisionView, ReviewItem};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
@@ -66,16 +66,16 @@ pub struct Precedents {
 }
 
 /// 台账里两族 detail 的写法：review.* 记 left/right，merge.* 记 source/target
-const L: &str = "lower(COALESCE(detail->>'left', detail->>'source', ''))";
-const R: &str = "lower(COALESCE(detail->>'right', detail->>'target', ''))";
+const L: &str = "lower(COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.left')) AS CHAR) COLLATE utf8mb4_0900_as_cs), (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.source')) AS CHAR) COLLATE utf8mb4_0900_as_cs), ''))";
+const R: &str = "lower(COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.right')) AS CHAR) COLLATE utf8mb4_0900_as_cs), (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.target')) AS CHAR) COLLATE utf8mb4_0900_as_cs), ''))";
 const COLS: &str = "id AS event_id, action,
-         COALESCE(detail->>'left', detail->>'source', '') AS \"left\",
-         COALESCE(detail->>'right', detail->>'target', '') AS \"right\",
+         COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.left')) AS CHAR) COLLATE utf8mb4_0900_as_cs), (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.source')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '') AS \"left\",
+         COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.right')) AS CHAR) COLLATE utf8mb4_0900_as_cs), (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.target')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '') AS \"right\",
          created_at AS at,
-         NULLIF(detail->>'why', '') AS why";
+         NULLIF((CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.why')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '') AS why";
 
 pub async fn precedents_for(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     item: &ReviewItem,
 ) -> AppResult<Precedents> {
@@ -83,42 +83,53 @@ pub async fn precedents_for(
         item.left.name.to_lowercase(),
         item.right.name.to_lowercase(),
     );
-    let is_pair = format!("(({L} = $2 AND {R} = $3) OR ({L} = $3 AND {R} = $2))");
-    let touches = format!("({L} IN ($2, $3) OR {R} IN ($2, $3))");
+    // MySQL 的 ? 是位置绑定：片段里每出现一次就绑一次
+    let is_pair = format!("(({L} = ? AND {R} = ?) OR ({L} = ? AND {R} = ?))");
+    let touches = format!("({L} IN (?, ?) OR {R} IN (?, ?))");
 
     let same_pair: Vec<Precedent> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM audit_events
-         WHERE kb_id = $1 AND actor_id IS NOT NULL
+         WHERE kb_id = ? AND actor_id IS NOT NULL
            AND action IN ('review.merge', 'review.keep', 'merge.manual') AND {is_pair}
-         ORDER BY created_at DESC LIMIT $4"
+         ORDER BY created_at DESC LIMIT ?"
     ))
     .bind(kb_id)
     .bind(&a)
     .bind(&b)
+    .bind(&b)
+    .bind(&a)
     .bind(PER_FAMILY)
     .fetch_all(pool)
     .await?;
 
     let same_name: Vec<Precedent> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM audit_events
-         WHERE kb_id = $1 AND actor_id IS NOT NULL
+         WHERE kb_id = ? AND actor_id IS NOT NULL
            AND action IN ('review.merge', 'review.keep', 'merge.manual')
            AND {touches} AND NOT {is_pair}
-         ORDER BY created_at DESC LIMIT $4"
+         ORDER BY created_at DESC LIMIT ?"
     ))
     .bind(kb_id)
     .bind(&a)
     .bind(&b)
+    .bind(&a)
+    .bind(&b)
+    .bind(&a)
+    .bind(&b)
+    .bind(&b)
+    .bind(&a)
     .bind(PER_FAMILY)
     .fetch_all(pool)
     .await?;
 
     let reverts: Vec<Precedent> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM audit_events
-         WHERE kb_id = $1 AND action = 'merge.revert' AND {touches}
-         ORDER BY created_at DESC LIMIT $4"
+         WHERE kb_id = ? AND action = 'merge.revert' AND {touches}
+         ORDER BY created_at DESC LIMIT ?"
     ))
     .bind(kb_id)
+    .bind(&a)
+    .bind(&b)
     .bind(&a)
     .bind(&b)
     .bind(PER_FAMILY)
@@ -126,8 +137,8 @@ pub async fn precedents_for(
     .await?;
 
     let types: Vec<(Uuid, Option<Uuid>)> =
-        sqlx::query_as("SELECT id, type_id FROM entities WHERE id = ANY($1)")
-            .bind(vec![item.left.id, item.right.id])
+        sqlx::query_as("SELECT id, type_id FROM entities WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(crate::json_array(&vec![item.left.id, item.right.id]))
             .fetch_all(pool)
             .await?;
     let type_of = |id: Uuid| types.iter().find(|t| t.0 == id).and_then(|t| t.1);
@@ -146,35 +157,31 @@ pub async fn precedents_for(
 
 /// 这个库对这种类型对的习惯：人合了多少、分了多少、合了又撤回多少
 async fn type_pair_stats(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ta: Uuid,
     tb: Uuid,
 ) -> AppResult<TypePairStats> {
     let (merged, kept): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE rr.status = 'merged'),
-                count(*) FILTER (WHERE rr.status = 'kept')
+        "SELECT count(CASE WHEN rr.status = 'merged' THEN 1 END),
+                count(CASE WHEN rr.status = 'kept' THEN 1 END)
          FROM resolution_reviews rr
          JOIN entities a ON a.id = rr.left_id
          JOIN entities b ON b.id = rr.right_id
-         WHERE rr.kb_id = $1 AND rr.decided_by IS NOT NULL
-           AND ((a.type_id = $2 AND b.type_id = $3) OR (a.type_id = $3 AND b.type_id = $2))",
+         WHERE rr.kb_id = ? AND rr.decided_by IS NOT NULL
+           AND ((a.type_id = ? AND b.type_id = ?) OR (a.type_id = ? AND b.type_id = ?))",
     )
-    .bind(kb_id)
-    .bind(ta)
-    .bind(tb)
+    .bind(kb_id).bind((ta).clone()).bind((tb).clone()).bind((tb).clone()).bind((ta).clone())
     .fetch_one(pool)
     .await?;
     let reverted: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM entity_merges m
          JOIN entities s ON s.id = m.source_id
          JOIN entities t ON t.id = m.target_id
-         WHERE m.kb_id = $1 AND m.reverted_at IS NOT NULL
-           AND ((s.type_id = $2 AND t.type_id = $3) OR (s.type_id = $3 AND t.type_id = $2))",
+         WHERE m.kb_id = ? AND m.reverted_at IS NOT NULL
+           AND ((s.type_id = ? AND t.type_id = ?) OR (s.type_id = ? AND t.type_id = ?))",
     )
-    .bind(kb_id)
-    .bind(ta)
-    .bind(tb)
+    .bind(kb_id).bind((ta).clone()).bind((tb).clone()).bind((tb).clone()).bind((ta).clone())
     .fetch_one(pool)
     .await?;
     Ok(TypePairStats {
@@ -573,20 +580,18 @@ pub fn gate(
 /// 同一对实体，人裁过没有：Some(true) 合过、Some(false) 分过、None 没裁过。
 /// 按实体 id 认，不按名字——名字一样的两个「张伟」不是同一个问题
 pub async fn decided_before(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     a: Uuid,
     b: Uuid,
 ) -> AppResult<Option<bool>> {
     let merged: Option<bool> = sqlx::query_scalar(
         "SELECT status = 'merged' FROM resolution_reviews
-         WHERE kb_id = $1 AND decided_by IS NOT NULL AND status IN ('merged', 'kept')
-           AND ((left_id = $2 AND right_id = $3) OR (left_id = $3 AND right_id = $2))
+         WHERE kb_id = ? AND decided_by IS NOT NULL AND status IN ('merged', 'kept')
+           AND ((left_id = ? AND right_id = ?) OR (left_id = ? AND right_id = ?))
          ORDER BY decided_at DESC LIMIT 1",
     )
-    .bind(kb_id)
-    .bind(a)
-    .bind(b)
+    .bind(kb_id).bind((a).clone()).bind((b).clone()).bind((b).clone()).bind((a).clone())
     .fetch_optional(pool)
     .await?;
     Ok(merged)
@@ -621,52 +626,41 @@ const OPEN_PROPOSAL: &str = "NOT EXISTS (SELECT 1 FROM agent_decisions d
     WHERE d.target_kind = 'review' AND d.target_id = rr.id AND d.status = 'proposed')
     AND rr.stage <> 'adjudicating'";
 
-/// 一个库同一时刻只有一个治理任务在跑：会话级咨询锁，跟着这条连接走。
+/// 一个库同一时刻只有一个治理任务在跑：租约锁（`crate::locks`，原 PG 会话级咨询锁）。
 ///
 /// 每篇文档抽完都排一个治理任务，而 `jobs::enqueue_unless_queued` 只挡排着的、不挡在跑的：
 /// 64 个 worker 把它们一起接起来，十个任务同时读同一个队头、同一簇裁十遍——一次 100 篇的
 /// 跑里 1346 个对被判了 8888 次，三分之一的 token 花在这上面。只用 **try**：抢不到就说明
-/// 有人在治理这个库，那个任务会把队列走完、有积压时再排一个
-const BASE_TRY_LOCK: &str = "SELECT pg_try_advisory_lock(hashtextextended('governance:' || $1, 0))";
-const BASE_UNLOCK: &str = "SELECT pg_advisory_unlock(hashtextextended('governance:' || $1, 0))";
+/// 有人在治理这个库，那个任务会把队列走完、有积压时再排一个。
+/// 进程崩溃不再靠连接断开自动放锁（OB 没有会话级咨询锁）：租约到期后可抢
 
-/// 抢到的锁。放掉要显式调 [`BaseLock::release`]；直接丢掉的话连接回池子时锁还挂着，
-/// 所以 `release` 解不开就关连接，让 Postgres 收回它
-pub struct BaseLock {
-    conn: sqlx::pool::PoolConnection<Postgres>,
-    key: String,
+/// 试着拿这个库的治理锁，拿着它跑 `work`（后台续租），跑完放锁。
+/// `Ok(None)` = 别的任务正拿着
+pub async fn with_base_lock<T>(
+    pool: &MySqlPool,
+    kb_id: Uuid,
+    work: impl std::future::Future<Output = T>,
+) -> AppResult<Option<T>> {
+    crate::locks::with_lease(pool, "governance", &kb_id.to_string(), 10, work).await
 }
 
-impl BaseLock {
-    pub async fn release(mut self) {
-        let unlocked: Result<bool, _> = sqlx::query_scalar(BASE_UNLOCK)
-            .bind(&self.key)
-            .fetch_one(&mut *self.conn)
-            .await;
-        if !matches!(unlocked, Ok(true)) {
-            let _ = self.conn.close().await;
-        }
-    }
-}
-
-/// 试着拿这个库的治理锁。`None` = 别的任务正拿着
-pub async fn try_lock_base(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<BaseLock>> {
-    let mut conn = pool.acquire().await?;
-    let key = kb_id.to_string();
-    let got: bool = sqlx::query_scalar(BASE_TRY_LOCK)
-        .bind(&key)
-        .fetch_one(&mut *conn)
-        .await?;
-    Ok(got.then_some(BaseLock { conn, key }))
+/// 试着拿这个库的治理锁，拿到就返回租约（拿不到 = 别的任务正拿着）。
+/// 长活走 [`with_base_lock`]（后台续租、跑完自动放）；这个入口给需要显式持有和放开、
+/// 又短到不需要续租的场合（测试、交互式的一次性治理）
+pub async fn try_lock_base(
+    pool: &MySqlPool,
+    kb_id: Uuid,
+) -> AppResult<Option<crate::locks::Lease>> {
+    crate::locks::try_lease(pool, "governance", &kb_id.to_string(), 10).await
 }
 
 /// 等人的重复对，先进先出
-pub async fn queue(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<ReviewItem>> {
+pub async fn queue(pool: &MySqlPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<ReviewItem>> {
     let rows: Vec<ReviewRow> = sqlx::query_as(&format!(
         "SELECT rr.id, rr.left_id, rr.right_id, rr.score, rr.reason, rr.stage, rr.created_at
          FROM resolution_reviews rr
-         WHERE rr.kb_id = $1 AND rr.status = 'pending' AND {OPEN_PROPOSAL}
-         ORDER BY rr.created_at, rr.id LIMIT $2"
+         WHERE rr.kb_id = ? AND rr.status = 'pending' AND {OPEN_PROPOSAL}
+         ORDER BY rr.created_at, rr.id LIMIT ?"
     ))
     .bind(kb_id)
     .bind(limit)
@@ -677,7 +671,7 @@ pub async fn queue(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Vec<Revi
 
 /// 队头的簇：与它同名或同实体的其他等人的对，同样先进先出
 pub async fn cluster_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     head: &ReviewItem,
     limit: i64,
@@ -687,19 +681,18 @@ pub async fn cluster_of(
          FROM resolution_reviews rr
          JOIN entities a ON a.id = rr.left_id
          JOIN entities b ON b.id = rr.right_id
-         WHERE rr.kb_id = $1 AND rr.status = 'pending' AND rr.id <> $2 AND {OPEN_PROPOSAL}
-           AND (rr.left_id = ANY($3) OR rr.right_id = ANY($3)
-                OR lower(a.canonical_name) = ANY($4) OR lower(b.canonical_name) = ANY($4))
-         ORDER BY rr.created_at, rr.id LIMIT $5"
+         WHERE rr.kb_id = ? AND rr.status = 'pending' AND rr.id <> ? AND {OPEN_PROPOSAL}
+           AND (rr.left_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) OR rr.right_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                OR lower(a.canonical_name) MEMBER OF (CAST(? AS JSON)) OR lower(b.canonical_name) MEMBER OF (CAST(? AS JSON)))
+         ORDER BY rr.created_at, rr.id LIMIT ?"
     ))
-    .bind(kb_id)
-    .bind(head.id)
-    .bind(vec![head.left.id, head.right.id])
-    .bind(vec![
+    .bind(kb_id).bind(head.id).bind(crate::json_array(&(vec![head.left.id, head.right.id]).clone())).bind(crate::json_array(&(vec![head.left.id, head.right.id]).clone())).bind(crate::json_array(&(vec![
         head.left.name.to_lowercase(),
         head.right.name.to_lowercase(),
-    ])
-    .bind(limit)
+    ]).clone())).bind(crate::json_array(&(vec![
+        head.left.name.to_lowercase(),
+        head.right.name.to_lowercase(),
+    ]).clone())).bind(limit)
     .fetch_all(pool)
     .await?;
     assemble_reviews(pool, kb_id, rows).await
@@ -724,13 +717,13 @@ pub struct NewDecision<'a> {
     pub calls: i32,
 }
 
-pub async fn record(pool: &PgPool, kb_id: Uuid, d: NewDecision<'_>) -> AppResult<Uuid> {
+pub async fn record(pool: &MySqlPool, kb_id: Uuid, d: NewDecision<'_>) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO agent_decisions
             (id, kb_id, run_id, target_kind, target_id, action, confidence, reason,
              precedents, status, merge_id, question, trace, calls)
-         VALUES ($1, $2, $3, 'review', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+         VALUES (?, ?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -751,10 +744,10 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, d: NewDecision<'_>) -> AppResult
 }
 
 /// 今天这个库在循环里花了几次模型调用：每库每天的预算按它算
-pub async fn loop_calls_today(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
+pub async fn loop_calls_today(pool: &MySqlPool, kb_id: Uuid) -> AppResult<i64> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(calls), 0)::bigint FROM agent_decisions
-         WHERE kb_id = $1 AND created_at >= date_trunc('day', now())",
+        "SELECT CAST(COALESCE(sum(calls), 0) AS SIGNED) FROM agent_decisions
+         WHERE kb_id = ? AND created_at >= DATE_FORMAT(now(6), '%Y-%m-%d 00:00:00')",
     )
     .bind(kb_id)
     .fetch_one(pool)
@@ -770,30 +763,36 @@ pub async fn loop_calls_today(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// 给裁决的 agent 一串光秃秃的名字，等于没给原文。带整句引文的别名（「简称海探1」）
 /// 照样留着，那正是判断是不是一个东西要看的
 pub async fn quotes_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     entity_id: Uuid,
     limit: i64,
 ) -> AppResult<Vec<(String, String)>> {
+    // OB 没有 DISTINCT ON：ROW_NUMBER 按 chunk 分区、同样的排序取第一行
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT filename, quote FROM (
-           SELECT DISTINCT ON (fe.chunk_id) d.filename,
-                  COALESCE(NULLIF(fe.quote, ''), left(c.text, 240)) AS quote
+           SELECT fe.chunk_id, d.filename,
+                  COALESCE(NULLIF(fe.quote, ''), left(c.text, 240)) AS quote,
+                  ROW_NUMBER() OVER (PARTITION BY fe.chunk_id
+                      ORDER BY coalesce(r.builtin AND r.key = 'known_as', false),
+                               f.confidence DESC) AS rn
            FROM facts f
            -- 谓词可以为空（0010），LEFT JOIN 才不丢那些事实
            LEFT JOIN relation_types r ON r.id = f.predicate_id
            JOIN fact_evidence fe ON fe.fact_id = f.id
            JOIN chunks c ON c.id = fe.chunk_id
            JOIN documents d ON d.id = c.document_id
-           WHERE f.kb_id = $1 AND f.invalidated_at IS NULL
-             AND (f.subject_id = $2 OR f.object_id = $2)
+           WHERE f.kb_id = ? AND f.invalidated_at IS NULL
+             AND (f.subject_id = ? OR f.object_id = ?)
              AND NOT (coalesce(r.builtin AND r.key = 'known_as', false)
-                      AND lower(trim(coalesce(fe.quote, ''))) = lower(f.object_value->>'value'))
-           ORDER BY fe.chunk_id, coalesce(r.builtin AND r.key = 'known_as', false), f.confidence DESC
+                      AND lower(trim(coalesce(fe.quote, ''))) = lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)))
          ) q
-         LIMIT $3",
+         WHERE q.rn = 1
+         ORDER BY q.chunk_id
+         LIMIT ?",
     )
     .bind(kb_id)
+    .bind(entity_id)
     .bind(entity_id)
     .bind(limit)
     .fetch_all(pool)
@@ -803,7 +802,7 @@ pub async fn quotes_of(
 
 /// 工具：台账里人对某个名字做过的决定——名字包含 query 的合并、分开与撤回
 pub async fn ledger_search(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     query: &str,
     limit: i64,
@@ -811,14 +810,12 @@ pub async fn ledger_search(
     let like = format!("%{}%", query.trim().to_lowercase());
     let rows: Vec<Precedent> = sqlx::query_as(&format!(
         "SELECT {COLS} FROM audit_events
-         WHERE kb_id = $1 AND actor_id IS NOT NULL
+         WHERE kb_id = ? AND actor_id IS NOT NULL
            AND action IN ('review.merge', 'review.keep', 'merge.manual', 'merge.revert')
-           AND ({L} LIKE $2 OR {R} LIKE $2)
-         ORDER BY created_at DESC LIMIT $3"
+           AND ({L} LIKE ? OR {R} LIKE ?)
+         ORDER BY created_at DESC LIMIT ?"
     ))
-    .bind(kb_id)
-    .bind(&like)
-    .bind(limit)
+    .bind(kb_id).bind(&like).bind(&like).bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -834,7 +831,7 @@ pub struct Namesake {
 }
 
 pub async fn namesakes(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     query: &str,
     limit: i64,
@@ -848,9 +845,9 @@ pub async fn namesakes(
                 (e.merged_into IS NOT NULL) AS merged
          FROM entities e
          LEFT JOIN entity_types t ON t.id = e.type_id
-         WHERE e.kb_id = $1 AND lower(e.canonical_name) LIKE $2
+         WHERE e.kb_id = ? AND lower(e.canonical_name) LIKE ?
          ORDER BY e.merged_into IS NOT NULL, facts DESC, e.canonical_name
-         LIMIT $3",
+         LIMIT ?",
     )
     .bind(kb_id)
     .bind(&like)
@@ -873,36 +870,33 @@ const VIEW: &str = "SELECT d.id, d.run_id, d.target_kind, d.target_id, d.action,
 
 /// Agent 队列：最新的在前
 pub async fn list(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<AgentDecisionView>> {
     let rows = sqlx::query_as(&format!(
-        "{VIEW} WHERE d.kb_id = $1 ORDER BY d.created_at DESC, d.id DESC LIMIT $2 OFFSET $3"
+        "{VIEW} WHERE d.kb_id = ? ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?"
     ))
-    .bind(kb_id)
-    .bind(limit)
-    .bind(offset)
+    .bind(kb_id).bind(limit).bind(offset)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-pub async fn get(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<AgentDecisionView> {
-    sqlx::query_as(&format!("{VIEW} WHERE d.kb_id = $1 AND d.id = $2"))
-        .bind(kb_id)
-        .bind(id)
+pub async fn get(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<AgentDecisionView> {
+    sqlx::query_as(&format!("{VIEW} WHERE d.kb_id = ? AND d.id = ?"))
+        .bind(kb_id).bind(id)
         .fetch_optional(pool)
         .await?
         .ok_or(AppError::NotFound)
 }
 
 /// 这个库的 govern 任务此刻在跑
-pub async fn agent_running(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
+pub async fn agent_running(pool: &MySqlPool, kb_id: Uuid) -> AppResult<bool> {
     let running = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'govern' AND status = 'running'
-                          AND payload->>'kb_id' = $1)",
+                          AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?)",
     )
     .bind(kb_id.to_string())
     .fetch_one(pool)
@@ -911,10 +905,10 @@ pub async fn agent_running(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
 }
 
 /// 还没轮到 agent 看的对：等人的、还没有开着的建议的
-pub async fn queue_len(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
+pub async fn queue_len(pool: &MySqlPool, kb_id: Uuid) -> AppResult<i64> {
     let n = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM resolution_reviews rr
-         WHERE rr.kb_id = $1 AND rr.status = 'pending' AND {OPEN_PROPOSAL}"
+         WHERE rr.kb_id = ? AND rr.status = 'pending' AND {OPEN_PROPOSAL}"
     ))
     .bind(kb_id)
     .fetch_one(pool)
@@ -924,23 +918,22 @@ pub async fn queue_len(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 
 /// agent 正在裁的一簇：标成 adjudicating，界面上按钮灰掉、接口上拒绝人改——模型
 /// 调用在飞的时候人把一对裁了，落地那一步会撞上
-pub async fn lock(pool: &PgPool, kb_id: Uuid, ids: &[Uuid]) -> AppResult<()> {
+pub async fn lock(pool: &MySqlPool, kb_id: Uuid, ids: &[Uuid]) -> AppResult<()> {
     sqlx::query(
         "UPDATE resolution_reviews SET stage = 'adjudicating'
-         WHERE kb_id = $1 AND id = ANY($2) AND status = 'pending'",
+         WHERE kb_id = ? AND id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND status = 'pending'",
     )
-    .bind(kb_id)
-    .bind(ids)
+    .bind(kb_id).bind(crate::json_array(&ids))
     .execute(pool)
     .await?;
     Ok(())
 }
 
 /// 任务开始与结束时放开所有锁：一轮中途出错、开关关掉，都不能把对锁死
-pub async fn release_locks(pool: &PgPool, kb_id: Uuid) -> AppResult<u64> {
+pub async fn release_locks(pool: &MySqlPool, kb_id: Uuid) -> AppResult<u64> {
     let n = sqlx::query(
         "UPDATE resolution_reviews SET stage = 'human'
-         WHERE kb_id = $1 AND status = 'pending' AND stage = 'adjudicating'",
+         WHERE kb_id = ? AND status = 'pending' AND stage = 'adjudicating'",
     )
     .bind(kb_id)
     .execute(pool)
@@ -951,26 +944,25 @@ pub async fn release_locks(pool: &PgPool, kb_id: Uuid) -> AppResult<u64> {
 
 /// 这一对此刻是不是 agent 正在裁的：治理开着、任务在跑、这一对标着 adjudicating。
 /// 三个条件缺一个都不算锁——任务没在跑的 adjudicating 只是旧裁决器留下的标记，人照样能裁
-pub async fn locked_by_agent(pool: &PgPool, kb_id: Uuid, review_id: Uuid) -> AppResult<bool> {
+pub async fn locked_by_agent(pool: &MySqlPool, kb_id: Uuid, review_id: Uuid) -> AppResult<bool> {
     let locked = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM resolution_reviews rr
             JOIN knowledge_bases k ON k.id = rr.kb_id
-            WHERE rr.id = $2 AND rr.kb_id = $1 AND rr.status = 'pending'
+            WHERE rr.id = ? AND rr.kb_id = ? AND rr.status = 'pending'
               AND rr.stage = 'adjudicating' AND k.governance
               AND EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'govern' AND j.status = 'running'
-                            AND j.payload->>'kb_id' = $1::text))",
+                            AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = BIN_TO_UUID(?)))",
     )
-    .bind(kb_id)
-    .bind(review_id)
+    .bind(review_id).bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_one(pool)
     .await?;
     Ok(locked)
 }
 
-pub async fn count_proposed(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
+pub async fn count_proposed(pool: &MySqlPool, kb_id: Uuid) -> AppResult<i64> {
     let n = sqlx::query_scalar(
-        "SELECT count(*) FROM agent_decisions WHERE kb_id = $1 AND status = 'proposed'",
+        "SELECT count(*) FROM agent_decisions WHERE kb_id = ? AND status = 'proposed'",
     )
     .bind(kb_id)
     .fetch_one(pool)
@@ -981,20 +973,17 @@ pub async fn count_proposed(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// 人的回答：accepted / overridden 答一条建议，reverted / overridden 答一条自动裁决。
 /// 已经答过的不能再答——那是另一个人刚做的决定
 pub async fn settle(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
     status: &str,
     user_id: Uuid,
 ) -> AppResult<()> {
     let n = sqlx::query(
-        "UPDATE agent_decisions SET status = $3, decided_at = now(), decided_by = $4
-         WHERE kb_id = $1 AND id = $2 AND status IN ('proposed', 'applied')",
+        "UPDATE agent_decisions SET status = ?, decided_at = now(6), decided_by = ?
+         WHERE kb_id = ? AND id = ? AND status IN ('proposed', 'applied')",
     )
-    .bind(kb_id)
-    .bind(id)
-    .bind(status)
-    .bind(user_id)
+    .bind(status).bind(user_id).bind(kb_id).bind(id)
     .execute(pool)
     .await?
     .rows_affected();
@@ -1009,7 +998,7 @@ pub async fn settle(
 /// 人在卡片上裁了一对：这一对上开着的建议就此有了答案——动作与建议相同是
 /// accepted，不同是 overridden；没有开着的建议就什么都不做
 pub async fn answer_open(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     review_id: Uuid,
     action: &str,
@@ -1017,14 +1006,11 @@ pub async fn answer_open(
 ) -> AppResult<()> {
     sqlx::query(
         "UPDATE agent_decisions
-            SET status = CASE WHEN action = $3 THEN 'accepted' ELSE 'overridden' END,
-                decided_at = now(), decided_by = $4
-          WHERE kb_id = $1 AND target_kind = 'review' AND target_id = $2 AND status = 'proposed'",
+            SET status = CASE WHEN action = ? THEN 'accepted' ELSE 'overridden' END,
+                decided_at = now(6), decided_by = ?
+          WHERE kb_id = ? AND target_kind = 'review' AND target_id = ? AND status = 'proposed'",
     )
-    .bind(kb_id)
-    .bind(review_id)
-    .bind(action)
-    .bind(user_id)
+    .bind(action).bind(user_id).bind(kb_id).bind(review_id)
     .execute(pool)
     .await?;
     Ok(())
@@ -1032,24 +1018,23 @@ pub async fn answer_open(
 
 /// 人裁了一对：同名或同实体的其他对上开着的建议过时了——那些建议是在没有这笔
 /// 先例时写的。标成 superseded，那些对回到队列，下一轮带着新先例再看
-pub async fn supersede_siblings(pool: &PgPool, kb_id: Uuid, review_id: Uuid) -> AppResult<u64> {
+pub async fn supersede_siblings(pool: &MySqlPool, kb_id: Uuid, review_id: Uuid) -> AppResult<u64> {
     let n = sqlx::query(
-        "UPDATE agent_decisions d SET status = 'superseded', decided_at = now()
-         FROM resolution_reviews me
-              JOIN entities ma ON ma.id = me.left_id
-              JOIN entities mb ON mb.id = me.right_id,
-              resolution_reviews rr
-              JOIN entities a ON a.id = rr.left_id
-              JOIN entities b ON b.id = rr.right_id
-         WHERE me.id = $2 AND me.kb_id = $1
-           AND d.kb_id = $1 AND d.status = 'proposed'
-           AND d.target_kind = 'review' AND d.target_id = rr.id AND rr.id <> me.id
+        "UPDATE agent_decisions d
+            JOIN resolution_reviews me ON me.id = ? AND me.kb_id = ?
+            JOIN entities ma ON ma.id = me.left_id
+            JOIN entities mb ON mb.id = me.right_id
+            JOIN resolution_reviews rr ON rr.id <> me.id
+            JOIN entities a ON a.id = rr.left_id
+            JOIN entities b ON b.id = rr.right_id
+            SET d.status = 'superseded', d.decided_at = now(6)
+         WHERE d.kb_id = ? AND d.status = 'proposed'
+           AND d.target_kind = 'review' AND d.target_id = rr.id
            AND (rr.left_id IN (me.left_id, me.right_id) OR rr.right_id IN (me.left_id, me.right_id)
                 OR lower(a.canonical_name) IN (lower(ma.canonical_name), lower(mb.canonical_name))
                 OR lower(b.canonical_name) IN (lower(ma.canonical_name), lower(mb.canonical_name)))",
     )
-    .bind(kb_id)
-    .bind(review_id)
+    .bind(review_id).bind(kb_id).bind(kb_id)
     .execute(pool)
     .await?
     .rows_affected();
@@ -1061,10 +1046,10 @@ pub const FUSE_WINDOW_DAYS: i64 = 7;
 pub const FUSE_REVERTS: i64 = 2;
 
 /// 从某一刻起，人撤回了 agent 的自动合并几次
-pub async fn reverts_since(pool: &PgPool, kb_id: Uuid, since: DateTime<Utc>) -> AppResult<i64> {
+pub async fn reverts_since(pool: &MySqlPool, kb_id: Uuid, since: DateTime<Utc>) -> AppResult<i64> {
     let n = sqlx::query_scalar(
         "SELECT count(*) FROM agent_decisions
-         WHERE kb_id = $1 AND status = 'reverted' AND decided_at >= $2",
+         WHERE kb_id = ? AND status = 'reverted' AND decided_at >= ?",
     )
     .bind(kb_id)
     .bind(since)
@@ -1074,10 +1059,10 @@ pub async fn reverts_since(pool: &PgPool, kb_id: Uuid, since: DateTime<Utc>) -> 
 }
 
 /// 保险丝跳闸：开关开着就关掉。回 true 表示这一次真的关了——告警只发一次
-pub async fn trip(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
+pub async fn trip(pool: &MySqlPool, kb_id: Uuid) -> AppResult<bool> {
     let n = sqlx::query(
-        "UPDATE knowledge_bases SET governance = FALSE, updated_at = now()
-         WHERE id = $1 AND governance",
+        "UPDATE knowledge_bases SET governance = 0, updated_at = now(6)
+         WHERE id = ? AND governance",
     )
     .bind(kb_id)
     .execute(pool)
@@ -1089,26 +1074,37 @@ pub async fn trip(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
 /// 人从合并历史撤回了一条合并：如果那是 agent 自己裁的，那一行记成 reverted。
 /// 回那一行的 id；不是 agent 的合并就是 None
 pub async fn settle_by_merge(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     merge_id: Uuid,
     user_id: Uuid,
 ) -> AppResult<Option<Uuid>> {
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里。
+    // 存不存在按回查判断，不看 rows_affected——值没变时 OB 记 0 行受影响的更新
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE agent_decisions SET status = 'reverted', decided_at = now(6), decided_by = ?
+         WHERE kb_id = ? AND merge_id = ? AND status = 'applied'",
+    )
+    .bind(user_id)
+    .bind(kb_id)
+    .bind(merge_id)
+    .execute(&mut *tx)
+    .await?;
     let id = sqlx::query_scalar(
-        "UPDATE agent_decisions SET status = 'reverted', decided_at = now(), decided_by = $3
-         WHERE kb_id = $1 AND merge_id = $2 AND status = 'applied'
-         RETURNING id",
+        "SELECT id FROM agent_decisions
+          WHERE kb_id = ? AND merge_id = ? AND status = 'reverted'",
     )
     .bind(kb_id)
     .bind(merge_id)
-    .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
 /// 开关开着、队列里还有 agent 没看过的对的库：定时扫描用
-pub async fn due(pool: &PgPool) -> AppResult<Vec<Uuid>> {
+pub async fn due(pool: &MySqlPool) -> AppResult<Vec<Uuid>> {
     let ids = sqlx::query_scalar(&format!(
         "SELECT kb.id FROM knowledge_bases kb
          WHERE kb.governance AND EXISTS (

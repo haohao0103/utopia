@@ -9,7 +9,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::business_rules::ConditionInput;
 use uuid::Uuid;
 
@@ -23,46 +23,44 @@ struct Fixture {
     w1: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let well = Uuid::now_v7();
     let (revenue, cost, margin) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let w1 = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'calc-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'calc-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'calc-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'calc-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'calc-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'calc-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'well', 'Well')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'well', 'Well')")
         .bind(well)
         .bind(kb)
         .execute(pool)
         .await?;
     for (id, key) in [(revenue, "revenue"), (cost, "cost"), (margin, "margin")] {
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype)
-             VALUES ($1, $2, $3, $3, 'attribute', 'number')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype)
+             VALUES (?, ?, ?, ?, 'attribute', 'number')",
         )
-        .bind(id)
-        .bind(kb)
-        .bind(key)
+        .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
         .execute(pool)
         .await?;
     }
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, 'W-1')",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, 'W-1')",
     )
     .bind(w1)
     .bind(kb)
@@ -80,12 +78,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn attr(pool: &PgPool, f: &Fixture, predicate: Uuid, value: f64) -> anyhow::Result<Uuid> {
+async fn attr(pool: &MySqlPool, f: &Fixture, predicate: Uuid, value: f64) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value,
                             valid_from, valid_from_precision, confidence)
-         VALUES ($1, $2, $3, $4, $5, '2023-06-01T00:00:00Z', 'day', 0.9)",
+         VALUES (?, ?, ?, ?, ?, '2023-06-01T00:00:00Z', 'day', 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -123,7 +121,7 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -151,7 +149,7 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
         assert_eq!(report.rule_hits, 1);
 
         let rows: Vec<(Uuid, Option<serde_json::Value>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT id, object_value, attribute_rule_id FROM derived_facts WHERE kb_id = $1",
+            "SELECT id, object_value, attribute_rule_id FROM derived_facts WHERE kb_id = ?",
         )
         .bind(f.kb)
         .fetch_all(&pool)
@@ -171,7 +169,7 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
         // **算式读的两条都在前提里。** 条件只提到 revenue，可 cost 也让这个数
         // 成立——漏掉它，这一行就说不出自己凭什么，改了 cost 也不会退场
         let premises: Vec<(Option<Uuid>,)> = sqlx::query_as(
-            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = $1 ORDER BY seq",
+            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = ? ORDER BY seq",
         )
         .bind(rows[0].0)
         .fetch_all(&pool)
@@ -181,9 +179,8 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
         assert!(got.contains(&rev) && got.contains(&cost));
 
         // 改掉 cost，值跟着变——这正是「算完抄回来当断言」做不到的那一半
-        sqlx::query("UPDATE facts SET object_value = $2 WHERE id = $1")
-            .bind(cost)
-            .bind(serde_json::json!({ "value": 50.0 }))
+        sqlx::query("UPDATE facts SET object_value = ? WHERE id = ?")
+            .bind(serde_json::json!({ "value": 50.0 })).bind(cost)
             .execute(&pool)
             .await?;
         let again = utopia_store::reasoning::materialize(&pool, f.kb).await?;
@@ -191,7 +188,7 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
         assert_eq!(again.inserted, 1, "250 那一行落下");
         let live: Vec<(Option<serde_json::Value>,)> = sqlx::query_as(
             "SELECT object_value FROM derived_facts
-              WHERE kb_id = $1 AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_all(&pool)
@@ -209,7 +206,7 @@ async fn a_computed_conclusion_lands_with_the_readings_it_read() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -222,7 +219,7 @@ async fn a_missing_reading_lands_nothing() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -244,7 +241,7 @@ async fn a_missing_reading_lands_nothing() -> anyhow::Result<()> {
         .await?;
         let report = utopia_store::reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(report.rule_hits, 0, "cost 没记，margin 就不该有");
-        let n: (i64,) = sqlx::query_as("SELECT count(*) FROM derived_facts WHERE kb_id = $1")
+        let n: (i64,) = sqlx::query_as("SELECT count(*) FROM derived_facts WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
@@ -253,7 +250,7 @@ async fn a_missing_reading_lands_nothing() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -269,7 +266,7 @@ async fn a_broken_expression_is_refused_where_it_is_written() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -316,7 +313,7 @@ async fn a_broken_expression_is_refused_where_it_is_written() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

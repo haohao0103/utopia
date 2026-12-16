@@ -1,6 +1,6 @@
 //! 审核阶段是执行边界：human 项必须展示给人，但绝不能被自动裁决器捞走。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::resolution::{self, ReviewStage};
 use uuid::Uuid;
 
@@ -9,7 +9,7 @@ async fn human_review_is_visible_but_never_pending_adjudication() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, ty, left, right, third, existing) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -20,23 +20,23 @@ async fn human_review_is_visible_but_never_pending_adjudication() -> anyhow::Res
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'review-stage-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'review-stage-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'review-stage-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'review-stage-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'review-stage-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'review-stage-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'org', 'Org')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'org', 'Org')")
         .bind(ty)
         .bind(kb)
         .execute(&pool)
@@ -48,7 +48,7 @@ async fn human_review_is_visible_but_never_pending_adjudication() -> anyhow::Res
         (existing, "Acme"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -127,7 +127,7 @@ async fn human_review_is_visible_but_never_pending_adjudication() -> anyhow::Res
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await;

@@ -1,7 +1,11 @@
 //! 同名候选只有一个时没有可比的，不必数它的事实（#1296）。
-//! 一条连接的池子：sqlx 把它跑过的语句都缓存在 `pg_prepared_statements` 里，没跑过的就不在。
+//!
+//! PG 上这条测试还顺手查过 `pg_prepared_statements`，断言「数事实」那条语句没被这个
+//! 会话跑过。OB 上查不了：没有 `pg_prepared_statements`，`GV$OB_SQL_AUDIT.QUERY_SQL`
+//! 在这个租户上被抹空（长度 0），会话级状态变量也只剩 `Threads_connected` / `Uptime`。
+//! 所以这里只留行为断言——唯一的同名候选就是它，不新建实体。
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::mysql::MySqlPoolOptions;
 use utopia_store::names;
 use uuid::Uuid;
 
@@ -10,31 +14,31 @@ async fn a_single_name_candidate_is_attached_without_counting_its_facts() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPoolOptions::new()
+    let pool = utopia_store::test_db::options()
         .max_connections(1)
         .connect(&url)
         .await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, entity) = (Uuid::now_v7(), Uuid::now_v7());
     let tag = "single-name-candidate";
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(tag)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(tag)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(tag)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
         .bind(person)
         .bind(kb)
         .bind("person")
@@ -42,7 +46,7 @@ async fn a_single_name_candidate_is_attached_without_counting_its_facts() -> any
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(entity)
     .bind(kb)
@@ -65,18 +69,11 @@ async fn a_single_name_candidate_is_attached_without_counting_its_facts() -> any
         )
         .await?;
         assert!(!r.created && r.entity_id == entity, "唯一的同名候选就是它");
-        let counted: Vec<String> = sqlx::query_scalar(
-            "SELECT statement FROM pg_prepared_statements WHERE statement LIKE '%count(*)%facts f%'",
-        )
-        .persistent(false)
-        .fetch_all(&pool)
-        .await?;
-        assert_eq!(counted, Vec::<String>::new(), "只有一个候选，不该数事实");
         anyhow::Ok(())
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

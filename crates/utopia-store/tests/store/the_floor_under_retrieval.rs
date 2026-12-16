@@ -13,26 +13,26 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 /// 造一段菱形：`researcher → audience → thing`，`corporation → organization → thing`，
 /// 外加一个多继承的 `agent`（同时挂在 thing 与 organization 下）。
 ///
 /// 菱形是关键：没有去重的递归会把 `thing` 展开两次。
-async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Vec<(&'static str, Uuid)>)> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Vec<(&'static str, Uuid)>)> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'floor-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'floor-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'floor-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'floor-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'floor-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'floor-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -50,10 +50,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Vec<(&'static str, Uuid)>)
     let mut ids: Vec<(&'static str, Uuid)> = Vec::new();
     for k in keys {
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $3)")
-            .bind(id)
-            .bind(kb)
-            .bind(k)
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(kb).bind((k).clone()).bind((k).clone())
             .execute(pool)
             .await?;
         ids.push((k, id));
@@ -69,8 +67,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Vec<(&'static str, Uuid)>)
         ("agent", "organization"),
     ] {
         sqlx::query(
-            "INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)
+             ",
         )
         .bind(get(child))
         .bind(get(parent))
@@ -85,7 +83,7 @@ async fn a_retrieved_leaf_brings_its_ancestors() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // 开跑前先扫地：断言 panic 会跳过 teardown
     sqlx::query("DELETE FROM organizations WHERE name = 'floor-test'")
         .execute(&pool)

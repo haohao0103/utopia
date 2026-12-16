@@ -9,7 +9,8 @@
 -- 终点——有这个状态才有它，没有就是 NULL，CHECK 钉住等价。三值逻辑的坑照旧：先写
 -- IS NOT NULL 再比字面量，否则精度为 NULL 的行会让 CHECK 静默放行。
 ALTER TABLE facts RENAME COLUMN attested_at TO attested_from;
-ALTER TABLE facts ADD COLUMN attested_to TIMESTAMPTZ;
+
+ALTER TABLE facts ADD COLUMN attested_to DATETIME(6);
 
 -- 回填：结束未知的行，说出结束的就是它自己的证据（0022 第一刀关行时把锚点换成了它，
 -- 新立的结束行锚点本来就是它那份文档）

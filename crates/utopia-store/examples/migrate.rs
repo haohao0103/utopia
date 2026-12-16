@@ -19,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("UTOPIA_DATABASE_URL 未设置"))?;
     // 建表建触发器要的权限比运行期高，和 utopia-server 启动时一样只开一个小池子、用完就关
     let pool = utopia_store::db::connect(&url, Some(2)).await?;
-    utopia_store::db::migrate(&pool).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     pool.close().await;
     // 不回显地址：它带密码，而这行会进 CI 日志
     println!("数据库迁移完成");

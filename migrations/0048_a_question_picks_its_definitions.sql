@@ -1,3 +1,5 @@
+-- [OB] 向量列：PG 的不定维 vector 在 OB 上必须定维（不定维报 1064）。
+-- [OB] 本文件按 OB_VECTOR_DIM=1024 生成；换嵌入模型（维度不同）必须重建这些列。
 -- 问数按问题挑口径，而不是把前 30 条全塞进提示词（#574）。
 --
 -- `chat.rs` 从前读 `confirmed(kb, 30)`：按概念名字典序取前三十条。二十七条口径
@@ -8,7 +10,8 @@
 -- `entity_types` 的嵌入索引（`embedding` / `embedded_model` / `embedded_text`）——
 -- 模型换了或文本改了就重嵌，谁都不用记得去刷新。
 
-ALTER TABLE concept_mappings
-    ADD COLUMN embedding      vector,
-    ADD COLUMN embedded_model TEXT,
-    ADD COLUMN embedded_text  TEXT;
+ALTER TABLE concept_mappings ADD COLUMN embedding VECTOR(1024) ;
+
+ALTER TABLE concept_mappings ADD COLUMN embedded_model VARCHAR(255) ;
+
+ALTER TABLE concept_mappings ADD COLUMN embedded_text VARCHAR(255);

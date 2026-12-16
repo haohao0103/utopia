@@ -11,7 +11,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{name_vectors, names, ontology, resolution};
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ struct Fx {
     federal_agency: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     // 顶上要有一个根：类层级那条规则里「共有的祖先」不算根（schema.org 里万物皆
     // Thing，算上它 Person 与 Organization 也成了一家），所以 organization 得有父类
@@ -37,17 +37,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'disjoint-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'disjoint-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'disjoint-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'disjoint-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'disjoint-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'disjoint-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -61,10 +61,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         (agency, "agency"),
         (federal_agency, "federal_agency"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $3)")
-            .bind(id)
-            .bind(kb)
-            .bind(key)
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
             .execute(pool)
             .await?;
     }
@@ -75,7 +73,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         (agency, organization),
         (federal_agency, agency),
     ] {
-        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
             .bind(child)
             .bind(parent)
             .execute(pool)
@@ -92,10 +90,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fx, name: &str, type_id: Uuid) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fx, name: &str, type_id: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -108,7 +106,7 @@ async fn entity(pool: &PgPool, f: &Fx, name: &str, type_id: Uuid) -> anyhow::Res
 
 /// 消解一条 mention，回它挂上的「类型漂移」审核对指向谁
 async fn drift_reviews(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fx,
     name: &str,
     type_id: Uuid,
@@ -131,7 +129,7 @@ async fn a_declared_disjointness_keeps_names_apart() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -190,7 +188,7 @@ async fn a_declared_disjointness_keeps_names_apart() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;
@@ -203,7 +201,7 @@ async fn a_declared_disjointness_keeps_near_names_apart() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -211,7 +209,7 @@ async fn a_declared_disjointness_keeps_near_names_apart() -> anyhow::Result<()> 
         let fact = names::record(&pool, f.kb, orion, "Orion Labs", None, None)
             .await?
             .expect("a named entity gets a name fact");
-        let near = vec![1.0, 0.0, 0.0];
+        let near = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         name_vectors::set(&pool, f.kb, &[(fact, orion, near.clone())]).await?;
         let proposed = |mention: &'static str| {
             let (pool, near) = (&pool, &near);
@@ -251,7 +249,7 @@ async fn a_declared_disjointness_keeps_near_names_apart() -> anyhow::Result<()> 
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

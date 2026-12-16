@@ -19,8 +19,8 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let issuer = format!("http://{}", listener.local_addr()?);
@@ -110,9 +110,9 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
     );
     let result = async {
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES('{org}','exchange-test');
-             INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES('{user}','{org}','{user}@example.test','unused','Test');
-             INSERT INTO oidc_identities(issuer,subject,user_id) VALUES('{issuer}','{subject}','{user}');"
+            "INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'exchange-test');
+             INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@example.test','unused','Test');
+             INSERT INTO oidc_identities(issuer,subject,user_id) VALUES('{issuer}','{subject}',UUID_TO_BIN('{user}'));"
         ))
         .execute(&pool)
         .await?;
@@ -161,7 +161,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
             serde_json::from_value(body["expires_at"].clone())?;
         anyhow::ensure!(expires_at > chrono::Utc::now() + chrono::Duration::days(6));
         let audited: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit_events WHERE actor_id = $1 AND action = 'auth.oidc_exchange'",
+            "SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'auth.oidc_exchange'",
         )
         .bind(user)
         .fetch_one(&pool)
@@ -182,7 +182,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
         let (status, body) = exchange(sign("nobody-linked-this")?).await?;
         anyhow::ensure!(body["code"] == "oidc_unlinked", "unlinked: {status} {body}");
 
-        sqlx::query("UPDATE users SET deactivated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE users SET deactivated_at = now(6) WHERE id = ?")
             .bind(user)
             .execute(&pool)
             .await?;
@@ -200,7 +200,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
             )
         };
         let ann = Uuid::now_v7();
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'unused','Ann')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'unused','Ann')")
             .bind(ann)
             .bind(org)
             .bind(format!("{ann}@example.test"))
@@ -212,7 +212,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
         anyhow::ensure!(status == StatusCode::OK && user_of(&body)? == ann, "existing by email: {status} {body}");
 
         let duplicate = Uuid::now_v7();
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'unused','Duplicate Ann')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'unused','Duplicate Ann')")
             .bind(duplicate)
             .bind(org)
             .bind(format!("{ann}@EXAMPLE.TEST"))
@@ -225,7 +225,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
                 && body["error"] == "The identity could not be mapped to an account",
             "ambiguous email: {status} {body}"
         );
-        let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_identities WHERE issuer = $1 AND (subject = 'ambiguous-ann' OR user_id = $2)")
+        let linked: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_identities WHERE issuer = ? AND (subject = 'ambiguous-ann' OR user_id = ?)")
             .bind(&issuer).bind(duplicate).fetch_one(&pool).await?;
         anyhow::ensure!(linked == 0);
 
@@ -242,7 +242,7 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
         let accounts = |email: String| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE lower(email) = lower($1)")
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE lower(email) = lower(?)")
                     .bind(email)
                     .fetch_one(&pool)
                     .await
@@ -267,11 +267,11 @@ async fn exchange_maps_only_linked_active_people_and_spends_each_token_once() ->
     .await;
     std::env::remove_var("UTOPIA_OIDC_ALLOWED_DOMAINS");
     server.abort();
-    sqlx::query("DELETE FROM users WHERE email = $1")
+    sqlx::query("DELETE FROM users WHERE email = ?")
         .bind(&bea_email)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

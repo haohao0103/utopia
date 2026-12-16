@@ -7,7 +7,7 @@
 //! 词汇表用 schema.org 那一套（`works_for`），**正是原先那张词表里没有的**：
 //! 这个测试在旧实现上必须是红的，否则它什么也没证明。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -23,7 +23,7 @@ struct Fixture {
     lin: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, organization, document) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     // works_for 声明了值域；mentioned_in 是抽取顺手长出来的，没人说过它指向什么
@@ -33,17 +33,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (smith_a, smith_b) = (Uuid::now_v7(), Uuid::now_v7());
     let (wang_a, wang_b, lin) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'disambig-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'disambig-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'disambig-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'disambig-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'disambig-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'disambig-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -54,7 +54,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (organization, "organization", "Organization"),
         (document, "document", "Document"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -64,15 +64,15 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     // works_for：状态关系，声明了值域 → 身份性的
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal)
-         VALUES ($1, $2, 'works_for', 'works for', 'state')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+         VALUES (?, ?, 'works_for', 'works for', 'state')",
     )
     .bind(works_for)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES (?, ?)",
     )
     .bind(works_for)
     .bind(organization)
@@ -81,8 +81,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // mentioned_in：没声明值域，且是事件——**置信度和时间都更占优**，
     // 旧排序（confidence DESC, recorded_at DESC）会选它
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal)
-         VALUES ($1, $2, 'mentioned_in', 'mentioned in', 'event')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+         VALUES (?, ?, 'mentioned_in', 'mentioned in', 'event')",
     )
     .bind(mentioned_in)
     .bind(kb)
@@ -101,7 +101,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (lin, person, "Lin Zhao"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -116,7 +116,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                 confidence, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -174,8 +174,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn suffix(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<String>> {
-    let row: (Option<String>,) = sqlx::query_as("SELECT disambiguator FROM entities WHERE id = $1")
+async fn suffix(pool: &MySqlPool, id: Uuid) -> anyhow::Result<Option<String>> {
+    let row: (Option<String>,) = sqlx::query_as("SELECT disambiguator FROM entities WHERE id = ?")
         .bind(id)
         .fetch_one(pool)
         .await?;
@@ -187,7 +187,7 @@ async fn a_suffix_comes_from_the_ontology_not_a_word_list() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     for name in ["John Smith", "Wang Ning", "Lin Zhao"] {
@@ -226,11 +226,11 @@ async fn a_suffix_comes_from_the_ontology_not_a_word_list() -> anyhow::Result<()
     // 4. 组内唯一：没有要分开的对象，就不该挂后缀
     assert_eq!(suffix(&pool, f.lin).await?, None);
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

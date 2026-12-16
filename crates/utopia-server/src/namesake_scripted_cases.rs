@@ -193,7 +193,7 @@ async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> axum::respons
 mod decision_measurements;
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -207,19 +207,19 @@ struct Fx {
 }
 
 impl Fx {
-    async fn new(pool: &sqlx::PgPool, case: &Case, org: Uuid) -> anyhow::Result<Self> {
+    async fn new(pool: &sqlx::MySqlPool, case: &Case, org: Uuid) -> anyhow::Result<Self> {
         let (ws, kb) = (Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("INSERT INTO organizations(id,name) VALUES ($1,'scripted-namesake')")
+        sqlx::query("INSERT INTO organizations(id,name) VALUES (?,'scripted-namesake')")
             .bind(org)
             .execute(pool)
             .await?;
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES ($1,$2,'scripted-namesake')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES (?,?,'scripted-namesake')")
             .bind(ws)
             .bind(org)
             .execute(pool)
             .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ($1,$2,'scripted-namesake')",
+            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (?,?,'scripted-namesake')",
         )
         .bind(kb)
         .bind(ws)
@@ -229,7 +229,7 @@ impl Fx {
         let chunks = std::array::from_fn(|_| Uuid::now_v7());
         let departments = [Uuid::now_v7(), Uuid::now_v7()];
         for i in 0..2 {
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,$3)")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES (?,?,?)")
                 .bind(departments[i])
                 .bind(kb)
                 .bind(DEPARTMENTS[i])
@@ -253,7 +253,7 @@ impl Fx {
             _ => "Unused incoming passage.".into(),
         });
         for i in 0..3 {
-            sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES ($1,$2,$3,$4)")
+            sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES (?,?,?,?)")
                 .bind(docs[i])
                 .bind(kb)
                 .bind(format!("directory-{i}.txt"))
@@ -267,8 +267,10 @@ impl Fx {
                 .await?;
             // Fixed context vectors exercise the real resolver without downloading an
             // embedding model or involving the independent name-vector recall channel.
-            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES ($1,$2,$3,0,$4,'[1,0,0]'::vector)")
-                .bind(chunks[i]).bind(kb).bind(docs[i]).bind(&quotes[i]).execute(pool).await?;
+            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text,embedding) VALUES (?,?,?,0,?,?)")
+                .bind(chunks[i]).bind(kb).bind(docs[i]).bind(&quotes[i])
+                .bind(utopia_store::test_db::unit_vector(0))
+                .execute(pool).await?;
         }
         let model = Model::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -316,18 +318,22 @@ impl Fx {
 
     async fn seed(&self, i: usize, check: Check) -> anyhow::Result<Uuid> {
         let id = Uuid::now_v7();
-        let profile = if i == 0 { "[1,0,0]" } else { "[0.8,0.6,0]" };
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,profile_embedding,profile_n) VALUES ($1,$2,'Alex Lee',$3::vector,1)")
-            .bind(id).bind(self.kb).bind(profile).execute(&self.pool).await?;
+        let profile = if i == 0 {
+            utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0])
+        } else {
+            utopia_store::test_db::padded_vec(&[0.8, 0.6, 0.0])
+        };
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,profile_embedding,profile_n) VALUES (?,?,'Alex Lee',?,1)")
+            .bind(id).bind(self.kb).bind(utopia_core::Vector::from(profile)).execute(&self.pool).await?;
         let fact = Uuid::now_v7();
         if matches!(check, Check::Adjudicator { literal: true }) {
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,layer,phrase,object_value) VALUES ($1,$2,$3,'open','employee number',$4)")
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,layer,phrase,object_value) VALUES (?,?,?,'open','employee number',?)")
                 .bind(fact).bind(self.kb).bind(id).bind(json!({"value":EMPLOYEES[i]})).execute(&self.pool).await?;
         } else {
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,layer,phrase,object_id) VALUES ($1,$2,$3,'open','works for',$4)")
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,layer,phrase,object_id) VALUES (?,?,?,'open','works for',?)")
                 .bind(fact).bind(self.kb).bind(id).bind(self.departments[i]).execute(&self.pool).await?;
         }
-        sqlx::query("INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES ($1,$2,$3,$4,1)")
+        sqlx::query("INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES (?,?,?,?,1)")
             .bind(fact).bind(self.chunks[i]).bind(&self.quotes[i]).bind(self.docs[i]).execute(&self.pool).await?;
         Ok(id)
     }
@@ -351,14 +357,14 @@ impl Fx {
                 crate::extraction::extract_document(&self.state, self.docs[2], Default::default())
                     .await?;
                 let status: String =
-                    sqlx::query_scalar("SELECT graph_status FROM documents WHERE id=$1")
+                    sqlx::query_scalar("SELECT graph_status FROM documents WHERE id=?")
                         .bind(self.docs[2])
                         .fetch_one(&self.pool)
                         .await?;
                 anyhow::ensure!(status == "done", "extraction did not complete: {status}");
                 let owners: Vec<Uuid> = sqlx::query_scalar(
                     "SELECT DISTINCT f.subject_id FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id
-                     WHERE f.kb_id=$1 AND fe.document_id=$2 AND f.layer='open' AND f.phrase='submitted'")
+                     WHERE f.kb_id=? AND fe.document_id=? AND f.layer='open' AND f.phrase='submitted'")
                     .bind(self.kb).bind(self.docs[2]).fetch_all(&self.pool).await?;
                 anyhow::ensure!(
                     owners.len() == 1,
@@ -435,7 +441,7 @@ impl Fx {
             model_calls == 1,
             "expected one scripted request, got {model_calls}"
         );
-        let pending_human: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=$1 AND stage='human' AND status='pending'")
+        let pending_human: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=? AND stage='human' AND status='pending'")
             .bind(self.kb).fetch_one(&self.pool).await?;
         anyhow::ensure!(
             pending_human
@@ -456,11 +462,12 @@ impl Fx {
         let text = "Finance assigned a report to Alex Lee.";
         // Both namesakes tie. Finance is the statement's subject, so its quote
         // cannot rescue the object through the old #331 whole-chunk tie shortcut.
-        sqlx::query("UPDATE entities SET profile_embedding='[1,0,0]'::vector WHERE id=$1")
+        sqlx::query("UPDATE entities SET profile_embedding=? WHERE id=?")
+            .bind(utopia_store::test_db::unit_vector(0))
             .bind(holders[1])
             .execute(&self.pool)
             .await?;
-        sqlx::query("UPDATE chunks SET text=$1 WHERE id=$2")
+        sqlx::query("UPDATE chunks SET text=? WHERE id=?")
             .bind(text)
             .bind(self.chunks[2])
             .execute(&self.pool)
@@ -473,9 +480,9 @@ impl Fx {
             .to_string(),
         });
         crate::extraction::extract_document(&self.state, self.docs[2], Default::default()).await?;
-        let owners: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT f.object_id FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id WHERE f.kb_id=$1 AND fe.document_id=$2 AND f.layer='open' AND f.phrase='assigned'")
+        let owners: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT f.object_id FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id WHERE f.kb_id=? AND fe.document_id=? AND f.layer='open' AND f.phrase='assigned'")
             .bind(self.kb).bind(self.docs[2]).fetch_all(&self.pool).await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entities WHERE kb_id=$1 AND canonical_name='Alex Lee' AND merged_into IS NULL")
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entities WHERE kb_id=? AND canonical_name='Alex Lee' AND merged_into IS NULL")
             .bind(self.kb).fetch_one(&self.pool).await?;
         Ok((
             owners.len() == 1 && !holders.contains(&owners[0]) && count == 3,
@@ -522,7 +529,7 @@ impl Fx {
                 // candidates; limiting corroboration to one spelling loses the clue.
                 entities[0] = json!(["**Alex Lee**", "person", 1]);
                 statements[0][1] = json!("**Alex Lee**");
-                sqlx::query("UPDATE entities SET canonical_name='**Alex Lee**' WHERE id=$1")
+                sqlx::query("UPDATE entities SET canonical_name='**Alex Lee**' WHERE id=?")
                     .bind(holders[1])
                     .execute(&self.pool)
                     .await?;
@@ -569,7 +576,7 @@ impl Fx {
                 null
             ])),
             SharedDepartment => {
-                sqlx::query("UPDATE facts SET object_id=$1 WHERE kb_id=$2 AND subject_id=$3 AND layer='open'")
+                sqlx::query("UPDATE facts SET object_id=? WHERE kb_id=? AND subject_id=? AND layer='open'")
                     .bind(self.departments[1]).bind(self.kb).bind(holders[0]).execute(&self.pool).await?;
             }
             _ => {}
@@ -580,7 +587,7 @@ impl Fx {
             let person = Uuid::now_v7();
             person_class = Some(person);
             sqlx::query(
-                "INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,'person','Person')",
+                "INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'person','Person')",
             )
             .bind(person)
             .bind(self.kb)
@@ -591,7 +598,7 @@ impl Fx {
             } else {
                 holders[0]
             };
-            sqlx::query("UPDATE entities SET type_id=$1 WHERE id=$2")
+            sqlx::query("UPDATE entities SET type_id=? WHERE id=?")
                 .bind(person)
                 .bind(typed_holder)
                 .execute(&self.pool)
@@ -611,16 +618,16 @@ impl Fx {
             }
             if guard == IncompatibleType {
                 let organization = Uuid::now_v7();
-                sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,'organization','Organization')")
+                sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'organization','Organization')")
                     .bind(organization).bind(self.kb).execute(&self.pool).await?;
-                sqlx::query("UPDATE entities SET type_id=$1 WHERE id=$2")
+                sqlx::query("UPDATE entities SET type_id=? WHERE id=?")
                     .bind(organization)
                     .bind(holders[1])
                     .execute(&self.pool)
                     .await?;
             }
         }
-        sqlx::query("UPDATE chunks SET text=$1 WHERE id=$2")
+        sqlx::query("UPDATE chunks SET text=? WHERE id=?")
             .bind(text)
             .bind(self.chunks[2])
             .execute(&self.pool)
@@ -633,12 +640,12 @@ impl Fx {
             text: json!({"e":entities,"s":statements,"n":[]}).to_string(),
         });
         crate::extraction::extract_document(&self.state, self.docs[2], Default::default()).await?;
-        let owners: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT f.subject_id FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id WHERE f.kb_id=$1 AND fe.document_id=$2 AND f.layer='open' AND f.phrase='submitted'")
+        let owners: Vec<Uuid> = sqlx::query_scalar("SELECT DISTINCT f.subject_id FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id WHERE f.kb_id=? AND fe.document_id=? AND f.layer='open' AND f.phrase='submitted'")
             .bind(self.kb).bind(self.docs[2]).fetch_all(&self.pool).await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entities WHERE kb_id=$1 AND canonical_name IN ('Alex Lee','**Alex Lee**') AND merged_into IS NULL")
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entities WHERE kb_id=? AND canonical_name IN ('Alex Lee','**Alex Lee**') AND merged_into IS NULL")
             .bind(self.kb).fetch_one(&self.pool).await?;
         let reviews: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM resolution_reviews WHERE kb_id=$1 AND status='pending'",
+            "SELECT count(*) FROM resolution_reviews WHERE kb_id=? AND status='pending'",
         )
         .bind(self.kb)
         .fetch_one(&self.pool)
@@ -649,10 +656,9 @@ impl Fx {
         // 不会是 aligned；从前它留着空类，是补投影缺席的结果，不是规矩
         let type_from_alignment = if guard == TypedToUntyped {
             sqlx::query_scalar::<_, bool>(
-                "SELECT type_source = 'aligned' AND type_id = $2 FROM entities WHERE id=$1",
+                "SELECT type_source = 'aligned' AND type_id = ? FROM entities WHERE id=?",
             )
-            .bind(expected)
-            .bind(person_class)
+            .bind(person_class).bind(expected)
             .fetch_one(&self.pool)
             .await?
         } else {
@@ -667,13 +673,12 @@ impl Fx {
     async fn cleanup(&self) -> anyhow::Result<()> {
         self.server.abort();
         sqlx::query(
-            "DELETE FROM jobs WHERE payload->>'kb_id'=$1 OR payload->>'document_id'=ANY($2)",
+            "DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) MEMBER OF (CAST(? AS JSON))",
         )
-        .bind(self.kb.to_string())
-        .bind(self.docs.map(|d| d.to_string()).to_vec())
+        .bind(self.kb.to_string()).bind(utopia_store::json_array(&self.docs.map(|d| d.to_string()).to_vec()))
         .execute(&self.pool)
         .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -686,7 +691,7 @@ async fn scripted_namesake_cases_have_only_the_named_known_failures() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // CI migrates first; this fixture must not race a global migration.
     let mut mismatches = Vec::new();
     let mut seen = Vec::new();
@@ -698,7 +703,7 @@ async fn scripted_namesake_cases_have_only_the_named_known_failures() -> anyhow:
             let f = match Fx::new(&pool, case, org).await {
                 Ok(f) => f,
                 Err(error) => {
-                    sqlx::query("DELETE FROM organizations WHERE id=$1")
+                    sqlx::query("DELETE FROM organizations WHERE id=?")
                         .bind(org)
                         .execute(&pool)
                         .await?;

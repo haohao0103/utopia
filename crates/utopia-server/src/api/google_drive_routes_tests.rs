@@ -9,7 +9,7 @@ use tower::ServiceExt;
 use utopia_core::models::User;
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     kb: Uuid,
     source: Uuid,
@@ -23,20 +23,20 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let id = Uuid::now_v7;
         let (org, ws, kb, connector, colleague) = (id(), id(), id(), id(), id());
         // 插进去的只有本地生成的 UUID
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','google-drive-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','google-drive-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'google-drive-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'google-drive-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES
-                 ('{connector}','{org}','{connector}@drive.test','Connector','unused'),
-                 ('{colleague}','{org}','{colleague}@drive.test','Colleague','unused');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','drive');
+                 (UUID_TO_BIN('{connector}'),UUID_TO_BIN('{org}'),'{connector}@drive.test','Connector','unused'),
+                 (UUID_TO_BIN('{colleague}'),UUID_TO_BIN('{org}'),'{colleague}@drive.test','Colleague','unused');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'drive');
              INSERT INTO kb_members(kb_id,user_id,role) VALUES
-                 ('{kb}','{connector}','editor'), ('{kb}','{colleague}','editor');"
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{connector}'),'editor'), (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{colleague}'),'editor');"
         ))
         .execute(&pool)
         .await?;
@@ -105,7 +105,7 @@ impl Fixture {
     }
 
     async fn demote_connector(&self) -> anyhow::Result<()> {
-        sqlx::query("UPDATE kb_members SET role = 'viewer' WHERE kb_id = $1 AND user_id = $2")
+        sqlx::query("UPDATE kb_members SET role = 'viewer' WHERE kb_id = ? AND user_id = ?")
             .bind(self.kb)
             .bind(self.connector.id)
             .execute(&self.pool)
@@ -140,8 +140,8 @@ impl Fixture {
         Ok(sqlx::query_as(
             "SELECT last_sync_status,
                     (SELECT count(*) FROM jobs WHERE kind = 'sync_source'
-                       AND payload->>'source_id' = sources.id::text)
-               FROM sources WHERE id = $1",
+                       AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = BIN_TO_UUID(sources.id))
+               FROM sources WHERE id = ?",
         )
         .bind(self.source)
         .fetch_one(&self.pool)
@@ -165,21 +165,27 @@ impl Fixture {
 
     async fn reject_sync_jobs(&self, reject: bool) -> anyhow::Result<()> {
         // 名称和拒绝条件都限定到本测试的来源，清理不会删除其他测试的注入器。
+        // OB 复合触发器体 + SIGNAL（探针 17）：plpgsql 函数变成单个触发器
         let guard = format!("test_reject_source_sync_{}", self.source.simple());
-        let sql = if reject {
-            format!(
-                "CREATE FUNCTION {guard}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-                   IF NEW.kind = 'sync_source' AND NEW.payload->>'source_id' = '{}'
-                   THEN RAISE EXCEPTION 'test source sync insert failure'; END IF;
-                   RETURN NEW; END $$;
-                 CREATE TRIGGER {guard} BEFORE INSERT ON jobs
-                   FOR EACH ROW EXECUTE FUNCTION {guard}();",
+        if reject {
+            sqlx::query(&format!(
+                "CREATE TRIGGER {guard} BEFORE INSERT ON jobs FOR EACH ROW
+                 BEGIN
+                   IF NEW.kind = 'sync_source'
+                      AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(NEW.payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = '{}'
+                   THEN
+                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test source sync insert failure';
+                   END IF;
+                 END",
                 self.source
-            )
+            ))
+            .execute(&self.pool)
+            .await?;
         } else {
-            format!("DROP TRIGGER IF EXISTS {guard} ON jobs; DROP FUNCTION IF EXISTS {guard}();")
-        };
-        sqlx::raw_sql(&sql).execute(&self.pool).await?;
+            sqlx::query(&format!("DROP TRIGGER IF EXISTS {guard}"))
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -300,7 +306,7 @@ async fn a_callback_after_ten_minutes_is_expired() -> anyhow::Result<()> {
     };
     let flow_state = fx.flow().await?;
     sqlx::query(
-        "UPDATE google_drive_flows SET expires_at = now() - interval '1 second' WHERE state = $1",
+        "UPDATE google_drive_flows SET expires_at = now(6) - INTERVAL 1 SECOND WHERE state = ?",
     )
     .bind(&flow_state)
     .execute(&fx.pool)

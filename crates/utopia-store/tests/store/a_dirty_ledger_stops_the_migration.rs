@@ -10,7 +10,7 @@
 //!
 //! 建库失败（角色没权限的环境）与没有 UTOPIA_DATABASE_URL 一样处理：跳过。
 
-use sqlx::{Acquire, PgPool};
+use sqlx::{Acquire, MySqlPool};
 use uuid::Uuid;
 
 /// 维护库的地址：`…/utopia` → `…/postgres`
@@ -21,7 +21,7 @@ fn admin_url() -> Option<String> {
 }
 
 /// 按文件顺序跑 ≤ `through` 的迁移，各自一个事务（与 sqlx::migrate 同一形状）
-async fn migrate_to(pool: &PgPool, through: i64) -> anyhow::Result<()> {
+async fn migrate_to(pool: &MySqlPool, through: i64) -> anyhow::Result<()> {
     let migrator = sqlx::migrate!("../../migrations");
     let mut conn = pool.acquire().await?;
     for m in migrator.iter().filter(|m| m.version <= through) {
@@ -32,7 +32,7 @@ async fn migrate_to(pool: &PgPool, through: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn migration_70(pool: &PgPool) -> Result<(), sqlx::Error> {
+async fn migration_70(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     let migrator = sqlx::migrate!("../../migrations");
     let m = migrator
         .iter()
@@ -51,9 +51,9 @@ async fn migration_70(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// 隔离库：建 → 迁到 0069 → 返回（库名, 连接池）。失败就地跳过
-async fn scratch(suffix: &str) -> Option<(String, PgPool)> {
+async fn scratch(suffix: &str) -> Option<(String, MySqlPool)> {
     let admin = admin_url()?;
-    let admin_pool = PgPool::connect(&admin).await.ok()?;
+    let admin_pool = utopia_store::test_db::pool(&admin).await.ok()?;
     let name = format!("xkb70_{}_{}", suffix, Uuid::now_v7().simple());
     let created = sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin_pool)
@@ -65,7 +65,7 @@ async fn scratch(suffix: &str) -> Option<(String, PgPool)> {
     }
     let url = utopia_store::test_db::url()?;
     let (head, _) = url.rsplit_once('/')?;
-    let pool = PgPool::connect(&format!("{head}/{name}")).await.ok()?;
+    let pool = utopia_store::test_db::pool(&format!("{head}/{name}")).await.ok()?;
     if let Err(e) = migrate_to(&pool, 69).await {
         eprintln!("跳过：迁到 0069 失败（迁移链自身的问题）: {e}");
         drop_scratch(&name).await;
@@ -76,8 +76,8 @@ async fn scratch(suffix: &str) -> Option<(String, PgPool)> {
 
 async fn drop_scratch(name: &str) {
     if let Some(admin) = admin_url() {
-        if let Ok(pool) = PgPool::connect(&admin).await {
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        if let Ok(pool) = utopia_store::test_db::pool(&admin).await {
+            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
                 .execute(&pool)
                 .await;
             pool.close().await;
@@ -87,25 +87,25 @@ async fn drop_scratch(name: &str) {
 
 /// 0070 之前合法的最小坏账：库 A 的文档+段落+实体+事实，库 B 的实体与段落——
 /// 证据行把 A 的事实配到 B 的段落上
-async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
+async fn seed_dirty(pool: &MySqlPool) -> anyhow::Result<()> {
     let (org, ws, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'm70-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'm70-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'm70-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'm70-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for kb in [a, b] {
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'm70-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'm70-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -115,7 +115,7 @@ async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
     let (doc_a, doc_b) = (Uuid::now_v7(), Uuid::now_v7());
     let (chunk_b, ent_a, ent_b) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     for (id, kb) in [(ent_a, a), (ent_b, b)] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'e')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'e')")
             .bind(id)
             .bind(kb)
             .execute(pool)
@@ -124,7 +124,7 @@ async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
     for (id, kb, name) in [(doc_a, a, "a.md"), (doc_b, b, "b.md")] {
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-             VALUES ($1, $2, $3, $4, 'ready', $5)",
+             VALUES (?, ?, ?, ?, 'ready', ?)",
         )
         .bind(id)
         .bind(kb)
@@ -136,7 +136,7 @@ async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
     }
     // B 库自己的段落——0070 之前把它配到 A 的事实上，什么都不会拦
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'x')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'x')",
     )
     .bind(chunk_b)
     .bind(b)
@@ -146,7 +146,7 @@ async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
     let fact_a = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, 0.9)",
+         VALUES (?, ?, ?, ?, 0.9)",
     )
     .bind(fact_a)
     .bind(a)
@@ -155,7 +155,7 @@ async fn seed_dirty(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
     // 坏行：A 的事实配 B 的段落
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES (?, ?)")
         .bind(fact_a)
         .bind(chunk_b)
         .execute(pool)
@@ -171,7 +171,8 @@ async fn a_clean_ledger_takes_the_invariant() -> anyhow::Result<()> {
     let r = migration_70(&pool).await;
     assert!(r.is_ok(), "干净的 0069 库必须装得上 0070: {r:?}");
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'fact_evidence_same_kb'",
+        "SELECT COUNT(*) FROM information_schema.TRIGGERS
+          WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'fact_evidence_same_kb'",
     )
     .fetch_one(&pool)
     .await?;
@@ -195,7 +196,10 @@ async fn a_dirty_ledger_stops_the_migration_atomically() -> anyhow::Result<()> {
         "中止要报出坏在哪条边: {msg}"
     );
     let n: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM pg_trigger WHERE tgname LIKE '%same_kb%'")
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TRIGGERS
+              WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE '%same_kb%'",
+        )
             .fetch_one(&pool)
             .await?;
     assert_eq!(n, 0, "中止的迁移不许留下半个不变量");

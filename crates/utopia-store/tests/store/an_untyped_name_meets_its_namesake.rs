@@ -7,7 +7,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -15,21 +15,21 @@ async fn an_untyped_mention_attaches_to_its_untyped_namesake() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'untyped-namesake-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'untyped-namesake-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'untyped-namesake-test')",
+        "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'untyped-namesake-test')",
     )
     .bind(ws)
     .bind(org)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'untyped-namesake-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'untyped-namesake-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -65,14 +65,14 @@ async fn an_untyped_mention_attaches_to_its_untyped_namesake() -> anyhow::Result
     );
     assert!(!again.created);
     let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM entities WHERE kb_id = $1 AND merged_into IS NULL",
+        "SELECT count(*) FROM entities WHERE kb_id = ? AND merged_into IS NULL",
     )
     .bind(kb)
     .fetch_one(&pool)
     .await?;
     assert_eq!(n, 1);
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

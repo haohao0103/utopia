@@ -1,18 +1,18 @@
 //! 授予、收回系统管理员——打在真库上。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn org_with_admin_and_member(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn org_with_admin_and_member(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, admin, member) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'sysadmin-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'sysadmin-test')")
         .bind(org)
         .execute(pool)
         .await?;
     for (id, mail, is_admin) in [(admin, "admin", true), (member, "member", false)] {
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, 'u', 'x', $4)",
+             VALUES (?, ?, ?, 'u', 'x', ?)",
         )
         .bind(id)
         .bind(org)
@@ -24,9 +24,9 @@ async fn org_with_admin_and_member(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid,
     Ok((org, admin, member))
 }
 
-async fn is_admin(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+async fn is_admin(pool: &MySqlPool, id: Uuid) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+        sqlx::query_scalar("SELECT is_admin FROM users WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -38,7 +38,7 @@ async fn granting_a_member_makes_them_admin() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, admin, member) = org_with_admin_and_member(&pool).await?;
 
     let run = async {
@@ -55,7 +55,7 @@ async fn granting_a_member_makes_them_admin() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -67,7 +67,7 @@ async fn revoking_your_own_flag_is_refused_and_you_stay_admin() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, admin, member) = org_with_admin_and_member(&pool).await?;
 
     let run = async {
@@ -79,7 +79,7 @@ async fn revoking_your_own_flag_is_refused_and_you_stay_admin() -> anyhow::Resul
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -91,7 +91,7 @@ async fn granting_a_deactivated_or_unknown_user_is_not_found() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, admin, member) = org_with_admin_and_member(&pool).await?;
 
     let run = async {
@@ -108,7 +108,7 @@ async fn granting_a_deactivated_or_unknown_user_is_not_found() -> anyhow::Result
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -8,7 +8,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::secrets;
 use utopia_store::{datasources, sealing, settings, sources};
 use uuid::Uuid;
@@ -20,32 +20,31 @@ struct Fx {
     user: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'seal-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'seal-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'seal-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'seal-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@seal.test', 's', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@seal.test'), 's', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'seal-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'seal-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -54,7 +53,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     Ok(Fx { org, ws, kb, user })
 }
 
-async fn raw(pool: &PgPool, sql: &str, id: Uuid) -> anyhow::Result<Option<String>> {
+async fn raw(pool: &MySqlPool, sql: &str, id: Uuid) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar(sql).bind(id).fetch_one(pool).await?)
 }
 
@@ -65,7 +64,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
     };
     // 这个测试二进制自己装一把钥匙；服务里由 main 装
     secrets::init(secrets::generate_key());
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let mut ds: Option<Uuid> = None;
 
@@ -86,7 +85,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         assert_eq!(s.chat_api_key.as_deref(), Some("sk-chat-1"));
         let stored = raw(
             &pool,
-            "SELECT chat_api_key FROM llm_settings WHERE workspace_id = $1",
+            "SELECT chat_api_key FROM llm_settings WHERE workspace_id = ?",
             f.ws,
         )
         .await?
@@ -128,7 +127,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         ds = Some(id);
         let stored = raw(
             &pool,
-            "SELECT conn_string FROM data_sources WHERE id = $1",
+            "SELECT conn_string FROM data_sources WHERE id = ?",
             id,
         )
         .await?
@@ -163,7 +162,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         assert_eq!(src.config["auth_header"], "Bearer t0k");
         let stored = raw(
             &pool,
-            "SELECT config->>'auth_header' FROM sources WHERE id = $1",
+            "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(config, '$.auth_header')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM sources WHERE id = ?",
             src.id,
         )
         .await?
@@ -183,7 +182,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         .await?;
         let stored = raw(
             &pool,
-            "SELECT config->>'refresh_token' FROM sources WHERE id = $1",
+            "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(config, '$.refresh_token')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM sources WHERE id = ?",
             src.id,
         )
         .await?
@@ -202,7 +201,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         sources::set_ingest_token(&pool, src.id, "utp_push_1").await?;
         let stored = raw(
             &pool,
-            "SELECT ingest_token FROM sources WHERE id = $1",
+            "SELECT ingest_token FROM sources WHERE id = ?",
             src.id,
         )
         .await?
@@ -215,12 +214,12 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
 
         // 4. 旧行：明文照常读，补封之后是密文、读出来还是原文
         sqlx::query(
-            "UPDATE llm_settings SET chat_api_key = 'legacy-plain' WHERE workspace_id = $1",
+            "UPDATE llm_settings SET chat_api_key = 'legacy-plain' WHERE workspace_id = ?",
         )
         .bind(f.ws)
         .execute(&pool)
         .await?;
-        sqlx::query("UPDATE sources SET ingest_token = 'utp_legacy' WHERE id = $1")
+        sqlx::query("UPDATE sources SET ingest_token = 'utp_legacy' WHERE id = ?")
             .bind(src.id)
             .execute(&pool)
             .await?;
@@ -239,7 +238,7 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
         assert_eq!(n, 2, "both legacy rows were sealed");
         let stored = raw(
             &pool,
-            "SELECT chat_api_key FROM llm_settings WHERE workspace_id = $1",
+            "SELECT chat_api_key FROM llm_settings WHERE workspace_id = ?",
             f.ws,
         )
         .await?
@@ -269,16 +268,16 @@ async fn a_secret_is_sealed_at_rest() -> anyhow::Result<()> {
     .await;
 
     if let Some(id) = ds {
-        let _ = sqlx::query("DELETE FROM data_sources WHERE id = $1")
+        let _ = sqlx::query("DELETE FROM data_sources WHERE id = ?")
             .bind(id)
             .execute(&pool)
             .await;
     }
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

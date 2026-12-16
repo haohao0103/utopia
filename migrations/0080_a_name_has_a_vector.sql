@@ -1,3 +1,5 @@
+-- [OB] 向量列：PG 的不定维 vector 在 OB 上必须定维（不定维报 1064）。
+-- [OB] 本文件按 OB_VECTOR_DIM=1024 生成；换嵌入模型（维度不同）必须重建这些列。
 -- 一个名字有一条向量（0041 决定 3 的第二条召回通道，第 2 刀）。
 --
 -- 召回今天只认字面：mention 的名字（及其泛用后缀变体）与名字事实精确相等才成候选。
@@ -15,22 +17,22 @@
 -- 合成一条约束；kb_id 落定后不改（0070 的通用触发器）。名字事实作废（invalidated_at）
 -- 时向量留着，查询那头按事实是否现行过滤——作废是可撤的，向量不必重算。
 CREATE TABLE name_vectors (
-    fact_id    UUID PRIMARY KEY,
-    kb_id      UUID NOT NULL,
-    entity_id  UUID NOT NULL,
-    embedding  vector NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    fact_id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
+    entity_id BINARY(16) NOT NULL,
+    embedding VECTOR(1024) NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     CONSTRAINT name_vectors_fact_same_kb
         FOREIGN KEY (kb_id, fact_id) REFERENCES facts (kb_id, id) ON DELETE CASCADE,
     CONSTRAINT name_vectors_entity_same_kb
         FOREIGN KEY (kb_id, entity_id) REFERENCES entities (kb_id, id) ON DELETE CASCADE
-);
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 合并搬名字事实时（0041：名字随合并走、撤回搬回），向量跟着事实走，entity_id 得
 -- 能改；只有库不能改
-CREATE TRIGGER name_vectors_keep_their_kb
-    BEFORE UPDATE OF kb_id ON name_vectors
-    FOR EACH ROW EXECUTE FUNCTION kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER name_vectors_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON name_vectors
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION kb_ownership_is_not_reassigned()
 
 -- 按实体找它的名字向量（合并搬动、面板展示）
 CREATE INDEX name_vectors_entity_idx ON name_vectors (kb_id, entity_id);

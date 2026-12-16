@@ -14,7 +14,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::RelationAxioms;
 use utopia_store::business_rules::{self, ConditionInput};
 use utopia_store::graph::{self, FactObject, Validity};
@@ -51,20 +51,20 @@ struct Fixture {
     b: Uuid,
 }
 
-async fn seed(pool: &PgPool, name: &str) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool, name: &str) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(name)
@@ -111,7 +111,7 @@ async fn seed(pool: &PgPool, name: &str) -> anyhow::Result<Fixture> {
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
     for (id, type_id, name) in [(a, cup, "cup-7"), (b, boxed, "box-3")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -135,8 +135,8 @@ async fn seed(pool: &PgPool, name: &str) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn cleanup(pool: &PgPool, org: Uuid) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, org: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(pool)
         .await?;
@@ -146,7 +146,7 @@ async fn cleanup(pool: &PgPool, org: Uuid) -> anyhow::Result<()> {
 /// 一条步骤规则：主类 `class` 的 `location`（或别的属性）落在 `places` 里 → 归到 `ready`。
 /// `groups` 是组间「或」的几组，每组一条条件（0029）
 async fn step_rule(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     name: &str,
     class: Uuid,
@@ -184,7 +184,7 @@ async fn step_rule(
 /// 一次观察：属性事实走类型化图谱的门，带唯一性的状态关系随后对账——与
 /// `pending::confirm` 落一条事实的顺序一样
 async fn observe(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     predicate: Uuid,
@@ -202,7 +202,7 @@ async fn observe(
         graph::insert_value_fact(pool, f.kb, subject, Some(predicate), &value, validity, 1.0)
             .await?;
     let (functional, temporal): (bool, String) =
-        sqlx::query_as("SELECT functional, temporal FROM relation_types WHERE id = $1")
+        sqlx::query_as("SELECT functional, temporal FROM relation_types WHERE id = ?")
             .bind(predicate)
             .fetch_one(pool)
             .await?;
@@ -234,7 +234,7 @@ struct Row {
 
 /// 此刻活着的那几行（主语、属性、值）
 async fn live_rows(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     predicate: Uuid,
@@ -242,9 +242,9 @@ async fn live_rows(
 ) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT id, valid_from, valid_to, valid_to_precision FROM facts
-          WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3
-            AND object_value = $4 AND invalidated_at IS NULL
-          ORDER BY valid_from NULLS FIRST, recorded_at",
+          WHERE kb_id = ? AND subject_id = ? AND predicate_id = ?
+            AND object_value = CAST(? AS JSON) AND invalidated_at IS NULL
+          ORDER BY (valid_from IS NOT NULL), valid_from, recorded_at",
     )
     .bind(f.kb)
     .bind(subject)
@@ -256,14 +256,14 @@ async fn live_rows(
 
 /// 一条规则在一个实体上此刻持有的结论（记录轴 = 现在），按世界起点排
 async fn conclusions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     entity: Uuid,
     rule: Uuid,
 ) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT id, valid_from, valid_to, valid_to_precision FROM derived_facts
-          WHERE kb_id = $1 AND subject_id = $2 AND attribute_rule_id = $3
+          WHERE kb_id = ? AND subject_id = ? AND attribute_rule_id = ?
             AND invalidated_at IS NULL
           ORDER BY valid_from, id",
     )
@@ -276,7 +276,7 @@ async fn conclusions(
 
 /// 规则在这个实体上、世界时刻 `at` 成立吗——走实体面板与 MCP `entity_facts` 读的那一个函数
 async fn holds_at(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     entity: Uuid,
     rule: Uuid,
@@ -292,10 +292,10 @@ async fn holds_at(
 }
 
 /// 一条派生的前提（`fact_derivations`，按 seq）
-async fn premises(pool: &PgPool, derived: Uuid) -> anyhow::Result<Vec<Uuid>> {
+async fn premises(pool: &MySqlPool, derived: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT premise_fact_id FROM fact_derivations
-          WHERE derived_fact_id = $1 AND premise_fact_id IS NOT NULL ORDER BY seq",
+          WHERE derived_fact_id = ? AND premise_fact_id IS NOT NULL ORDER BY seq",
     )
     .bind(derived)
     .fetch_all(pool)
@@ -303,8 +303,8 @@ async fn premises(pool: &PgPool, derived: Uuid) -> anyhow::Result<Vec<Uuid>> {
 }
 
 /// 记录轴上的一刻：库自己的钟，免得两个容器的钟对不齐
-async fn db_now(pool: &PgPool) -> anyhow::Result<DateTime<Utc>> {
-    Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+async fn db_now(pool: &MySqlPool) -> anyhow::Result<DateTime<Utc>> {
+    Ok(sqlx::query_scalar("SELECT SYSDATE(6)")
         .fetch_one(pool)
         .await?)
 }
@@ -315,7 +315,7 @@ async fn a_step_leaves_with_its_premise_and_the_other_step_stays() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "issue875-step-premise").await?;
 
     let run = async {
@@ -408,7 +408,7 @@ async fn a_step_leaves_with_its_premise_and_the_other_step_stays() -> anyhow::Re
         assert_eq!(premises(&pool, sa_now[0].id).await?, vec![desk[0].id]);
         // 旧结论作废而不删，记录轴回到移动之前它还在，前提链还指着当时那条读数
         let (old_invalidated,): (Option<DateTime<Utc>>,) =
-            sqlx::query_as("SELECT invalidated_at FROM derived_facts WHERE id = $1")
+            sqlx::query_as("SELECT invalidated_at FROM derived_facts WHERE id = ?")
                 .bind(sa[0].id)
                 .fetch_one(&pool)
                 .await?;
@@ -481,7 +481,7 @@ async fn a_step_with_two_proofs_stays_until_its_last_support_goes() -> anyhow::R
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "issue875-two-proofs").await?;
 
     let run = async {
@@ -533,7 +533,7 @@ async fn a_step_with_two_proofs_stays_until_its_last_support_goes() -> anyhow::R
 
 /// 一份带日期的文档和它的一块（推送来的陈述就是这样一份文档，`doc_time_source = 'source'`）
 async fn document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     name: &str,
     doc_time: &str,
@@ -542,7 +542,7 @@ async fn document(
     let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source)
-         VALUES ($1, $2, $3, $4, $5, 'source')",
+         VALUES (?, ?, ?, ?, ?, 'source')",
     )
     .bind(doc)
     .bind(f.kb)
@@ -552,7 +552,7 @@ async fn document(
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
     )
     .bind(chunk)
     .bind(f.kb)
@@ -565,7 +565,7 @@ async fn document(
 
 /// 一条开放陈述「cup-7 —is on→ <place>」，证据是那一块、没有引文（0054 决定 4）
 async fn statement(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     chunk: Uuid,
     place: &str,
@@ -587,7 +587,7 @@ async fn statement(
 }
 
 /// 人把签名（is on × cup × 值）绑到 `location`，与 Review 里点下去的那一次同一个函数
-async fn bind_is_on(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
+async fn bind_is_on(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
     let sig = PhraseSignature {
         phrase: "is on".into(),
         subject_type_id: Some(f.cup),
@@ -621,11 +621,11 @@ async fn bind_is_on(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
 }
 
 /// 类型化行里 A 的 location = desk 那一行（活着的）
-async fn typed_desk(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<Row>> {
+async fn typed_desk(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT id, valid_from, valid_to, valid_to_precision FROM facts
-          WHERE kb_id = $1 AND layer = 'typed' AND subject_id = $2 AND predicate_id = $3
-            AND object_value = '{\"value\": \"desk\"}'::jsonb AND invalidated_at IS NULL",
+          WHERE kb_id = ? AND layer = 'typed' AND subject_id = ? AND predicate_id = ?
+            AND object_value = CAST('{\"value\": \"desk\"}' AS JSON) AND invalidated_at IS NULL",
     )
     .bind(f.kb)
     .bind(f.a)
@@ -642,7 +642,7 @@ async fn an_explicit_reconcile_closes_the_earlier_place_and_the_step_leaves() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "issue875-reconcile").await?;
 
     let run = async {
@@ -697,7 +697,7 @@ async fn a_later_bound_statement_closes_the_earlier_place() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "issue899-materialize-timeline").await?;
 
     let run = async {
@@ -755,7 +755,7 @@ async fn a_same_identity_update_closes_the_earlier_place() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "issue900-same-identity").await?;
 
     let run = async {
@@ -779,7 +779,7 @@ async fn a_same_identity_update_closes_the_earlier_place() -> anyhow::Result<()>
         )
         .await?;
         // 那一步排下的处理任务这里不跑：抽取的结果由下面几行写出来
-        sqlx::query("DELETE FROM jobs WHERE payload->>'document_id' = $1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
             .bind(doc.to_string())
             .execute(&pool)
             .await?;
@@ -794,7 +794,7 @@ async fn a_same_identity_update_closes_the_earlier_place() -> anyhow::Result<()>
         };
         utopia_store::documents::replace_chunks(&pool, f.kb, doc, &[piece]).await?;
         let (c2,): (Uuid,) = sqlx::query_as(
-            "SELECT id FROM chunks WHERE document_id = $1 AND superseded_at IS NULL",
+            "SELECT id FROM chunks WHERE document_id = ? AND superseded_at IS NULL",
         )
         .bind(doc)
         .fetch_one(&pool)
@@ -815,7 +815,7 @@ async fn a_same_identity_update_closes_the_earlier_place() -> anyhow::Result<()>
         );
         // 版本表记着各自的日期
         let dates: Vec<(i32, Option<DateTime<Utc>>)> = sqlx::query_as(
-            "SELECT version, doc_time FROM document_versions WHERE document_id = $1 ORDER BY version",
+            "SELECT version, doc_time FROM document_versions WHERE document_id = ? ORDER BY version",
         )
         .bind(doc)
         .fetch_all(&pool)

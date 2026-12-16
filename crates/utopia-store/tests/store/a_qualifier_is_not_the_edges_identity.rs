@@ -3,7 +3,7 @@
 //! 同一条边再听到一次带了金额的，是同一条边补上金额；同一条边两次金额打架，
 //! 先写者留着、报冲突，不覆盖。声明那一侧：只有本库的属性能当限定项，自己不行。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::QualifierWrite;
 use uuid::Uuid;
 
@@ -12,28 +12,28 @@ async fn a_qualifier_is_added_to_the_same_edge_and_never_overwritten() -> anyhow
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let tag = Uuid::now_v7();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(format!("qual-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(format!("qual-{tag}"))
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(format!("qual-{tag}"))
         .execute(&pool)
         .await?;
     let class = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'org', 'Org')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'org', 'Org')")
         .bind(class)
         .bind(kb)
         .execute(&pool)
@@ -128,7 +128,7 @@ async fn a_qualifier_is_added_to_the_same_edge_and_never_overwritten() -> anyhow
     let (a, b, fact) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     for (id, name) in [(a, "Vega"), (b, "Northwind")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -139,7 +139,7 @@ async fn a_qualifier_is_added_to_the_same_edge_and_never_overwritten() -> anyhow
     }
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(fact)
     .bind(kb)
@@ -172,11 +172,11 @@ async fn a_qualifier_is_added_to_the_same_edge_and_never_overwritten() -> anyhow
     assert!(q[0].entity_id.is_none());
 
     // 收拾：库删了，级联带走全部
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

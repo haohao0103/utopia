@@ -13,7 +13,7 @@ async fn a_gitlab_ticket_sync_takes_each_ticket_with_its_history_once() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, sid) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -22,11 +22,11 @@ async fn a_gitlab_ticket_sync_takes_each_ticket_with_its_history_once() -> anyho
     );
     let result = async {
         sqlx::raw_sql(&format!(
-            r#"INSERT INTO organizations(id,name) VALUES('{org}','gitlab-issues-test');
-               INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','gitlab-issues-test');
-               INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','gitlab-issues-test');
+            r#"INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'gitlab-issues-test');
+               INSERT INTO workspaces(id,org_id,name) VALUES(UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'gitlab-issues-test');
+               INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'gitlab-issues-test');
                INSERT INTO sources(id,kb_id,kind,name,config)
-                    VALUES('{sid}','{kb}','gitlab_issues','fixture',
+                    VALUES(UUID_TO_BIN('{sid}'),UUID_TO_BIN('{kb}'),'gitlab_issues','fixture',
                            '{{"project":"QuintinBotes/utopia-gitlab-fixture","auth_header":"Bearer fixture-token"}}');"#
         ))
         .execute(&pool)
@@ -123,9 +123,8 @@ async fn a_gitlab_ticket_sync_takes_each_ticket_with_its_history_once() -> anyho
         let checkpoint = || async {
             anyhow::Ok(utopia_store::sources::sync_checkpoint(&pool, sid).await?)
         };
-        sqlx::query("UPDATE sources SET sync_checkpoint=$2 WHERE id=$1")
-            .bind(sid)
-            .bind(first.checkpoint)
+        sqlx::query("UPDATE sources SET sync_checkpoint=? WHERE id=?")
+            .bind(first.checkpoint).bind(sid)
             .execute(&pool)
             .await?;
         utopia_store::sources::update(&pool, sid, Some("renamed"), None, None, None).await?;
@@ -167,9 +166,8 @@ async fn a_gitlab_ticket_sync_takes_each_ticket_with_its_history_once() -> anyho
         );
         anyhow::ensure!(requests().await.len() == sent.len(), "没有令牌还是发了请求");
         // 换项目也清 checkpoint：新项目里更早的工单不然读不到
-        sqlx::query("UPDATE sources SET sync_checkpoint=$2 WHERE id=$1")
-            .bind(sid)
-            .bind(first.checkpoint)
+        sqlx::query("UPDATE sources SET sync_checkpoint=? WHERE id=?")
+            .bind(first.checkpoint).bind(sid)
             .execute(&pool)
             .await?;
         with_config(json!({"project": "other/project", "auth_header": "Bearer fixture-token"}))
@@ -199,11 +197,11 @@ async fn a_gitlab_ticket_sync_takes_each_ticket_with_its_history_once() -> anyho
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

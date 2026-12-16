@@ -103,7 +103,7 @@ async fn exercise(search_first: bool) -> anyhow::Result<()> {
         .route("/chat/completions", axum::routing::post(self::model))
         .with_state(model.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    sqlx::query("UPDATE llm_settings SET chat_base_url=$1 WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=$2)").bind(base).bind(f.kb).execute(&f.pool).await?;
+    sqlx::query("UPDATE llm_settings SET chat_base_url=? WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=?)").bind(base).bind(f.kb).execute(&f.pool).await?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let response = chat(
             State(f.state.clone()),
@@ -118,7 +118,7 @@ async fn exercise(search_first: bool) -> anyhow::Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("chat refused"))?;
         model.ready.notified().await;
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id=$1")
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id=?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;

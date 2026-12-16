@@ -13,7 +13,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -27,39 +27,39 @@ fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, rel) = (Uuid::now_v7(), Uuid::now_v7());
     let (subject, object) = (Uuid::now_v7(), Uuid::now_v7());
     let (doc, chunk, fact) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'stale-close-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'stale-close-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'stale-close-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'stale-close-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name)
-         VALUES ($1, $2, 'stale-close-test')",
+         VALUES (?, ?, 'stale-close-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal)
-         VALUES ($1, $2, 'leads', 'leads', 'state')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+         VALUES (?, ?, 'leads', 'leads', 'state')",
     )
     .bind(rel)
     .bind(kb)
@@ -67,7 +67,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     for (id, name) in [(subject, "Akkaraju"), (object, "Weta")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -77,7 +77,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'a.md', 'sha-a')",
+        "INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, 'a.md', 'sha-a')",
     )
     .bind(doc)
     .bind(kb)
@@ -86,7 +86,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     // 第一版的分块：证据就落在这里，文档出新版后它会被取代
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text, doc_version)
-         VALUES ($1, $2, $3, 0, 'Akkaraju leads Weta', 1)",
+         VALUES (?, ?, ?, 0, 'Akkaraju leads Weta', 1)",
     )
     .bind(chunk)
     .bind(kb)
@@ -95,7 +95,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(fact)
     .bind(kb)
@@ -106,7 +106,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote)
-         VALUES ($1, $2, 'Akkaraju leads Weta')",
+         VALUES (?, ?, 'Akkaraju leads Weta')",
     )
     .bind(fact)
     .bind(chunk)
@@ -120,7 +120,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn stale_ids(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
+async fn stale_ids(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(utopia_store::graph::stale_facts(pool, kb, 50, 0)
         .await?
         .into_iter()
@@ -133,12 +133,12 @@ async fn a_fact_closed_from_that_queue_leaves_it() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
         // 文档出了新版，旧分块被取代——证据只剩下停在旧版的那一条，这一档该列它
-        sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
+        sqlx::query("UPDATE chunks SET superseded_at = now(6) WHERE id = ?")
             .bind(f.chunk)
             .execute(&pool)
             .await?;
@@ -172,13 +172,13 @@ async fn a_fact_closed_from_that_queue_leaves_it() -> anyhow::Result<()> {
 
         // 修正行自己：证据复制过来了，终点是写明的——判据靠的是上界那一句，不是证据没了
         let copied: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE fact_id = $1")
+            sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE fact_id = ?")
                 .bind(corrected)
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(copied, 1, "证据随修正行复制");
         let end: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT valid_to FROM facts WHERE id = $1")
+            sqlx::query_scalar("SELECT valid_to FROM facts WHERE id = ?")
                 .bind(corrected)
                 .fetch_one(&pool)
                 .await?;
@@ -188,11 +188,11 @@ async fn a_fact_closed_from_that_queue_leaves_it() -> anyhow::Result<()> {
     .await;
 
     // 删组织不级联到库：先删库，再删组织与工作区
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -206,11 +206,11 @@ async fn an_ended_unknown_row_is_not_current_either() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
-        sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
+        sqlx::query("UPDATE chunks SET superseded_at = now(6) WHERE id = ?")
             .bind(f.chunk)
             .execute(&pool)
             .await?;
@@ -218,7 +218,7 @@ async fn an_ended_unknown_row_is_not_current_either() -> anyhow::Result<()> {
 
         // 锚点必须一起给：0022 的 CHECK 把「结束不知哪天」和说出结束的那份文档绑在一起
         sqlx::query(
-            "UPDATE facts SET valid_to_precision = 'unknown', attested_to = now() WHERE id = $1",
+            "UPDATE facts SET valid_to_precision = 'unknown', attested_to = now(6) WHERE id = ?",
         )
         .bind(f.fact)
         .execute(&pool)
@@ -236,11 +236,11 @@ async fn an_ended_unknown_row_is_not_current_either() -> anyhow::Result<()> {
     .await;
 
     // 删组织不级联到库：先删库，再删组织与工作区
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

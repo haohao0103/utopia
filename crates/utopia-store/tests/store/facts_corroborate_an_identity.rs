@@ -12,7 +12,7 @@
 //! 连库才测得到：命中与否取决于一条带窗口函数、带 NOT EXISTS 的 SQL 挑出了哪些
 //! 宾语，`cargo check` 一个字看不见。没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -24,25 +24,25 @@ struct Fx {
 
 /// 两个同名的张伟。`shared` 为真时再给他们一个**共同**的雇主——
 /// 那条事实对分辨他们毫无帮助，却最容易在文档里撞上。
-async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool, shared: bool) -> anyhow::Result<Fx> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, organization) = (Uuid::now_v7(), Uuid::now_v7());
     let works_for = Uuid::now_v7();
     let (platform, finance, both) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (zhang_a, zhang_b) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'corroboration-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'corroboration-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'corroboration-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'corroboration-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name)
-         VALUES ($1, $2, 'corroboration-test')",
+         VALUES (?, ?, 'corroboration-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -52,7 +52,7 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
         (person, "person", "Person"),
         (organization, "organization", "Organization"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -61,8 +61,8 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
             .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal)
-         VALUES ($1, $2, 'works_for', 'works for', 'state')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal)
+         VALUES (?, ?, 'works_for', 'works for', 'state')",
     )
     .bind(works_for)
     .bind(kb)
@@ -76,7 +76,7 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
         (zhang_b, person, "Zhang Wei"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -87,12 +87,10 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
     }
     // 两人的画像**完全相同**：同一个 chunk 播的种（#221 之后是常态）。
     // 向量在这个场景里注定分不开他们
-    for (id, v) in [(zhang_a, "[1,0,0]"), (zhang_b, "[1,0,0]")] {
-        sqlx::query(
-            "UPDATE entities SET profile_embedding = $2::vector, profile_n = 1 WHERE id = $1",
-        )
-        .bind(id)
-        .bind(v)
+    for id in [zhang_a, zhang_b] {
+        sqlx::query("UPDATE entities SET profile_embedding = ?, profile_n = 1 WHERE id = ?")
+            .bind(utopia_store::test_db::padded_vector(&[1.0, 0.0, 0.0]))
+            .bind(id)
         .execute(pool)
         .await?;
     }
@@ -104,7 +102,7 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
     for (subject, object) in pairs {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-             VALUES ($1, $2, $3, $4, $5, 0.9)",
+             VALUES (?, ?, ?, ?, ?, 0.9)",
         )
         .bind(Uuid::now_v7())
         .bind(kb)
@@ -122,8 +120,8 @@ async fn seed(pool: &PgPool, shared: bool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn drop_kb(pool: &PgPool, kb: Uuid) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn drop_kb(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(pool)
         .await?;
@@ -136,11 +134,11 @@ async fn a_fact_in_the_text_settles_a_namesake_tie() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, false).await?;
 
     let run = async {
-        let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -172,11 +170,11 @@ async fn a_clue_that_points_at_both_settles_nothing() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, false).await?;
 
     let run = async {
-        let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -205,11 +203,11 @@ async fn an_employer_they_share_is_not_a_clue() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, true).await?;
 
     let run = async {
-        let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -241,11 +239,11 @@ async fn text_that_names_neither_changes_nothing() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, false).await?;
 
     let run = async {
-        let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         let with_text = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -277,17 +275,18 @@ async fn the_grey_zone_listens_to_the_facts_too() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, false).await?;
 
     let run = async {
         // 让两个候选分开且都落在灰区：与 A 约 0.45，与 B 约 0.40，
         // 差 0.05 > SIM_TIE_MARGIN，所以走的是灰区那条路而不是并列那条
-        sqlx::query("UPDATE entities SET profile_embedding = '[0,1,0]'::vector WHERE id = $1")
+        sqlx::query("UPDATE entities SET profile_embedding = ? WHERE id = ?")
+            .bind(utopia_store::test_db::padded_vector(&[0.0, 1.0, 0.0]))
             .bind(f.zhang_b)
             .execute(&pool)
             .await?;
-        let ctx: Vec<f32> = vec![0.45, 0.40, 0.80];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[0.45, 0.40, 0.80]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,

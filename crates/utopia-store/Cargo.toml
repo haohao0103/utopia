@@ -11,7 +11,6 @@ utopia-reason.workspace = true
 # 物化把属性的值按 datatype 与单位读成数、日期（`attribute_value`）
 utopia-extract = { path = "../utopia-extract" }
 serde.workspace = true
-pgvector.workspace = true
 futures-util.workspace = true
 cron.workspace = true
 sqlx.workspace = true
@@ -23,3 +22,7 @@ chrono.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 url = "2.5.8"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+log = "0.4"

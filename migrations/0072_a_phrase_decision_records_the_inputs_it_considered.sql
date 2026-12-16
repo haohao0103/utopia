@@ -8,4 +8,4 @@
 -- `basis` 是判定时输入的指纹：两端类的祖先闭包、按继承命中的候选属性集合与各自的
 -- `updated_at`。worker 每轮对每条活着的签名重算指纹，不一致就是过期——比的是**现在的**
 -- 输入而不是时刻。NULL = 这一列出现之前的判定，各重判一次。
-ALTER TABLE phrase_bindings ADD COLUMN basis TEXT;
+ALTER TABLE phrase_bindings ADD COLUMN basis VARCHAR(255);

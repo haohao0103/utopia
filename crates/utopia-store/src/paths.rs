@@ -20,7 +20,7 @@
 //! 到处都是，说明不了什么；两端本身不受此限，起点是谁就从谁走。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::{HashMap, HashSet};
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -113,7 +113,7 @@ struct Candidate {
 }
 
 pub async fn paths_between(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     a: Uuid,
     b: Uuid,
@@ -319,7 +319,7 @@ pub async fn paths_between(
 
 /// 碰到这批实体的边（两个方向），两根时间轴都过，自环不要
 async fn touching(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ids: &[Uuid],
     at: Option<DateTime<Utc>>,
@@ -328,22 +328,22 @@ async fn touching(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let subject = record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false);
-    let object = record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true);
+    let subject = record_axis::owner_at("f", "subject_id", as_of, false);
+    let object = record_axis::owner_at("f", "object_id", as_of, true);
     let rows: Vec<Touch> = sqlx::query_as(&format!(
         "SELECT f.id, {subject} AS subject_id, {object} AS object_id
            FROM facts f
-          WHERE f.kb_id = $1 AND f.object_id IS NOT NULL
-            AND ({subject} = ANY($2) OR {object} = ANY($2))
+          WHERE f.kb_id = ? AND f.object_id IS NOT NULL
+            AND ({subject} IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+              OR {object} IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2))
             AND {subject} <> {object}
             AND {held} AND {hold}",
-        held = record_axis::facts_held_at("f", as_of.map(|_| 3)),
-        hold = world_axis::facts_hold_at("f", 4),
+        held = record_axis::facts_held_at("f", as_of),
+        hold = world_axis::facts_hold_at("f", at),
     ))
     .bind(kb_id)
-    .bind(ids)
-    .bind(as_of)
-    .bind(at)
+    .bind(crate::json_array(ids))
+    .bind(crate::json_array(ids))
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -351,7 +351,7 @@ async fn touching(
 
 /// 这批实体各自的度数，同一套时间轴过滤下
 async fn degrees(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     ids: &[Uuid],
     at: Option<DateTime<Utc>>,
@@ -360,22 +360,21 @@ async fn degrees(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let subject = record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false);
-    let object = record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true);
+    let subject = record_axis::owner_at("f", "subject_id", as_of, false);
+    let object = record_axis::owner_at("f", "object_id", as_of, true);
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(&format!(
         "SELECT n.id, count(f.id)
-           FROM unnest($2::uuid[]) AS n(id)
-           JOIN facts f ON f.kb_id = $1 AND f.object_id IS NOT NULL
+           FROM (SELECT UUID_TO_BIN(_j.v) AS id
+                   FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) n
+           JOIN facts f ON f.kb_id = ? AND f.object_id IS NOT NULL
                        AND ({subject} = n.id OR {object} = n.id)
                        AND {held} AND {hold}
           GROUP BY n.id",
-        held = record_axis::facts_held_at("f", as_of.map(|_| 3)),
-        hold = world_axis::facts_hold_at("f", 4),
+        held = record_axis::facts_held_at("f", as_of),
+        hold = world_axis::facts_hold_at("f", at),
     ))
+    .bind(crate::json_array(ids))
     .bind(kb_id)
-    .bind(ids)
-    .bind(as_of)
-    .bind(at)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().collect())
@@ -383,7 +382,7 @@ async fn degrees(
 
 /// 这批事实的两端名字、谓词与区间
 async fn details(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     fact_ids: &[Uuid],
     as_of: Option<DateTime<Utc>>,
@@ -391,14 +390,32 @@ async fn details(
     if fact_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let subject = record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false);
-    let object = record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true);
+    // 回放时两端属主先在派生表里算好（见 `record_axis::owners_subquery`），库里那批 id
+    // 的筛选也一并推进去：外层拿普通列连接实体表，走索引
+    let (from, subject, object, scope) = match as_of {
+        None => (
+            "facts f".to_string(),
+            record_axis::owner_at("f", "subject_id", None, false),
+            record_axis::owner_at("f", "object_id", None, true),
+            "WHERE f.kb_id = ? AND f.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)".to_string(),
+        ),
+        Some(t) => (
+            record_axis::owners_subquery(
+                "f",
+                t,
+                "f0.kb_id = ? AND f0.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
+            ),
+            "f.subject_owner".to_string(),
+            "f.object_owner".to_string(),
+            String::new(),
+        ),
+    };
     let rows: Vec<PathEdge> = sqlx::query_as(&format!(
         "WITH {targets}
          SELECT f.id AS fact_id,
                 {subject} AS subject_id, s.canonical_name AS subject_name,
                 {object} AS object_id, o.canonical_name AS object_name,
-                COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate,
+                COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)) AS predicate,
                 f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
                 {holds_from} AS holds_from, {holds_to} AS holds_to, f.confidence,
                 f.end_derived, {corrected_ends} AS corrected_ends,
@@ -406,22 +423,23 @@ async fn details(
                 closer.closed_by_id, closer.closed_by, closer.closed_by_value,
                 CASE WHEN {corrected_ends} IS NOT NULL THEN {correction_note} END
                     AS correction_note
-           FROM facts f
+           FROM {from}
            LEFT JOIN relation_types r ON r.id = f.predicate_id
            JOIN entities s ON s.id = {subject}
            JOIN entities o ON o.id = {object}
            {closer}
-          WHERE f.kb_id = $1 AND f.id = ANY($2)",
+           {scope}",
         holds_from = world_axis::facts_holds_from("f"),
         holds_to = world_axis::facts_holds_to("f"),
         targets = crate::graph::TIME_CORRECTED_TARGETS,
         corrected_ends = crate::graph::corrected_ends_sql("f"),
         correction_note = crate::graph::correction_note_sql("f"),
-        closer = crate::graph::closed_by_join(&subject, &object, as_of.map(|_| 3)),
+        closer = crate::graph::closed_by_join(&subject, &object, as_of),
     ))
+    // targets CTE 先吃一个 kb_id，再是 f.kb_id、id 数组（回放时后两个在派生表里）
     .bind(kb_id)
-    .bind(fact_ids)
-    .bind(as_of)
+    .bind(kb_id)
+    .bind(crate::json_array(fact_ids))
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|e| (e.fact_id, e)).collect())

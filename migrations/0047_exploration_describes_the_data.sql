@@ -12,7 +12,10 @@
 --   data_conventions  人写。探索不碰——混在一个字段里，下一次探索就把人的答案盖了
 -- 问数与探索的提示词读前两个（描述）与第三个（约定）；问题清单给页面。
 
-ALTER TABLE knowledge_bases
-    ADD COLUMN data_description TEXT,
-    ADD COLUMN data_questions   JSONB NOT NULL DEFAULT '[]'::jsonb,
-    ADD COLUMN data_conventions TEXT;
+ALTER TABLE knowledge_bases ADD COLUMN data_description VARCHAR(255) ;
+
+-- OB 的 JSON 列不能有字面量默认值（1101），严格模式下省略此列会 1364。
+-- 允许 NULL；生产建库路径显式写 '[]'，读取模型把 NULL 按空数组答
+ALTER TABLE knowledge_bases ADD COLUMN data_questions JSON NULL;
+
+ALTER TABLE knowledge_bases ADD COLUMN data_conventions VARCHAR(255);

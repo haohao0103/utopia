@@ -2,7 +2,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过。
 use super::*;
 use crate::materialize;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 
 struct Fx {
@@ -32,7 +32,7 @@ const TEXT: &str = "Acme is based in London. Jane Roe runs Acme. Acme was founde
 /// 一个库：organization / place / person；based_in（organization → place）、ceo（organization →
 /// person，只许一个）、founded（日期属性）；一份文档一块正文；Acme、London、Paris、Jane Roe、
 /// Nobody 五样东西
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let ids: Vec<Uuid> = (0..18).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, doc, chunk, organization, place, person, based_in, ceo, founded) = (
         ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9], ids[10],
@@ -41,30 +41,30 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         (ids[11], ids[12], ids[13], ids[14], ids[15], ids[16]);
     let headcount = ids[17];
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','errata-test');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','errata-test');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','errata-test');
-         INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES ('{user}','{org}','{user}@errata.test','reviewer','unused');
-         INSERT INTO documents(id,kb_id,filename,sha256,doc_time) VALUES ('{doc}','{kb}','acme.txt','x','2020-01-01T00:00:00Z');
-         INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{chunk}','{kb}','{doc}',0,'{TEXT}');
-         INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-             ('{organization}','{kb}','organization','Organization','#000','circle'),
-             ('{place}','{kb}','place','Place','#000','circle'),
-             ('{person}','{kb}','person','Person','#000','circle');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,functional,datatype) VALUES
-             ('{based_in}','{kb}','based_in','based in','relation','state',false,NULL),
-             ('{ceo}','{kb}','ceo','chief executive','relation','state',true,NULL),
-             ('{founded}','{kb}','founded','founded','attribute','eternal',false,'date'),
-             ('{headcount}','{kb}','headcount','headcount','attribute','eternal',false,'number');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'errata-test');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'errata-test');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'errata-test');
+         INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@errata.test','reviewer','unused');
+         INSERT INTO documents(id,kb_id,filename,sha256,doc_time) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'acme.txt','x','2020-01-01T00:00:00Z');
+         INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'{TEXT}');
+         INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+             (UUID_TO_BIN('{organization}'),UUID_TO_BIN('{kb}'),'organization','Organization','#000','circle'),
+             (UUID_TO_BIN('{place}'),UUID_TO_BIN('{kb}'),'place','Place','#000','circle'),
+             (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','Person','#000','circle');
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,functional,datatype) VALUES
+             (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{kb}'),'based_in','based in','relation','state',false,NULL),
+             (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{kb}'),'ceo','chief executive','relation','state',true,NULL),
+             (UUID_TO_BIN('{founded}'),UUID_TO_BIN('{kb}'),'founded','founded','attribute','eternal',false,'date'),
+             (UUID_TO_BIN('{headcount}'),UUID_TO_BIN('{kb}'),'headcount','headcount','attribute','eternal',false,'number');
          INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES
-             ('{based_in}','{organization}'), ('{ceo}','{organization}'), ('{founded}','{organization}'),
-             ('{headcount}','{organization}');
+             (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{organization}')), (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{organization}')), (UUID_TO_BIN('{founded}'),UUID_TO_BIN('{organization}')),
+             (UUID_TO_BIN('{headcount}'),UUID_TO_BIN('{organization}'));
          INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES
-             ('{based_in}','{place}'), ('{ceo}','{person}');
-         INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES
-             ('{acme}','{kb}','Acme','{organization}'), ('{london}','{kb}','London','{place}'),
-             ('{paris}','{kb}','Paris','{place}'), ('{jane}','{kb}','Jane Roe','{person}'),
-             ('{nobody}','{kb}','Nobody','{person}');"
+             (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{place}')), (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{person}'));
+         INSERT INTO entities(id,kb_id,canonical_name,type_id, attrs) VALUES
+             (UUID_TO_BIN('{acme}'),UUID_TO_BIN('{kb}'),'Acme',UUID_TO_BIN('{organization}'), CAST('{{}}' AS JSON)), (UUID_TO_BIN('{london}'),UUID_TO_BIN('{kb}'),'London',UUID_TO_BIN('{place}'), CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{paris}'),UUID_TO_BIN('{kb}'),'Paris',UUID_TO_BIN('{place}'), CAST('{{}}' AS JSON)), (UUID_TO_BIN('{jane}'),UUID_TO_BIN('{kb}'),'Jane Roe',UUID_TO_BIN('{person}'), CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{nobody}'),UUID_TO_BIN('{kb}'),'Nobody',UUID_TO_BIN('{person}'), CAST('{{}}' AS JSON));"
     ))
     .execute(pool)
     .await?;
@@ -90,12 +90,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &Fx) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+async fn cleanup(pool: &MySqlPool, f: &Fx) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(f.kb.to_string())
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -104,7 +104,7 @@ async fn cleanup(pool: &PgPool, f: &Fx) -> anyhow::Result<()> {
 
 /// 一条开放陈述加一条从它算出的类型化行，证据落在这份文档上。返回 (陈述, 类型化行)
 async fn typed(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fx,
     subject: Uuid,
     phrase: &str,
@@ -115,7 +115,7 @@ async fn typed(
     let (s, t) = (Uuid::now_v7(), Uuid::now_v7());
     let value = value.map(|v| serde_json::json!({ "value": v }));
     sqlx::query(
-        "INSERT INTO facts(id,kb_id,subject_id,object_id,object_value,layer,phrase) VALUES ($1,$2,$3,$4,$5,'open',$6)",
+        "INSERT INTO facts(id,kb_id,subject_id,object_id,object_value,layer,phrase) VALUES (?,?,?,?,?,'open',?)",
     )
     .bind(s)
     .bind(f.kb)
@@ -127,7 +127,7 @@ async fn typed(
     .await?;
     sqlx::query(
         "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,object_value,layer,from_statement_id)
-         VALUES ($1,$2,$3,$4,$5,$6,'typed',$7)",
+         VALUES (?,?,?,?,?,?,'typed',?)",
     )
     .bind(t)
     .bind(f.kb)
@@ -138,14 +138,14 @@ async fn typed(
     .bind(s)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES ($1,$2)")
+    sqlx::query("INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES (?,?)")
         .bind(t)
         .bind(s)
         .execute(pool)
         .await?;
     for fact in [s, t] {
         sqlx::query(
-            "INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES ($1,$2,$3,$4,1)",
+            "INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES (?,?,?,?,1)",
         )
         .bind(fact)
         .bind(f.chunk)
@@ -157,18 +157,18 @@ async fn typed(
     Ok((s, t))
 }
 
-async fn live(pool: &PgPool, fact: Uuid) -> anyhow::Result<bool> {
+async fn live(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=$1")
+        sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=?")
             .bind(fact)
             .fetch_one(pool)
             .await?,
     )
 }
 
-async fn status_of(pool: &PgPool, action: Uuid) -> anyhow::Result<(String, Option<String>)> {
+async fn status_of(pool: &MySqlPool, action: Uuid) -> anyhow::Result<(String, Option<String>)> {
     Ok(
-        sqlx::query_as("SELECT status, detail FROM errata_actions WHERE id=$1")
+        sqlx::query_as("SELECT status, detail FROM errata_actions WHERE id=?")
             .bind(action)
             .fetch_one(pool)
             .await?,
@@ -198,8 +198,8 @@ async fn structure_flags_facts_and_the_flagged_come_first() -> anyhow::Result<()
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let (_, fine) = typed(
@@ -288,7 +288,7 @@ async fn structure_flags_facts_and_the_flagged_come_first() -> anyhow::Result<()
         assert_eq!(documents_due(&pool, f.kb, 10).await?, vec![f.doc]);
         // 抽完了、一条类型化行都没有的文档也该看一次（agent 只能加）；看过一次就不再排
         let empty_doc = Uuid::now_v7();
-        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256,graph_status) VALUES ($1,$2,'empty.txt','y','done')")
+        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256,graph_status) VALUES (?,?,'empty.txt','y','done')")
             .bind(empty_doc)
             .bind(f.kb)
             .execute(&pool)
@@ -300,7 +300,7 @@ async fn structure_flags_facts_and_the_flagged_come_first() -> anyhow::Result<()
         assert_eq!(documents_due(&pool, f.kb, 10).await?, vec![f.doc]);
         finish_run(&pool, run, 1, Some(100), Some(20)).await?;
         let usage: (i32, Option<i64>) =
-            sqlx::query_as("SELECT requests, prompt_tokens FROM errata_runs WHERE id=$1")
+            sqlx::query_as("SELECT requests, prompt_tokens FROM errata_runs WHERE id=?")
                 .bind(run)
                 .fetch_one(&pool)
                 .await?;
@@ -317,20 +317,20 @@ async fn a_retraction_sticks_through_materialisation() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         // 一条陈述 Acme —based in→ Paris，签名绑到 based_in；物化算出类型化行
         let s = Uuid::now_v7();
-        sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES ($1,$2,$3,$4,'open','based in')")
+        sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES (?,?,?,?,'open','based in')")
             .bind(s).bind(f.kb).bind(f.acme).bind(f.paris).execute(&pool).await?;
-        sqlx::query("INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES ($1,$2,'based in',$3,1)")
+        sqlx::query("INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES (?,?,'based in',?,1)")
             .bind(s).bind(f.chunk).bind(f.doc).execute(&pool).await?;
         sqlx::query(
             "INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,
-                                          relation_type_id, direction, status)
-             VALUES ($1, $2, 'based in', $3, $4, false, $5, 'forward', 'bound')",
+                                          relation_type_id, direction, status, examples)
+             VALUES (?, ?, 'based in', ?, ?, false, ?, 'forward', 'bound', CAST('[]' AS JSON))",
         )
         .bind(Uuid::now_v7()).bind(f.kb).bind(f.organization).bind(f.place).bind(f.based_in)
         .execute(&pool).await?;
@@ -349,7 +349,7 @@ async fn a_retraction_sticks_through_materialisation() -> anyhow::Result<()> {
         let o = materialize::materialize(&pool, f.kb).await?;
         assert_eq!((o.added, o.merged, o.retired), (0, 0, 0));
         let live_typed: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed' AND invalidated_at IS NULL",
+            "SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed' AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -375,21 +375,21 @@ async fn a_retraction_something_rests_on_is_held_until_a_person_decides() -> any
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let (_, t1) = typed(&pool, &f, f.acme, "based in", f.based_in, Some(f.paris), None).await?;
         let (_, t2) = typed(&pool, &f, f.acme, "run by", f.ceo, Some(f.nobody), None).await?;
         // 两条各有一条派生靠着
         let rule = Uuid::now_v7();
-        sqlx::query("INSERT INTO rules(id,kb_id,predicate_id,kind) VALUES ($1,$2,$3,'transitive')")
+        sqlx::query("INSERT INTO rules(id,kb_id,predicate_id,kind) VALUES (?,?,?,'transitive')")
             .bind(rule).bind(f.kb).bind(f.based_in).execute(&pool).await?;
         for (premise, object) in [(t1, f.london), (t2, f.paris)] {
             let d = Uuid::now_v7();
-            sqlx::query("INSERT INTO derived_facts(id,kb_id,subject_id,predicate_id,object_id,rule_id) VALUES ($1,$2,$3,$4,$5,$6)")
+            sqlx::query("INSERT INTO derived_facts(id,kb_id,subject_id,predicate_id,object_id,rule_id) VALUES (?,?,?,?,?,?)")
                 .bind(d).bind(f.kb).bind(f.acme).bind(f.based_in).bind(object).bind(rule).execute(&pool).await?;
-            sqlx::query("INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq) VALUES ($1,$2,0)")
+            sqlx::query("INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq) VALUES (?,?,0)")
                 .bind(d).bind(premise).execute(&pool).await?;
         }
         let c = candidates(&pool, f.kb, f.doc).await?;
@@ -430,8 +430,8 @@ async fn an_unflagged_fact_is_retracted_only_by_a_person() -> anyhow::Result<()>
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let (_, fine) = typed(
@@ -480,8 +480,8 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let (_, wrong_ceo) = typed(&pool, &f, f.acme, "run by", f.ceo, Some(f.london), None).await?;
@@ -499,14 +499,14 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
         let new = r.new_fact_id.expect("a revision writes a row");
         assert!(!live(&pool, wrong_ceo).await?);
         let row: (Uuid, Uuid, Option<Uuid>, bool) = sqlx::query_as(
-            "SELECT subject_id, predicate_id, object_id, invalidated_at IS NULL FROM facts WHERE id=$1",
+            "SELECT subject_id, predicate_id, object_id, invalidated_at IS NULL FROM facts WHERE id=?",
         )
         .bind(new)
         .fetch_one(&pool)
         .await?;
         assert_eq!(row, (f.acme, f.ceo, Some(f.jane), true));
         let quote: (Uuid, Option<String>) =
-            sqlx::query_as("SELECT chunk_id, quote FROM fact_evidence WHERE fact_id=$1")
+            sqlx::query_as("SELECT chunk_id, quote FROM fact_evidence WHERE fact_id=?")
                 .bind(new)
                 .fetch_one(&pool)
                 .await?;
@@ -520,7 +520,7 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
         .await?;
         assert_eq!(r.status, "applied");
         let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT object_value FROM facts WHERE id=$1")
+            sqlx::query_scalar("SELECT object_value FROM facts WHERE id=?")
                 .bind(r.new_fact_id.unwrap())
                 .fetch_one(&pool)
                 .await?;
@@ -534,7 +534,7 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
         .await?;
         assert_eq!(r.status, "applied");
         let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT object_value FROM facts WHERE id=$1")
+            sqlx::query_scalar("SELECT object_value FROM facts WHERE id=?")
                 .bind(r.new_fact_id.unwrap())
                 .fetch_one(&pool)
                 .await?;
@@ -560,7 +560,7 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
         .await?;
         assert_eq!((r.status, r.detail.clone()), ("applied", None));
         let zeta: (String, Option<Uuid>) = sqlx::query_as(
-            "SELECT e.canonical_name, f.object_id FROM facts f JOIN entities e ON e.id = f.subject_id WHERE f.id = $1",
+            "SELECT e.canonical_name, f.object_id FROM facts f JOIN entities e ON e.id = f.subject_id WHERE f.id = ?",
         )
         .bind(r.new_fact_id.unwrap())
         .fetch_one(&pool)

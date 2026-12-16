@@ -9,7 +9,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     app: axum::Router,
     org: Uuid,
     ws: Uuid,
@@ -25,8 +25,8 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, admin, viewer) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -34,13 +34,13 @@ impl Fixture {
             Uuid::now_v7(),
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','token-setup-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','token-setup-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'token-setup-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'token-setup-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES
-                 ('{admin}','{org}','{admin}@token-setup.test','Admin','unused'),
-                 ('{viewer}','{org}','{viewer}@token-setup.test','Viewer','unused');
+                 (UUID_TO_BIN('{admin}'),UUID_TO_BIN('{org}'),'{admin}@token-setup.test','Admin','unused'),
+                 (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{org}'),'{viewer}@token-setup.test','Viewer','unused');
              INSERT INTO memberships(user_id,workspace_id,role) VALUES
-                 ('{admin}','{ws}','admin'), ('{viewer}','{ws}','viewer');"
+                 (UUID_TO_BIN('{admin}'),UUID_TO_BIN('{ws}'),'admin'), (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{ws}'),'viewer');"
         ))
         .execute(&pool)
         .await?;
@@ -182,13 +182,13 @@ impl Fixture {
     /// 直接写库建一个 admin 名下的库：只测令牌边界的用例不必先走一遍建库
     async fn seeded_kb(&self, name: &str) -> anyhow::Result<Uuid> {
         let kb = Uuid::now_v7();
-        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ($1,$2,$3)")
+        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (?,?,?)")
             .bind(kb)
             .bind(self.ws)
             .bind(name)
             .execute(&self.pool)
             .await?;
-        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES ($1,$2,'admin')")
+        sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES (?,?,'admin')")
             .bind(kb)
             .bind(self.admin)
             .execute(&self.pool)
@@ -199,13 +199,13 @@ impl Fixture {
     async fn cleanup(self) -> anyhow::Result<()> {
         // 任务按载荷里的 kb_id 挂在库上，没有外键，删组织带不走它们
         sqlx::query(
-            "DELETE FROM jobs WHERE payload->>'kb_id' IN
-                 (SELECT id::text FROM knowledge_bases WHERE workspace_id = $1)",
+            "DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN
+                 (SELECT CAST(id AS CHAR) FROM knowledge_bases WHERE workspace_id = ?)",
         )
         .bind(self.ws)
         .execute(&self.pool)
         .await?;
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -249,7 +249,7 @@ async fn a_live_write_token_of_a_workspace_admin_sets_up_a_base_and_a_dead_one_d
         // 审计记的是发令牌的人，与会话一样
         let actors: Vec<(String, Option<Uuid>)> = sqlx::query_as(
             "SELECT action, actor_id FROM audit_events
-              WHERE kb_id = $1 AND action IN ('source.created', 'alignment.kind_word_decided')
+              WHERE kb_id = ? AND action IN ('source.created', 'alignment.kind_word_decided')
               ORDER BY action",
         )
         .bind(kb)
@@ -265,7 +265,7 @@ async fn a_live_write_token_of_a_workspace_admin_sets_up_a_base_and_a_dead_one_d
         );
         // 哪一枚令牌代人做的（决定 5 靠它）：记在 detail 里
         let detail: Value = sqlx::query_scalar(
-            "SELECT detail FROM audit_events WHERE kb_id = $1 AND action = 'source.created'",
+            "SELECT detail FROM audit_events WHERE kb_id = ? AND action = 'source.created'",
         )
         .bind(kb)
         .fetch_one(&f.pool)
@@ -338,7 +338,7 @@ async fn a_write_token_creating_a_url_source_is_refused_with_token_source_kind(
             status == StatusCode::FORBIDDEN && body["code"] == "token_source_kind",
             "{status} {body}"
         );
-        let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM sources WHERE kb_id = $1")
+        let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM sources WHERE kb_id = ?")
             .bind(kb)
             .fetch_one(&f.pool)
             .await?;
@@ -432,7 +432,7 @@ async fn a_read_token_lists_bases_and_is_refused_on_every_setup_route() -> anyho
     let result = async {
         let kb = f.seeded_kb("existing").await?;
         let source = Uuid::now_v7();
-        sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'statements','ci')")
+        sqlx::query("INSERT INTO sources(id,kb_id,kind,name, config) VALUES (?,?,'statements','ci', CAST('{}' AS JSON))")
             .bind(source)
             .bind(kb)
             .execute(&f.pool)
@@ -528,7 +528,7 @@ async fn importing_an_ontology_queues_alignment_behind_the_index_refresh() -> an
         anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
 
         let queued: Vec<String> = sqlx::query_scalar(
-            "SELECT kind FROM jobs WHERE status = 'queued' AND payload->>'kb_id' = $1
+            "SELECT kind FROM jobs WHERE status = 'queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?
               ORDER BY run_at, id",
         )
         .bind(kb.to_string())
@@ -566,7 +566,7 @@ async fn an_imported_property_keeps_the_temporal_it_declares() -> anyhow::Result
             async move {
                 sqlx::query_as::<_, (String, chrono::DateTime<chrono::Utc>)>(
                     "SELECT temporal, updated_at FROM relation_types
-                      WHERE kb_id = $1 AND iri = 'http://example.org/worksAt'",
+                      WHERE kb_id = ? AND iri = 'http://example.org/worksAt'",
                 )
                 .bind(kb)
                 .fetch_one(&pool)
@@ -602,7 +602,7 @@ async fn an_imported_property_keeps_the_temporal_it_declares() -> anyhow::Result
         );
         let attended: String = sqlx::query_scalar(
             "SELECT temporal FROM relation_types
-              WHERE kb_id = $1 AND iri = 'http://example.org/attended'",
+              WHERE kb_id = ? AND iri = 'http://example.org/attended'",
         )
         .bind(kb)
         .fetch_one(&f.pool)

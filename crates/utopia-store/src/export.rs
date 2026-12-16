@@ -26,7 +26,7 @@
 //! catalog 边，将来新加的受保护引用漏登记体检就直接红。
 
 use chrono::{DateTime, Utc};
-use sqlx::{Postgres, Transaction};
+use sqlx::{MySql, Transaction};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -108,7 +108,7 @@ fn foreign(ref_kb: Option<Uuid>, kb_id: Uuid) -> bool {
 /// 体检与每一页查询看的是同一个快照，先体检后换连接会在两个时刻之间
 /// 漏掉刚提交的坏行
 pub async fn provenance_integrity(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
 ) -> AppResult<()> {
     #[derive(sqlx::FromRow)]
@@ -117,10 +117,13 @@ pub async fn provenance_integrity(
         kind: String,
         rows: i64,
     }
-    let violations: Vec<ScanViolation> = sqlx::query_as(PREFLIGHT_SQL)
-        .bind(kb_id)
-        .fetch_all(&mut **tx)
-        .await?;
+    // OB 的 `?` 是严格位置参数：同一个值在 SQL 里出现几次就要绑几次
+    // （PG 的 `$1` 可以复用）。分支数会随受保护的边增减，所以按占位符数绑
+    let mut scan = sqlx::query_as::<_, ScanViolation>(PREFLIGHT_SQL);
+    for _ in 0..PREFLIGHT_SQL.matches('?').count() {
+        scan = scan.bind(kb_id);
+    }
+    let violations: Vec<ScanViolation> = scan.fetch_all(&mut **tx).await?;
     let cross_kb: Vec<CrossKbViolation> = violations
         .iter()
         .filter(|v| v.kind == "cross_kb")
@@ -155,7 +158,9 @@ pub struct ExportClass {
     /// 导入来的类留着它原来的 IRI——schema.org 的 Organization 导出去还是
     /// `schema:Organization`，读的人手里的词汇表对得上
     pub iri: Option<String>,
+    #[sqlx(json)]
     pub parents: Vec<Uuid>,
+    #[sqlx(json)]
     pub disjoint: Vec<Uuid>,
 }
 
@@ -181,7 +186,9 @@ pub struct ExportRelation {
     /// 迁移的递延约束里管，这里只负责把集合带上（越库/悬空 → 拒导）
     pub inverse_of: Option<Uuid>,
     pub sub_property_of: Option<Uuid>,
+    #[sqlx(json)]
     pub domains: Vec<Uuid>,
+    #[sqlx(json)]
     pub ranges: Vec<Uuid>,
 }
 
@@ -221,9 +228,12 @@ pub struct ExportFact {
     /// 规则算出来的隐含行（0044 决定 3 第五片）：读的人要能分辨它不是陈述直接说的
     pub implied: bool,
     pub supersedes: Option<Uuid>,
+    #[sqlx(json)]
     pub documents: Vec<Uuid>,
+    #[sqlx(json)]
     pub quotes: Vec<String>,
     /// 证据文字的来源（0040），去重：一条陈述的引文里有没有扫描、转写、看图描述来的
+    #[sqlx(json)]
     pub quote_origins: Vec<String>,
     /// 以下各列是被引行的 kb，与行本体原子地一并选出。
     /// 别库或悬空（NULL）的引用不许被铸成本库 IRI，也不许静默跳过
@@ -267,9 +277,11 @@ pub struct ExportDerived {
     /// 业务规则的名字，进 RDF 当这条推理活动的标签
     pub rule_name: Option<String>,
     /// 前提事实。审计要顺着它往下走到句子
+    #[sqlx(json)]
     pub premises: Vec<Uuid>,
     /// 前提里是**另一条派生**的那些（0030）。与上面那列分开，是因为读回来的人
     /// 要知道该去哪张表接着往下走；合成一列的话，一条链在导出里就断了
+    #[sqlx(json)]
     pub premises_derived: Vec<Uuid>,
     /// 被引行的 kb，与行本体原子地一并选出
     pub subject_kb: Option<Uuid>,
@@ -299,20 +311,22 @@ pub struct ExportDocument {
 }
 
 pub async fn classes(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<ExportClass>> {
     let classes: Vec<ExportClass> = sqlx::query_as(
         "SELECT t.id, t.key, t.label, t.description, t.iri,
-                COALESCE(ARRAY(SELECT p.parent_id FROM entity_type_parents p
-                                WHERE p.child_id = t.id ORDER BY p.parent_id), '{}') AS parents,
-                COALESCE(ARRAY(SELECT CASE WHEN d.a_id = t.id THEN d.b_id ELSE d.a_id END
-                                 FROM entity_type_disjoint d
-                                WHERE d.kb_id = $1 AND (d.a_id = t.id OR d.b_id = t.id)
-                                ORDER BY 1), '{}') AS disjoint
-           FROM entity_types t WHERE t.kb_id = $1 ORDER BY t.key",
+                COALESCE((SELECT JSON_ARRAYAGG(_p.v) FROM (
+                    SELECT BIN_TO_UUID(p.parent_id) AS v FROM entity_type_parents p
+                     WHERE p.child_id = t.id ORDER BY p.parent_id LIMIT 1000000) _p), JSON_ARRAY()) AS parents,
+                COALESCE((SELECT JSON_ARRAYAGG(_d.v) FROM (
+                    SELECT DISTINCT BIN_TO_UUID(CASE WHEN d.a_id = t.id THEN d.b_id ELSE d.a_id END) AS v
+                      FROM entity_type_disjoint d
+                     WHERE d.kb_id = ? AND (d.a_id = t.id OR d.b_id = t.id)
+                     ORDER BY v LIMIT 1000000) _d), JSON_ARRAY()) AS disjoint
+           FROM entity_types t WHERE t.kb_id = ? ORDER BY t.key",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_all(&mut **tx)
     .await?;
     // 父类与互斥类稍后要进本库词汇表按 id 查——查不着就是被静默丢掉。
@@ -332,7 +346,7 @@ pub async fn classes(
 }
 
 pub async fn relations(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<ExportRelation>> {
     let relations: Vec<ExportRelation> = sqlx::query_as(
@@ -340,11 +354,13 @@ pub async fn relations(
                 r.temporal, r.functional, r.inverse_functional,
                 r.is_transitive, r.is_symmetric, r.is_asymmetric, r.is_irreflexive,
                 r.inverse_of, r.sub_property_of,
-                COALESCE(ARRAY(SELECT d.entity_type_id FROM relation_type_domains d
-                                WHERE d.relation_type_id = r.id ORDER BY 1), '{}') AS domains,
-                COALESCE(ARRAY(SELECT g.entity_type_id FROM relation_type_ranges g
-                                WHERE g.relation_type_id = r.id ORDER BY 1), '{}') AS ranges
-           FROM relation_types r WHERE r.kb_id = $1 ORDER BY r.key",
+                COALESCE((SELECT JSON_ARRAYAGG(_d.v) FROM (
+                    SELECT BIN_TO_UUID(d.entity_type_id) AS v FROM relation_type_domains d
+                     WHERE d.relation_type_id = r.id ORDER BY d.entity_type_id LIMIT 1000000) _d), JSON_ARRAY()) AS domains,
+                COALESCE((SELECT JSON_ARRAYAGG(_g.v) FROM (
+                    SELECT BIN_TO_UUID(g.entity_type_id) AS v FROM relation_type_ranges g
+                     WHERE g.relation_type_id = r.id ORDER BY g.entity_type_id LIMIT 1000000) _g), JSON_ARRAY()) AS ranges
+           FROM relation_types r WHERE r.kb_id = ? ORDER BY r.key",
     )
     .bind(kb_id)
     .fetch_all(&mut **tx)
@@ -352,13 +368,13 @@ pub async fn relations(
     // domain/range 的类 id 与 inverse/sub_property 的关系 id 都要进本库词汇表
     // 查——查不着就静默丢公理。**两行全集都在手里**，不在集合里的引用就是
     // 越库/悬空
-    let own_types: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT COALESCE(ARRAY(SELECT id FROM entity_types WHERE kb_id = $1), '{}')",
+    let own_types: sqlx::types::Json<Vec<Uuid>> = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(id)) FROM entity_types WHERE kb_id = ?), JSON_ARRAY())",
     )
     .bind(kb_id)
     .fetch_one(&mut **tx)
     .await?;
-    let own: std::collections::HashSet<Uuid> = own_types.into_iter().collect();
+    let own: std::collections::HashSet<Uuid> = own_types.0.into_iter().collect();
     let own_rel: std::collections::HashSet<Uuid> = relations.iter().map(|r| r.id).collect();
     let mut violations = Vec::new();
     for r in &relations {
@@ -389,20 +405,18 @@ pub async fn relations(
 
 /// 合并掉的实体不导出：它已经不是一个东西了，它的事实早已搬到留下的那个身上。
 pub async fn entities_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportEntity>> {
     let page: Vec<ExportEntity> = sqlx::query_as(
         "SELECT e.id, e.canonical_name, e.type_id, t.kb_id AS type_kb
            FROM entities e LEFT JOIN entity_types t ON t.id = e.type_id
-          WHERE e.kb_id = $1 AND e.merged_into IS NULL
-            AND ($2 IS NULL OR e.id > $2)
-          ORDER BY e.id LIMIT $3",
+          WHERE e.kb_id = ? AND e.merged_into IS NULL
+            AND (? IS NULL OR e.id > ?)
+          ORDER BY e.id LIMIT ?",
     )
-    .bind(kb_id)
-    .bind(after)
-    .bind(PAGE)
+    .bind(kb_id).bind((after).clone()).bind((after).clone()).bind(PAGE)
     .fetch_all(&mut **tx)
     .await?;
     let mut violations = Vec::new();
@@ -420,37 +434,45 @@ pub async fn entities_page(
 /// **不过滤 `invalidated_at`。** 撤回的、被修正顶掉的、区间早已闭合的，全在里面
 /// ——它们各自带着两根轴上的时刻，读的人自己判断当时成立不成立（0019、0020）。
 pub async fn facts_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportFact>> {
+    // foreign_document 用嵌套 NOT EXISTS 反连接而不是 LEFT JOIN + `<=>`：OB 下
+    // 「EXISTS(LEFT JOIN … WHERE 外层列 IS NOT NULL)」会在被引行已删（悬空）时
+    // 判成合规，反连接则越库与悬空一视同仁
     let mut facts: Vec<ExportFact> = sqlx::query_as(&format!(
         "SELECT f.id, f.subject_id, f.predicate_id,
-                fact_surface_predicate(f.id) AS surface_predicate,
+                (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs) AS surface_predicate,
                 f.object_id, f.object_value,
                 f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
                 {holds_from} AS holds_from, {holds_to} AS holds_to,
                 f.recorded_at, f.invalidated_at, f.confidence, f.implied, f.supersedes,
-                COALESCE(ARRAY(SELECT DISTINCT e.document_id FROM fact_evidence e
-                                WHERE e.fact_id = f.id AND e.document_id IS NOT NULL), '{{}}')
+                COALESCE((SELECT JSON_ARRAYAGG(_doc.v) FROM (
+                    SELECT DISTINCT BIN_TO_UUID(e.document_id) AS v FROM fact_evidence e
+                     WHERE e.fact_id = f.id AND e.document_id IS NOT NULL
+                     ORDER BY v LIMIT 1000000) _doc), JSON_ARRAY())
                   AS documents,
-                COALESCE(ARRAY(SELECT e.quote FROM fact_evidence e
-                                WHERE e.fact_id = f.id AND e.quote IS NOT NULL
-                                ORDER BY e.chunk_id), '{{}}') AS quotes,
-                COALESCE(ARRAY(SELECT DISTINCT c.origin FROM fact_evidence e
-                                JOIN chunks c ON c.id = e.chunk_id
-                                WHERE e.fact_id = f.id ORDER BY c.origin), '{{}}')
+                COALESCE((SELECT JSON_ARRAYAGG(_q.v) FROM (
+                    SELECT e.quote AS v FROM fact_evidence e
+                     WHERE e.fact_id = f.id AND e.quote IS NOT NULL
+                     ORDER BY e.chunk_id LIMIT 1000000) _q), JSON_ARRAY()) AS quotes,
+                COALESCE((SELECT JSON_ARRAYAGG(_o.v) FROM (
+                    SELECT DISTINCT c.origin AS v FROM fact_evidence e
+                      JOIN chunks c ON c.id = e.chunk_id
+                     WHERE e.fact_id = f.id ORDER BY v LIMIT 1000000) _o), JSON_ARRAY())
                   AS quote_origins,
                 s.kb_id AS subject_kb, o.kb_id AS object_kb,
                 p.kb_id AS predicate_kb, sp.kb_id AS supersedes_kb,
                 EXISTS(SELECT 1 FROM fact_evidence e
-                        LEFT JOIN documents ed ON ed.id = e.document_id
                         WHERE e.fact_id = f.id AND e.document_id IS NOT NULL
-                          AND ed.kb_id IS DISTINCT FROM f.kb_id) AS foreign_document,
+                          AND NOT EXISTS(SELECT 1 FROM documents ed
+                                          WHERE ed.id = e.document_id
+                                            AND ed.kb_id <=> f.kb_id)) AS foreign_document,
                 EXISTS(SELECT 1 FROM fact_evidence e
                         LEFT JOIN chunks ec ON ec.id = e.chunk_id
                         WHERE e.fact_id = f.id
-                          AND ec.kb_id IS DISTINCT FROM f.kb_id) AS foreign_chunk,
+                          AND NOT (ec.kb_id <=> f.kb_id)) AS foreign_chunk,
                 (s.merged_into IS NOT NULL) AS subject_merged,
                 (o.merged_into IS NOT NULL) AS object_merged
            FROM facts f
@@ -458,14 +480,12 @@ pub async fn facts_page(
            LEFT JOIN entities o ON o.id = f.object_id
            LEFT JOIN relation_types p ON p.id = f.predicate_id
            LEFT JOIN facts sp ON sp.id = f.supersedes
-          WHERE f.kb_id = $1 AND ($2 IS NULL OR f.id > $2)
-          ORDER BY f.id LIMIT $3",
+          WHERE f.kb_id = ? AND (? IS NULL OR f.id > ?)
+          ORDER BY f.id LIMIT ?",
         holds_from = crate::world_axis::facts_holds_from("f"),
         holds_to = crate::world_axis::facts_holds_to("f"),
     ))
-    .bind(kb_id)
-    .bind(after)
-    .bind(PAGE)
+    .bind(kb_id).bind(after).bind(after).bind(PAGE)
     .fetch_all(&mut **tx)
     .await?;
     // 留下的行逐个过：被铸成本库 IRI 的引用不许越库，进词汇表的引用不许查空。
@@ -556,7 +576,7 @@ struct ExportQualifierRow {
 /// 别库的属性类型会被词汇表查空而静默跳过，别库的实体值会被铸进本库
 /// entity IRI——两种都按坏行拒
 async fn qualifiers_for_export(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     fact_ids: &[Uuid],
     kb_id: Uuid,
 ) -> AppResult<std::collections::HashMap<Uuid, Vec<utopia_core::models::FactQualifier>>> {
@@ -573,10 +593,10 @@ async fn qualifiers_for_export(
              FROM fact_qualifiers q
              LEFT JOIN relation_types r ON r.id = q.qualifier_type_id
              LEFT JOIN entities e ON e.id = q.entity_id
-             WHERE q.fact_id = ANY($1)
+             WHERE q.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
              ORDER BY q.fact_id, r.key",
     )
-    .bind(fact_ids)
+    .bind(crate::json_array(&fact_ids))
     .fetch_all(&mut **tx)
     .await?;
     let mut violations = Vec::new();
@@ -623,7 +643,7 @@ async fn qualifiers_for_export(
 }
 
 pub async fn derived_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportDerived>> {
@@ -631,30 +651,35 @@ pub async fn derived_page(
         // **两个 LEFT JOIN。** 表拓宽之后（0021）派生可能没有实体宾语、
         // 也可能来自业务规则而不是公理——内连接会把这类结论整条挡在导出之外，
         // 而 0020 承诺的正是「审计员不靠我们也能读全」
+        // 两个前提越库标记同样用嵌套 NOT EXISTS 反连接（见 facts_page 的说明）
         "SELECT d.id, d.subject_id, d.predicate_id, d.object_id, d.object_value,
                 d.rule_id, d.attribute_rule_id,
                 d.valid_from, d.valid_from_precision, d.valid_to, d.valid_to_precision,
                 d.derived_at, d.invalidated_at, d.confidence,
                 COALESCE(ru.kind, 'business') AS rule, ru.predicate_id AS rule_predicate,
                 ar.name AS rule_name,
-                COALESCE(ARRAY(SELECT fd.premise_fact_id FROM fact_derivations fd
-                                WHERE fd.derived_fact_id = d.id
-                                  AND fd.premise_fact_id IS NOT NULL
-                                ORDER BY fd.seq), '{}') AS premises,
-                COALESCE(ARRAY(SELECT fd.premise_derived_id FROM fact_derivations fd
-                                WHERE fd.derived_fact_id = d.id
-                                  AND fd.premise_derived_id IS NOT NULL
-                                ORDER BY fd.seq), '{}') AS premises_derived,
+                COALESCE((SELECT JSON_ARRAYAGG(_pf.v) FROM (
+                    SELECT BIN_TO_UUID(fd.premise_fact_id) AS v FROM fact_derivations fd
+                     WHERE fd.derived_fact_id = d.id
+                       AND fd.premise_fact_id IS NOT NULL
+                     ORDER BY fd.seq LIMIT 1000000) _pf), JSON_ARRAY()) AS premises,
+                COALESCE((SELECT JSON_ARRAYAGG(_pd.v) FROM (
+                    SELECT BIN_TO_UUID(fd.premise_derived_id) AS v FROM fact_derivations fd
+                     WHERE fd.derived_fact_id = d.id
+                       AND fd.premise_derived_id IS NOT NULL
+                     ORDER BY fd.seq LIMIT 1000000) _pd), JSON_ARRAY()) AS premises_derived,
                 s.kb_id AS subject_kb, o.kb_id AS object_kb, p.kb_id AS predicate_kb,
                 ru.kb_id AS rule_kb, ar.kb_id AS attribute_rule_kb,
                 EXISTS(SELECT 1 FROM fact_derivations fd
-                        LEFT JOIN facts pf ON pf.id = fd.premise_fact_id
                         WHERE fd.derived_fact_id = d.id AND fd.premise_fact_id IS NOT NULL
-                          AND pf.kb_id IS DISTINCT FROM d.kb_id) AS foreign_fact_premise,
+                          AND NOT EXISTS(SELECT 1 FROM facts pf
+                                          WHERE pf.id = fd.premise_fact_id
+                                            AND pf.kb_id <=> d.kb_id)) AS foreign_fact_premise,
                 EXISTS(SELECT 1 FROM fact_derivations fd
-                        LEFT JOIN derived_facts pd ON pd.id = fd.premise_derived_id
                         WHERE fd.derived_fact_id = d.id AND fd.premise_derived_id IS NOT NULL
-                          AND pd.kb_id IS DISTINCT FROM d.kb_id) AS foreign_derived_premise,
+                          AND NOT EXISTS(SELECT 1 FROM derived_facts pd
+                                          WHERE pd.id = fd.premise_derived_id
+                                            AND pd.kb_id <=> d.kb_id)) AS foreign_derived_premise,
                 (s.merged_into IS NOT NULL) AS subject_merged,
                 (o.merged_into IS NOT NULL) AS object_merged
            FROM derived_facts d
@@ -663,10 +688,11 @@ pub async fn derived_page(
            LEFT JOIN entities s ON s.id = d.subject_id
            LEFT JOIN entities o ON o.id = d.object_id
            LEFT JOIN relation_types p ON p.id = d.predicate_id
-          WHERE d.kb_id = $1 AND ($2 IS NULL OR d.id > $2)
-          ORDER BY d.id LIMIT $3",
+          WHERE d.kb_id = ? AND (? IS NULL OR d.id > ?)
+          ORDER BY d.id LIMIT ?",
     )
     .bind(kb_id)
+    .bind(after.clone())
     .bind(after)
     .bind(PAGE)
     .fetch_all(&mut **tx)
@@ -737,19 +763,17 @@ pub async fn derived_page(
 }
 
 pub async fn documents_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportDocument>> {
     Ok(sqlx::query_as(
         "SELECT id, filename, external_key, doc_time, created_at, deleted_at
            FROM documents
-          WHERE kb_id = $1 AND ($2 IS NULL OR id > $2)
-          ORDER BY id LIMIT $3",
+          WHERE kb_id = ? AND (? IS NULL OR id > ?)
+          ORDER BY id LIMIT ?",
     )
-    .bind(kb_id)
-    .bind(after)
-    .bind(PAGE)
+    .bind(kb_id).bind((after).clone()).bind((after).clone()).bind(PAGE)
     .fetch_all(&mut **tx)
     .await?)
 }
@@ -787,7 +811,7 @@ pub struct ExportFactConflict {
 }
 
 pub async fn fact_conflicts_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportFactConflict>> {
@@ -798,12 +822,10 @@ pub async fn fact_conflicts_page(
            FROM fact_conflicts c
            LEFT JOIN facts of_ ON of_.id = c.old_fact_id
            LEFT JOIN facts nf ON nf.id = c.new_fact_id
-          WHERE c.kb_id = $1 AND ($2 IS NULL OR c.id > $2)
-          ORDER BY c.id LIMIT $3",
+          WHERE c.kb_id = ? AND (? IS NULL OR c.id > ?)
+          ORDER BY c.id LIMIT ?",
     )
-    .bind(kb_id)
-    .bind(after)
-    .bind(PAGE)
+    .bind(kb_id).bind((after).clone()).bind((after).clone()).bind(PAGE)
     .fetch_all(&mut **tx)
     .await?;
     let mut violations = Vec::new();
@@ -838,6 +860,7 @@ pub struct ExportAxiomViolation {
     pub left_fact: Uuid,
     pub right_fact: Uuid,
     /// 环按顺序的完整事实链（其余种类存检出的证据，自环/签名为空）
+    #[sqlx(json)]
     pub path: Vec<Uuid>,
     pub status: String,
     /// fact_retracted | fact_closed | axiom_relaxed | accepted | criterion_changed
@@ -871,15 +894,16 @@ const UUID_TEXT_RE: &str =
 fn criterion_predicate_sql() -> String {
     format!(
         "CASE WHEN v.kind = 'derived_contradiction'
-              THEN CASE WHEN v.detail->>'predicate_id' ~ '{UUID_TEXT_RE}'
-                        THEN (v.detail->>'predicate_id')::uuid END
+              THEN CASE WHEN (CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)
+                                 REGEXP '{UUID_TEXT_RE}'
+                        THEN UUID_TO_BIN((CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.predicate_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) END
               ELSE lf.predicate_id END"
     )
 }
 
 /// open 行的判据词解析式：derived_contradiction 看 detail.axiom，其余看 kind
 const CRITERION_AXIOM_SQL: &str =
-    "CASE WHEN v.kind = 'derived_contradiction' THEN v.detail->>'axiom' ELSE v.kind END";
+    "CASE WHEN v.kind = 'derived_contradiction' THEN (CAST(JSON_UNQUOTE(JSON_EXTRACT(v.detail, '$.axiom')) AS CHAR) COLLATE utf8mb4_0900_as_cs) ELSE v.kind END";
 
 /// kind / detail.axiom 的存储值 → 判据该用的词（0062 §4）。
 /// signature 的判据是一对签名（行不记哪一侧破的，合同也不装知道）。
@@ -905,7 +929,7 @@ impl ExportAxiomViolation {
 }
 
 pub async fn axiom_violations_page(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     after: Option<Uuid>,
 ) -> AppResult<Vec<ExportAxiomViolation>> {
@@ -917,21 +941,23 @@ pub async fn axiom_violations_page(
                 CASE WHEN v.status = 'open' THEN {criterion_axiom}
                 END AS criterion_axiom,
                 lf.kb_id AS left_kb, rf.kb_id AS right_kb, cp.kb_id AS criterion_predicate_kb,
-                EXISTS(SELECT 1 FROM unnest(v.path) AS member(fact_id)
+                EXISTS(SELECT 1 FROM JSON_TABLE(v.path, '$[*]'
+                               COLUMNS (fact_id VARCHAR(36) PATH '$')) member
                         WHERE NOT EXISTS(SELECT 1 FROM facts pf
-                                          WHERE pf.id = member.fact_id
+                                          WHERE pf.id = UUID_TO_BIN(member.fact_id)
                                             AND pf.kb_id = v.kb_id)) AS foreign_path
            FROM axiom_violations v
            LEFT JOIN facts lf ON lf.id = v.left_fact
            LEFT JOIN facts rf ON rf.id = v.right_fact
            LEFT JOIN relation_types cp ON cp.id =
                 CASE WHEN v.status = 'open' THEN {criterion_predicate} END
-          WHERE v.kb_id = $1 AND ($2 IS NULL OR v.id > $2)
-          ORDER BY v.id LIMIT $3",
+          WHERE v.kb_id = ? AND (? IS NULL OR v.id > ?)
+          ORDER BY v.id LIMIT ?",
         criterion_predicate = criterion_predicate_sql(),
         criterion_axiom = CRITERION_AXIOM_SQL,
     ))
     .bind(kb_id)
+    .bind(after.clone())
     .bind(after)
     .bind(PAGE)
     .fetch_all(&mut **tx)
@@ -998,7 +1024,7 @@ pub async fn axiom_violations_page(
 /// - **open 行判据不可解析**：open = 已对账于当前本体，判据必然指得回本库
 ///   一条关系与一个合同认识的词（derived_contradiction 的 detail.predicate_id
 ///   畸形也算——静默退到 left_fact 的谓词等于瞎指）
-pub async fn contest_integrity(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<()> {
+pub async fn contest_integrity(tx: &mut Transaction<'_, MySql>, kb_id: Uuid) -> AppResult<()> {
     #[derive(sqlx::FromRow)]
     struct ContestViolation {
         edge: String,
@@ -1009,15 +1035,15 @@ pub async fn contest_integrity(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) 
         "SELECT edge, kind, count(*) AS rows FROM (
              SELECT 'conflict.old_fact' AS edge, 'cross_kb' AS kind
                FROM fact_conflicts c LEFT JOIN facts f ON f.id = c.old_fact_id
-              WHERE c.kb_id = $1 AND f.kb_id IS DISTINCT FROM c.kb_id
+              WHERE c.kb_id = ? AND NOT (f.kb_id <=> c.kb_id)
              UNION ALL
              SELECT 'conflict.new_fact', 'cross_kb'
                FROM fact_conflicts c LEFT JOIN facts f ON f.id = c.new_fact_id
-              WHERE c.kb_id = $1 AND f.kb_id IS DISTINCT FROM c.kb_id
+              WHERE c.kb_id = ? AND NOT (f.kb_id <=> c.kb_id)
              UNION ALL
              SELECT 'conflict.vocabulary', 'contract'
                FROM fact_conflicts c
-              WHERE c.kb_id = $1 AND (
+              WHERE c.kb_id = ? AND (
                     COALESCE(c.status, '') NOT IN ('open', 'resolved', 'withdrawn')
                     OR COALESCE(c.reason, '') NOT IN
                        ('no_time', 'simultaneous', 'low_confidence', 'described_evidence')
@@ -1029,23 +1055,24 @@ pub async fn contest_integrity(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) 
              UNION ALL
              SELECT 'violation.left_fact', 'cross_kb'
                FROM axiom_violations v LEFT JOIN facts f ON f.id = v.left_fact
-              WHERE v.kb_id = $1 AND f.kb_id IS DISTINCT FROM v.kb_id
+              WHERE v.kb_id = ? AND NOT (f.kb_id <=> v.kb_id)
              UNION ALL
              SELECT 'violation.right_fact', 'cross_kb'
                FROM axiom_violations v LEFT JOIN facts f ON f.id = v.right_fact
-              WHERE v.kb_id = $1 AND f.kb_id IS DISTINCT FROM v.kb_id
+              WHERE v.kb_id = ? AND NOT (f.kb_id <=> v.kb_id)
              UNION ALL
              SELECT 'violation.path', 'cross_kb'
                FROM axiom_violations v
-              WHERE v.kb_id = $1 AND EXISTS(
-                    SELECT 1 FROM unnest(v.path) AS member(fact_id)
+              WHERE v.kb_id = ? AND EXISTS(
+                    SELECT 1 FROM JSON_TABLE(v.path, '$[*]'
+                                   COLUMNS (fact_id VARCHAR(36) PATH '$')) member
                      WHERE NOT EXISTS(SELECT 1 FROM facts pf
-                                       WHERE pf.id = member.fact_id
+                                       WHERE pf.id = UUID_TO_BIN(member.fact_id)
                                          AND pf.kb_id = v.kb_id))
              UNION ALL
              SELECT 'violation.vocabulary', 'contract'
                FROM axiom_violations v
-              WHERE v.kb_id = $1 AND (
+              WHERE v.kb_id = ? AND (
                     COALESCE(v.kind, '') NOT IN
                        ('self_loop', 'asymmetry', 'cycle', 'functional',
                         'inverse_functional', 'signature', 'derived_contradiction')
@@ -1061,7 +1088,7 @@ pub async fn contest_integrity(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) 
              SELECT 'violation.criterion', 'unresolvable'
                FROM axiom_violations v
                LEFT JOIN facts lf ON lf.id = v.left_fact
-              WHERE v.kb_id = $1 AND v.status = 'open' AND (
+              WHERE v.kb_id = ? AND v.status = 'open' AND (
                     COALESCE({criterion_axiom}, '') NOT IN
                        ('self_loop', 'asymmetry', 'cycle', 'functional',
                         'inverse_functional', 'signature')
@@ -1073,6 +1100,13 @@ pub async fn contest_integrity(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) 
         criterion_axiom = CRITERION_AXIOM_SQL,
         criterion_predicate = criterion_predicate_sql(),
     ))
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
+    .bind(kb_id.clone())
     .bind(kb_id)
     .fetch_all(&mut **tx)
     .await?;

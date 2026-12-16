@@ -7,12 +7,12 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::documents;
 use uuid::Uuid;
 
 async fn document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     name: &str,
     graph_status: &str,
@@ -20,13 +20,9 @@ async fn document(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status, graph_status, deleted_at)
-         VALUES ($1, $2, $3, $3, 'ready', $4, CASE WHEN $5 THEN now() END)",
+         VALUES (?, ?, ?, ?, 'ready', ?, CASE WHEN ? THEN now(6) END)",
     )
-    .bind(Uuid::now_v7())
-    .bind(kb)
-    .bind(name)
-    .bind(graph_status)
-    .bind(deleted)
+    .bind(Uuid::now_v7()).bind(kb).bind((name).clone()).bind((name).clone()).bind(graph_status).bind(deleted)
     .execute(pool)
     .await?;
     Ok(())
@@ -37,19 +33,19 @@ async fn a_document_still_extracting_is_not_counted_as_done() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'progress-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'progress-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'progress-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'progress-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'progress-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'progress-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -75,11 +71,11 @@ async fn a_document_still_extracting_is_not_counted_as_done() -> anyhow::Result<
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await;

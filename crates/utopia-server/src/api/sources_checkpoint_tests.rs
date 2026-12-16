@@ -45,8 +45,8 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, user, ticket, feed) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -57,23 +57,22 @@ impl Fixture {
         );
         // Only locally generated UUIDs are interpolated into fixture SQL.
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','checkpoint-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','checkpoint-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'checkpoint-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'checkpoint-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash)
-                 VALUES ('{user}','{org}','{user}@checkpoint.test','checkpoint-test','unused');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','observations');
-             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{user}','editor');
+                 VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@checkpoint.test','checkpoint-test','unused');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'observations');
+             INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor');
              INSERT INTO sources(id,kb_id,kind,name,config)
-                 VALUES ('{ticket}','{kb}','github_issues','tickets','{{\"repo\":\"o/r\"}}');
+                 VALUES (UUID_TO_BIN('{ticket}'),UUID_TO_BIN('{kb}'),'github_issues','tickets','{{\"repo\":\"o/r\"}}');
              INSERT INTO sources(id,kb_id,kind,name,config)
-                 VALUES ('{feed}','{kb}','rss','feed','{{\"feed_url\":\"https://example.test/f\"}}');"
+                 VALUES (UUID_TO_BIN('{feed}'),UUID_TO_BIN('{kb}'),'rss','feed','{{\"feed_url\":\"https://example.test/f\"}}');"
         ))
         .execute(&pool)
         .await?;
         // 工单来源读到了那一刻；订阅来源不按时刻分组，没有这一格
-        sqlx::query("UPDATE sources SET sync_checkpoint = $2 WHERE id = $1")
-            .bind(ticket)
-            .bind(checkpoint())
+        sqlx::query("UPDATE sources SET sync_checkpoint = ? WHERE id = ?")
+            .bind(checkpoint()).bind(ticket)
             .execute(&pool)
             .await?;
         let dir = tempfile::tempdir()?;

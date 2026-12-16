@@ -10,7 +10,7 @@
 //! - **推出之前**的时刻：结论不该出现（#549 报的那半句）
 //! - **推翻之前**的时刻：结论仍该出现——回放的图上留着当时推出的边（0019 承诺的那半句）
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ struct Fixture {
 /// 三月十日记下两条断言：Atlas ⊂ Acme Robotics ⊂ Acme Systems。
 /// 三月十一日引擎据传递律推出 Atlas ⊂ Acme Systems。时间戳直接写进行里，
 /// 不经物化器——这里测的是读取，不是推导。
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let part_of = Uuid::now_v7();
@@ -37,33 +37,33 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (premise_a, premise_b) = (Uuid::now_v7(), Uuid::now_v7());
     let (rule, derived) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'derived-rewind-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'derived-rewind-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'derived-rewind-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'derived-rewind-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name)
-         VALUES ($1, $2, 'derived-rewind-test')",
+         VALUES (?, ?, 'derived-rewind-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_transitive)
-         VALUES ($1, $2, 'part_of', 'part of', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_transitive)
+         VALUES (?, ?, 'part_of', 'part of', TRUE)",
     )
     .bind(part_of)
     .bind(kb)
@@ -75,7 +75,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (systems, "Acme Systems"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -87,7 +87,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     for (id, s, o) in [(premise_a, atlas, robotics), (premise_b, robotics, systems)] {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -99,7 +99,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule)
     .bind(kb)
@@ -109,7 +109,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id,
                                     derived_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(derived)
     .bind(kb)
@@ -123,7 +123,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     for (seq, premise) in [(0, premise_a), (1, premise_b)] {
         sqlx::query(
             "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq)
-             VALUES ($1, $2, $3)",
+             VALUES (?, ?, ?)",
         )
         .bind(derived)
         .bind(premise)
@@ -146,7 +146,7 @@ async fn a_derivation_is_absent_before_it_was_drawn_and_kept_until_it_was_withdr
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let derived_of = |entity: Uuid, as_of: Option<&'static str>| {
@@ -209,9 +209,8 @@ async fn a_derivation_is_absent_before_it_was_drawn_and_kept_until_it_was_withdr
 
         // ---- 三、四月一日推翻。推出与推翻之间的时刻，结论仍要在——0019 承诺的那半句：
         // 回放的图上留着**当时**推出的边，不是今天这套规则的结论
-        sqlx::query("UPDATE derived_facts SET invalidated_at = $2 WHERE id = $1")
-            .bind(f.derived)
-            .bind(t("2026-04-01T00:00:00Z"))
+        sqlx::query("UPDATE derived_facts SET invalidated_at = ? WHERE id = ?")
+            .bind(t("2026-04-01T00:00:00Z")).bind(f.derived)
             .execute(&pool)
             .await?;
         assert_eq!(
@@ -227,7 +226,7 @@ async fn a_derivation_is_absent_before_it_was_drawn_and_kept_until_it_was_withdr
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

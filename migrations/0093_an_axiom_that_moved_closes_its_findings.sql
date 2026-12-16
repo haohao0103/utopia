@@ -12,9 +12,9 @@
 -- 再算出来」——重开检查（`reasoning::run` 把 resolved 的破约行翻回 open）认它
 -- 同样的话。
 
-ALTER TABLE axiom_violations
-    DROP CONSTRAINT axiom_violations_resolution_check,
-    ADD CONSTRAINT axiom_violations_resolution_check CHECK (resolution IN (
+ALTER TABLE axiom_violations DROP CHECK axiom_violations_resolution_check;
+
+ALTER TABLE axiom_violations ADD CONSTRAINT axiom_violations_resolution_check CHECK (resolution IN (
         'fact_retracted', 'fact_closed', 'axiom_relaxed', 'accepted',
         'criterion_changed'
     ));
@@ -22,13 +22,13 @@ ALTER TABLE axiom_violations
 -- #861 起规则推出的关系边以临时 id 进前提链，`derived_contradiction` 的 `path`
 -- 曾把不属于任何表的 id 落了库。落库的 path 是导出的证据链，成员必须回得到
 -- 本库 `facts` 的行——把回不成的成员剔掉（顺序不动）
-UPDATE axiom_violations v
-   SET path = COALESCE((
-       SELECT array_agg(m ORDER BY ord)
-         FROM unnest(v.path) WITH ORDINALITY AS u(m, ord)
-        WHERE EXISTS (SELECT 1 FROM facts f WHERE f.id = m AND f.kb_id = v.kb_id)
-   ), '{}')
- WHERE EXISTS (
-       SELECT 1 FROM unnest(v.path) AS m
-        WHERE NOT EXISTS (SELECT 1 FROM facts f WHERE f.id = m AND f.kb_id = v.kb_id)
-   );
+-- [OB-TODO] UPDATE axiom_violations v
+-- [OB-TODO]    SET path = COALESCE((
+-- [OB-TODO]        SELECT array_agg(m ORDER BY ord)
+-- [OB-TODO]          FROM unnest(v.path) WITH ORDINALITY AS u(m, ord)
+-- [OB-TODO]         WHERE EXISTS (SELECT 1 FROM facts f WHERE f.id = m AND f.kb_id = v.kb_id)
+-- [OB-TODO]    ), '{}')
+-- [OB-TODO]  WHERE EXISTS (
+-- [OB-TODO]        SELECT 1 FROM unnest(v.path) AS m
+-- [OB-TODO]         WHERE NOT EXISTS (SELECT 1 FROM facts f WHERE f.id = m AND f.kb_id = v.kb_id)
+-- [OB-TODO]    )

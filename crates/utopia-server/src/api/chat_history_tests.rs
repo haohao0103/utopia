@@ -60,7 +60,7 @@ async fn the_question_reaches_the_model_once() -> anyhow::Result<()> {
     };
     let sse = f.ask("first question").await?;
     assert!(sse.contains("event: done"), "{sse}");
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = ?")
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;

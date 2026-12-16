@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{graph, ontology_regressions as regressions, phrase_bindings};
 use uuid::Uuid;
 
@@ -7,8 +7,8 @@ async fn committed_decisions_report_matches_and_human_bindings() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, workspace, kb, actor, subject, object, property) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -18,22 +18,22 @@ async fn committed_decisions_report_matches_and_human_bindings() -> anyhow::Resu
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'regression-cases')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'regression-cases')")
         .bind(org)
         .execute(&pool)
         .await?;
     let result = async {
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'regression-cases')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'regression-cases')")
             .bind(workspace).bind(org).execute(&pool).await?;
-        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'regression-cases')")
+        sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'regression-cases')")
             .bind(kb).bind(workspace).execute(&pool).await?;
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'fixture','Reviewer')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'fixture','Reviewer')")
             .bind(actor).bind(org).bind(format!("{actor}@example.test")).execute(&pool).await?;
         for (id, name) in [(subject, "A"), (object, "B")] {
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)")
                 .bind(id).bind(kb).bind(name).execute(&pool).await?;
         }
-        sqlx::query("INSERT INTO relation_types(id,kb_id,key,label) VALUES($1,$2,'acquired','acquired')")
+        sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label) VALUES(?,?,'acquired','acquired')")
             .bind(property).bind(kb).execute(&pool).await?;
         let statement_id = graph::insert_open_statement(
             &pool, kb, subject, "acquired", graph::FactObject::Entity(object), None, 1.0,
@@ -62,7 +62,7 @@ async fn committed_decisions_report_matches_and_human_bindings() -> anyhow::Resu
         }
         Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -70,7 +70,7 @@ async fn committed_decisions_report_matches_and_human_bindings() -> anyhow::Resu
 }
 
 struct Fx {
-    pool: PgPool,
+    pool: MySqlPool,
     org: Uuid,
     kb: Uuid,
     actor: Uuid,
@@ -83,8 +83,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, workspace, kb, actor, subject, object, property) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -94,26 +94,26 @@ impl Fx {
             Uuid::now_v7(),
             Uuid::now_v7(),
         );
-        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'regression-cases')")
+        sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'regression-cases')")
             .bind(org)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'regression-cases')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'regression-cases')")
             .bind(workspace)
             .bind(org)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'regression-cases')",
+            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'regression-cases')",
         )
         .bind(kb)
         .bind(workspace)
         .execute(&pool)
         .await?;
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'fixture','Reviewer')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'fixture','Reviewer')")
             .bind(actor).bind(org).bind(format!("{actor}@example.test")).execute(&pool).await?;
         for (id, name) in [(subject, "A"), (object, "B")] {
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)")
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)")
                 .bind(id)
                 .bind(kb)
                 .bind(name)
@@ -121,7 +121,7 @@ impl Fx {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label) VALUES($1,$2,'acquired','acquired')",
+            "INSERT INTO relation_types(id,kb_id,`key`,label) VALUES(?,?,'acquired','acquired')",
         )
         .bind(property)
         .bind(kb)
@@ -191,7 +191,7 @@ async fn negative_cases_fail_on_human_bindings_and_pass_only_explicit_none() -> 
             assert_eq!(result["conflict"], if conflict { serde_json::json!("human_binding") } else { serde_json::Value::Null });
             assert_eq!(result["actual_property_id"], serde_json::json!(bound.then_some(property)));
             let stored: (String, Option<Uuid>, String) = sqlx::query_as(
-                "SELECT status,relation_type_id,decided_by FROM phrase_bindings WHERE kb_id=$1 AND phrase=$2"
+                "SELECT status,relation_type_id,decided_by FROM phrase_bindings WHERE kb_id=? AND phrase=?"
             ).bind(kb).bind(&sig.phrase).fetch_one(&pool).await?;
             assert_eq!(stored, (status.into(), bound.then_some(property), by.into()), "comparison never rewrites a binding");
         }
@@ -200,19 +200,19 @@ async fn negative_cases_fail_on_human_bindings_and_pass_only_explicit_none() -> 
             &pool, kb, object, "reported alongside", graph::FactObject::Entity(subject), None, 1.0,
         ).await?.0;
         let later = regressions::add(&pool, kb, regressions::NewCase { statement_id: later_statement, ..negative() }).await?;
-        let original_time: bool = sqlx::query_scalar("SELECT c.last_checked_at=b.decided_at AND (c.last_result->>'decided_at')::timestamptz=b.decided_at
-            FROM ontology_regression_cases c JOIN phrase_bindings b ON b.kb_id=c.kb_id AND b.phrase='reported alongside' WHERE c.id=$1")
+        let original_time: bool = sqlx::query_scalar("SELECT c.last_checked_at=b.decided_at AND JSON_UNQUOTE(JSON_EXTRACT(c.last_result, '$.decided_at'))=DATE_FORMAT(b.decided_at,'%Y-%m-%dT%H:%i:%s.%f+00:00')
+            FROM ontology_regression_cases c JOIN phrase_bindings b ON b.kb_id=c.kb_id AND b.phrase='reported alongside' WHERE c.id=?")
             .bind(later).fetch_one(&pool).await?;
         assert!(original_time);
         let mut tx = pool.begin().await?;
         utopia_store::export::provenance_integrity(&mut tx, kb).await?;
         tx.rollback().await?;
-        sqlx::query("DELETE FROM relation_types WHERE id=$1").bind(property).execute(&pool).await?;
+        sqlx::query("DELETE FROM relation_types WHERE id=?").bind(property).execute(&pool).await?;
         assert!(regressions::get(&pool, kb, case_id).await?.is_none());
         assert!(regressions::get(&pool, kb, negative_id).await?.is_some());
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -238,7 +238,7 @@ async fn confirmations_deduplicate_without_vetoing_opposite_expectations() -> an
         let statement = graph::insert_open_statement(&pool, kb, subject, "alongside",
             graph::FactObject::Entity(object), None, 1.0).await?.0;
         let other = Uuid::now_v7();
-        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'fixture','Other')")
+        sqlx::query("INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES(?,?,?,'fixture','Other')")
             .bind(other).bind(org).bind(format!("{other}@example.test")).execute(&pool).await?;
         let case = |statement_id, negative: bool, created_by, origin| regressions::NewCase {
             statement_id, expected_property_id: (!negative).then_some(property),
@@ -271,19 +271,22 @@ async fn confirmations_deduplicate_without_vetoing_opposite_expectations() -> an
                     regressions::add(&pool,kb,case(statement,false,other,"person")));
                 assert_ne!(a?, b?);
             }
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ontology_regression_cases WHERE statement_id=$1")
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM ontology_regression_cases WHERE statement_id=?")
                 .bind(statement).fetch_one(&pool).await?;
             assert_eq!(count,2);
         }
         // Storage itself rejects half targets and duplicate NULL targets, not just the route.
-        for (target,direction,code) in [(Some(property),None,"23514"),(None,Some("forward"),"23514"),(None,None,"23505")] {
-            let err = sqlx::query("INSERT INTO ontology_regression_cases(id,kb_id,statement_id,expected_property_id,expected_direction,origin) VALUES($1,$2,$3,$4,$5,'person')")
+        // OB 错误号：CHECK 违反 3819（MySQL 的 ER_CHECK_CONSTRAINT_VIOLATED，PG 23514）、
+        // 唯一冲突 1062（PG 23505）；sqlx-mysql 的 code() 是 SQLSTATE，数字号走 number()
+        for (target,direction,code) in [(Some(property),None,3819u16),(None,Some("forward"),3819),(None,None,1062)] {
+            let err = sqlx::query("INSERT INTO ontology_regression_cases(id,kb_id,statement_id,expected_property_id,expected_direction,origin) VALUES(?,?,?,?,?,'person')")
                 .bind(Uuid::now_v7()).bind(kb).bind(statement).bind(target).bind(direction).execute(&pool).await.unwrap_err();
-            assert_eq!(err.as_database_error().and_then(|e|e.code()).as_deref(),Some(code));
+            let number = err.as_database_error().and_then(|e| e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()).map(|e| e.number());
+            assert_eq!(number,Some(code));
         }
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

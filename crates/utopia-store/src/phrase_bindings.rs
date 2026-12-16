@@ -9,13 +9,16 @@
 //! 必须说同一件事。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::HashMap;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
 /// SQL 侧的归一：与 [`normalize`] 一致。`$col` 由调用处替换成列名。
-const PHRASE_SQL: &str = "lower(btrim(regexp_replace($col, '\\s+', ' ', 'g')))";
+/// OB 的 REGEXP_REPLACE 返回 LONGTEXT（binary），必须 CAST 回 CHAR 才能解码成 String。
+/// CAST 出来的 CHAR 带连接排序规则，跟 utf8mb4_0900_as_cs 的列比会报 1267，显式指定
+const PHRASE_SQL: &str =
+    "CAST(lower(trim(regexp_replace($col, '\\\\s+', ' '))) AS CHAR(1024)) COLLATE utf8mb4_0900_as_cs";
 
 pub(crate) fn phrase_sql(col: &str) -> String {
     PHRASE_SQL.replace("$col", col)
@@ -45,16 +48,19 @@ pub struct PhraseSignature {
     /// 这个签名下活着的开放陈述数
     pub count: i64,
     /// 例句：最多 3 条「主语 —短语→ 宾语」，每条跟着它自己的引文
+    #[sqlx(json)]
     pub examples: Vec<String>,
+    #[sqlx(json)]
     pub quotes: Vec<String>,
     /// Statement identities in the same order as the live examples and quotes.
+    #[sqlx(json)]
     pub example_statement_ids: Vec<Uuid>,
 }
 
 /// 库里每条 distinct 的签名：活着的开放陈述，按短语、两端的类、宾语是不是字面值分组。
 /// 采纳复用一条属性时在它自己的事务里读（不另占一条连接），所以收任何执行器
 pub async fn signatures<'e>(
-    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    pool: impl sqlx::Executor<'e, Database = sqlx::MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<PhraseSignature>> {
     // 一条陈述可以有多条证据。计数、取例句前先为每条陈述选一条稳定的引用，
@@ -65,7 +71,7 @@ pub async fn signatures<'e>(
                     s.type_id AS subject_type_id, o.type_id AS object_type_id,
                     (f.object_id IS NULL) AS object_is_value,
                     s.canonical_name AS subject_name,
-                    coalesce(o.canonical_name, f.object_value #>> '{{value}}', '') AS object_name,
+                    coalesce(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '') AS object_name,
                     f.phrase AS spelling, fe.chunk_id, fe.quote_start, fe.quote_end, f.recorded_at
              FROM facts f
              JOIN entities s ON s.id = f.subject_id
@@ -76,8 +82,8 @@ pub async fn signatures<'e>(
                  ORDER BY (quote_start IS NULL OR quote_end IS NULL), chunk_id
                  LIMIT 1
              ) fe ON true
-             WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
-               AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
+             WHERE f.kb_id = ? AND f.layer = 'open' AND f.invalidated_at IS NULL
+               AND f.phrase IS NOT NULL AND trim(f.phrase) <> ''
          ),
          -- 每组的计数和前 3 条例句在一趟里聚出来。从前每组的例句、引文各是一个关联子查询，
          -- 每个都把全部陈述重扫一遍，耗时随开放陈述数平方增长：3.6 万条时一趟约 200 秒（#1096）。
@@ -89,35 +95,94 @@ pub async fn signatures<'e>(
                                        ORDER BY l.recorded_at, l.id) AS rn
              FROM live l
          ),
+         -- OB 的 JSON_ARRAYAGG 既没有 ORDER BY 子句，CASE 里的 NULL 也会被聚成 null 元素，
+         -- 所以把 rn<=3 的行先筛出来、带上 rn 聚成对象数组，顺序在 Rust 侧按 rn 还原。
          grouped AS (
              SELECT r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value, count(*) AS count,
-                    array_agg(r.subject_name || ' —' || r.spelling || '→ ' || r.object_name ORDER BY r.rn)
-                        FILTER (WHERE r.rn <= 3) AS examples,
-                    array_agg(coalesce(substr(c.text, r.quote_start + 1, r.quote_end - r.quote_start), '') ORDER BY r.rn)
-                        FILTER (WHERE r.rn <= 3) AS quotes,
-                    array_agg(r.id ORDER BY r.rn) FILTER (WHERE r.rn <= 3) AS example_statement_ids
+                    JSON_ARRAYAGG(CASE WHEN r.rn <= 3 THEN JSON_OBJECT(
+                        'rn', r.rn,
+                        'example', CONCAT(r.subject_name, ' —', r.spelling, '→ ', r.object_name),
+                        'quote', coalesce(substr(c.text, r.quote_start + 1, r.quote_end - r.quote_start), ''),
+                        'id', BIN_TO_UUID(r.id)) END) AS items
              FROM ranked r
              LEFT JOIN chunks c ON c.id = r.chunk_id AND r.rn <= 3
              GROUP BY r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value
          )
          SELECT g.phrase, g.subject_type_id, st.key AS subject_type_key,
                 g.object_type_id, ot.key AS object_type_key, g.object_is_value, g.count,
-                coalesce(g.examples, '{{}}') AS examples, coalesce(g.quotes, '{{}}') AS quotes,
-                coalesce(g.example_statement_ids, '{{}}'::uuid[]) AS example_statement_ids
+                g.items
          FROM grouped g
          LEFT JOIN entity_types st ON st.id = g.subject_type_id
          LEFT JOIN entity_types ot ON ot.id = g.object_type_id
-         -- 计数和短语相同、两端的类不同的签名，顺序也得定下来：对齐按这个顺序分批送模型
-         ORDER BY g.count DESC, g.phrase, g.subject_type_id, g.object_type_id, g.object_is_value",
+         -- 计数和短语相同、两端的类不同的签名，顺序也得定下来：对齐按这个顺序分批送模型。
+         -- 空类要排在有类的后头：PG 的 ASC 默认 NULLS LAST，OB/MySQL 默认 NULL 排最前，
+         -- 所以前面垫一个 (col IS NULL) 把这个差别抹平
+         ORDER BY g.count DESC, g.phrase,
+                  (g.subject_type_id IS NULL), g.subject_type_id,
+                  (g.object_type_id IS NULL), g.object_type_id, g.object_is_value",
         phrase = phrase_sql("f.phrase")
     );
-    Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
+    let rows: Vec<SignatureRow> = sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?;
+    rows.into_iter().map(SignatureRow::into_signature).collect()
+}
+
+/// `signatures` 的原始行：三个数组打成一个带 rn 的 JSON 对象数组，顺序在这里还原。
+#[derive(sqlx::FromRow)]
+struct SignatureRow {
+    phrase: String,
+    subject_type_id: Option<Uuid>,
+    subject_type_key: Option<String>,
+    object_type_id: Option<Uuid>,
+    object_type_key: Option<String>,
+    object_is_value: bool,
+    count: i64,
+    items: Option<sqlx::types::Json<Vec<Option<serde_json::Value>>>>,
+}
+
+impl SignatureRow {
+    fn into_signature(self) -> AppResult<PhraseSignature> {
+        let mut items: Vec<serde_json::Value> = self
+            .items
+            .map(|j| j.0)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect();
+        items.sort_by_key(|v| v["rn"].as_i64().unwrap_or(i64::MAX));
+        let mut examples = Vec::new();
+        let mut quotes = Vec::new();
+        let mut ids = Vec::new();
+        for v in items {
+            examples.push(v["example"].as_str().unwrap_or("").to_string());
+            quotes.push(v["quote"].as_str().unwrap_or("").to_string());
+            ids.push(
+                v["id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| {
+                        AppError::Other(anyhow::anyhow!("签名例句缺陈述 id：{v}"))
+                    })?,
+            );
+        }
+        Ok(PhraseSignature {
+            phrase: self.phrase,
+            subject_type_id: self.subject_type_id,
+            subject_type_key: self.subject_type_key,
+            object_type_id: self.object_type_id,
+            object_type_key: self.object_type_key,
+            object_is_value: self.object_is_value,
+            count: self.count,
+            examples,
+            quotes,
+            example_statement_ids: ids,
+        })
+    }
 }
 
 /// 一篇文档里活着的开放陈述落在哪些签名上（键同 [`PhraseSignature::key`]）。推送来的
 /// 文档抽完，本体只判这些签名（#1242）；别的签名还是对齐器的
 pub async fn signature_keys_of_document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
 ) -> AppResult<Vec<(String, Option<Uuid>, Option<Uuid>, bool)>> {
@@ -126,10 +191,10 @@ pub async fn signature_keys_of_document(
            FROM facts f
            JOIN entities s ON s.id = f.subject_id
       LEFT JOIN entities o ON o.id = f.object_id
-          WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
-            AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
+          WHERE f.kb_id = ? AND f.layer = 'open' AND f.invalidated_at IS NULL
+            AND f.phrase IS NOT NULL AND trim(f.phrase) <> ''
             AND EXISTS (SELECT 1 FROM fact_evidence fe JOIN chunks c ON c.id = fe.chunk_id
-                         WHERE fe.fact_id = f.id AND c.document_id = $2)",
+                         WHERE fe.fact_id = f.id AND c.document_id = ?)",
         phrase = phrase_sql("f.phrase")
     );
     Ok(sqlx::query_as(&sql)
@@ -142,19 +207,19 @@ pub async fn signature_keys_of_document(
 /// 按 id 取一条绑定的签名（人在队列里定它时用）：短语、两端的类、宾语是不是字面值，
 /// 例句照判定时记下的，陈述数同。
 pub async fn signature_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
 ) -> AppResult<Option<PhraseSignature>> {
     Ok(sqlx::query_as(
         "SELECT b.phrase, b.subject_type_id, st.key AS subject_type_key,
                 b.object_type_id, ot.key AS object_type_key, b.object_is_value,
-                b.statement_count::bigint AS count, b.examples, '{}'::text[] AS quotes,
-                '{}'::uuid[] AS example_statement_ids
+                CAST(b.statement_count AS SIGNED) AS count, b.examples, CAST('[]' AS JSON) AS quotes,
+                CAST('[]' AS JSON) AS example_statement_ids
            FROM phrase_bindings b
       LEFT JOIN entity_types st ON st.id = b.subject_type_id
       LEFT JOIN entity_types ot ON ot.id = b.object_type_id
-          WHERE b.kb_id = $1 AND b.id = $2",
+          WHERE b.kb_id = ? AND b.id = ?",
     )
     .bind(kb_id)
     .bind(id)
@@ -211,12 +276,12 @@ impl PhraseSignature {
 }
 
 /// 库里全部绑定。
-pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
+pub async fn bindings(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT phrase, subject_type_id, object_type_id, object_is_value,
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
                 marks_asked_at
-         FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
+         FROM phrase_bindings WHERE kb_id = ? ORDER BY phrase",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -263,11 +328,11 @@ pub fn basis_of(
 /// 库里每条属性最后一次改动的时刻，给指纹用。一轮读一次，不进视图——视图是给页面的，
 /// 页面不需要这个数
 pub async fn property_versions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
 ) -> AppResult<HashMap<Uuid, DateTime<Utc>>> {
     let rows: Vec<(Uuid, DateTime<Utc>)> =
-        sqlx::query_as("SELECT id, updated_at FROM relation_types WHERE kb_id = $1")
+        sqlx::query_as("SELECT id, updated_at FROM relation_types WHERE kb_id = ?")
             .bind(kb_id)
             .fetch_all(pool)
             .await?;
@@ -277,21 +342,21 @@ pub async fn property_versions(
 /// 不再成立的绑定：绑到的属性在判定之后改过；或判成 none / undecided 之后库里有属性
 /// 新建或修改。负向判定没有选中的属性，已有属性的新定义也可能让它对得上。
 /// 属性或类被删了的，行已随级联消失。
-pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
+pub async fn stale(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT b.phrase, b.subject_type_id, b.object_type_id, b.object_is_value,
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
                 b.marks, b.marks_asked_at
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
-         WHERE b.kb_id = $1
+         WHERE b.kb_id = ?
            AND ((b.status = 'bound' AND r.updated_at > b.decided_at)
                 OR (b.status IN ('none', 'undecided')
                     AND b.decided_at < (SELECT max(updated_at) FROM relation_types
-                                        WHERE kb_id = $1)))
+                                        WHERE kb_id = ?)))
          ORDER BY b.phrase",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_all(pool)
     .await?)
 }
@@ -321,7 +386,7 @@ pub struct Decision<'a> {
 /// **人的判定不被代理覆盖**：已有行是人判的而这次是代理或本体，原样留着、返回 false。
 /// 反过来人可以改代理的、本体的。
 pub async fn decide(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     sig: &PhraseSignature,
     d: Decision<'_>,
@@ -390,7 +455,7 @@ pub const MATERIALIZE_KIND: &str = "materialize_typed";
 ///
 /// 返回 job id；代理不能盖人（`decide_on` 的规则）时什么都没写，返回 `None`。
 pub async fn decide_with_delivery(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     sig: &PhraseSignature,
     d: Decision<'_>,
@@ -401,7 +466,7 @@ pub async fn decide_with_delivery(
 /// 预算单独成参只为了测「排队失败要连判定一起回滚」：0 会被 `enqueue` 拒掉，
 /// 那正是一次发生在判定写入之后的真实失败。生产入口固定给 3。
 async fn decide_with_delivery_budget(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     sig: &PhraseSignature,
     d: Decision<'_>,
@@ -425,33 +490,46 @@ async fn decide_with_delivery_budget(
 
 /// Write on the caller's transaction connection, so related durable work shares its commit.
 pub async fn decide_on(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut sqlx::MySqlConnection,
     kb_id: Uuid,
     sig: &PhraseSignature,
     d: Decision<'_>,
 ) -> AppResult<bool> {
     let phrase = validate_decision(sig, &d)?;
-    let res = sqlx::query(
+    let examples = crate::json_array(&sig.examples);
+    // PG 的 `ON CONFLICT … DO UPDATE … WHERE NOT (旧行是人判 AND 这次不是人判)`
+    // 在 OB 没有对应写法：把那条守卫摊进每一列的 IF 里。人判的行被代理/本体撞上时
+    // 每列都取旧值，整行原样不动
+    let guard = "NOT (phrase_bindings.decided_by = 'person' AND VALUES(decided_by) <> 'person')";
+    let cols = [
+        "relation_type_id",
+        "direction",
+        "status",
+        "votes",
+        "statement_count",
+        "examples",
+        "decided_by",
+        "basis",
+        "marks",
+        "marks_asked_at",
+    ];
+    let mut sets: Vec<String> = cols
+        .iter()
+        .map(|c| format!("{c} = IF({guard}, VALUES({c}), {c})"))
+        .collect();
+    // 判定时刻必须带微秒：`stale` 拿它跟属性定义的 updated_at（DATETIME(6)）比，
+    // now(6) 只到秒，同一秒里新建的属性会立刻把刚做的负向判定判成过期
+    sets.push(format!("decided_at = IF({guard}, now(6), decided_at)"));
+    sqlx::query(&format!(
         "INSERT INTO phrase_bindings
              (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,
               relation_type_id, direction, status, votes, statement_count, examples,
               decided_at, decided_by, basis, marks, marks_asked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), $13, $14, $15,
-                 CASE WHEN $16 THEN now() END)
-         ON CONFLICT (kb_id, phrase, subject_type_id, object_type_id, object_is_value) DO UPDATE
-            SET relation_type_id = EXCLUDED.relation_type_id,
-                direction = EXCLUDED.direction,
-                status = EXCLUDED.status,
-                votes = EXCLUDED.votes,
-                statement_count = EXCLUDED.statement_count,
-                examples = EXCLUDED.examples,
-                decided_at = now(),
-                decided_by = EXCLUDED.decided_by,
-                basis = EXCLUDED.basis,
-                marks = EXCLUDED.marks,
-                marks_asked_at = EXCLUDED.marks_asked_at
-          WHERE NOT (phrase_bindings.decided_by = 'person' AND EXCLUDED.decided_by <> 'person')",
-    )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now(6), ?, ?, ?,
+                 CASE WHEN ? THEN now(6) END)
+         ON DUPLICATE KEY UPDATE {}",
+        sets.join(", ")
+    ))
     .bind(Uuid::now_v7())
     .bind(kb_id)
     .bind(&phrase)
@@ -467,14 +545,37 @@ pub async fn decide_on(
     .bind(d.status)
     .bind(d.votes)
     .bind(i32::try_from(sig.count).unwrap_or(i32::MAX))
-    .bind(&sig.examples)
+    .bind(&examples)
     .bind(d.decided_by)
     .bind(d.basis)
     .bind(d.marks)
     .bind(d.marks_asked)
     .execute(&mut *connection)
     .await?;
-    let changed = res.rows_affected() > 0;
+    // 这条 upsert 写没写进去，不能看 rows_affected：sqlx 的 MySQL 驱动握手时一定带上
+    // CLIENT_FOUND_ROWS，一行被 ON DUPLICATE KEY UPDATE 命中、每个 IF 又都把旧值原样
+    // 留下（代理撞上人的判定），它照样报「影响了一行」。读回这一行的判定者才说得清：
+    // 写进去的必然是这次判的人（守卫挡住时留下的是 'person'，与这次不同）。
+    // 行此刻被这条语句锁着，调用方拿的是事务，读回看到的就是它自己写的
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT decided_by FROM phrase_bindings
+          WHERE kb_id = ? AND phrase = ?
+            AND (subject_type_id <=> ?)
+            AND (object_type_id <=> ?)
+            AND object_is_value = ?",
+    )
+    .bind(kb_id)
+    .bind(&phrase)
+    .bind(sig.subject_type_id)
+    .bind(if sig.object_is_value {
+        None
+    } else {
+        sig.object_type_id
+    })
+    .bind(sig.object_is_value)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let changed = stored.as_deref() == Some(d.decided_by);
     if changed {
         crate::ontology_regressions::record_for_signature(connection, kb_id, sig).await?;
     }
@@ -488,7 +589,7 @@ pub async fn decide_on(
 /// 只写问的时候那条绑定：还是代理绑的、属性与方向没变、还没有值。途中人判过或重判过的，
 /// 这一问的答案不算数，返回 false
 pub async fn record_marks(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     asked: &Binding,
     value: Option<&str>,
@@ -500,22 +601,15 @@ pub async fn record_marks(
     }
     let res = sqlx::query(
         "UPDATE phrase_bindings
-            SET marks = $8, marks_asked_at = now()
-          WHERE kb_id = $1 AND phrase = $2
-            AND subject_type_id IS NOT DISTINCT FROM $3
-            AND object_type_id IS NOT DISTINCT FROM $4
-            AND object_is_value = $5
+            SET marks = ?, marks_asked_at = now(6)
+          WHERE kb_id = ? AND phrase = ?
+            AND (subject_type_id <=> ?)
+            AND (object_type_id <=> ?)
+            AND object_is_value = ?
             AND status = 'bound' AND decided_by = 'agent' AND marks IS NULL
-            AND relation_type_id = $6 AND direction = $7",
+            AND relation_type_id = ? AND direction = ?",
     )
-    .bind(kb_id)
-    .bind(&asked.phrase)
-    .bind(asked.subject_type_id)
-    .bind(asked.object_type_id)
-    .bind(asked.object_is_value)
-    .bind(asked.relation_type_id)
-    .bind(asked.direction.as_deref())
-    .bind(value)
+    .bind(value).bind(kb_id).bind(&asked.phrase).bind(asked.subject_type_id).bind(asked.object_type_id).bind(asked.object_is_value).bind(asked.relation_type_id).bind(asked.direction.as_deref())
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)

@@ -5,22 +5,22 @@
 //! 二十八个是列名。「只检索、不学习」记在来源的 config 上，而这条过滤放在库里
 //! 而不是各个入口——全库重建、按来源重抽、以后任何新入口都走这一个查询。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn base(pool: &PgPool) -> anyhow::Result<Uuid> {
+async fn base(pool: &MySqlPool) -> anyhow::Result<Uuid> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'skip-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'skip-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'skip-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'skip-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'skip-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'skip-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -29,11 +29,11 @@ async fn base(pool: &PgPool) -> anyhow::Result<Uuid> {
     Ok(kb)
 }
 
-async fn ready_document(pool: &PgPool, kb: Uuid, source: Uuid, name: &str) -> anyhow::Result<Uuid> {
+async fn ready_document(pool: &MySqlPool, kb: Uuid, source: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, $4, $5, 'ready')",
+         VALUES (?, ?, ?, ?, ?, 'ready')",
     )
     .bind(id)
     .bind(kb)
@@ -51,7 +51,7 @@ async fn a_source_that_does_not_extract_keeps_its_documents_out_of_the_queue() -
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let kb = base(&pool).await?;
 
     let run = async {
@@ -98,7 +98,7 @@ async fn a_source_that_does_not_extract_keeps_its_documents_out_of_the_queue() -
     .await;
 
     // 只删知识库，不删 org——用户是软删除的，测试也不该造一个产品里不存在的动作
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

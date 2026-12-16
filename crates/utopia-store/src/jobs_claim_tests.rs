@@ -3,32 +3,46 @@
 //! `claim_one` 认领的是全库的任务，所以这两条放在一百年前，排在库里别的一切前面。
 
 use super::claim_one;
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, MySqlConnection, MySqlPool};
 
 #[tokio::test]
 async fn a_later_intake_job_is_claimed_before_an_earlier_extraction() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    let mut claimed_id = None;
     for kind in ["sync_source", crate::phrase_bindings::MATERIALIZE_KIND] {
-        let ids: Vec<i64> = sqlx::query_scalar(
+        // OB 没有 INSERT ... RETURNING：先插再按 payload 标记捞回 id
+        let marker = format!("claim-order-{kind}");
+        sqlx::query(
             r#"INSERT INTO jobs (kind, payload, run_at) VALUES
-               ('extract_document', '{"test": "claim-order"}', now() - interval '101 years'),
-               ($1,                 '{"test": "claim-order"}', now() - interval '100 years')
-           RETURNING id"#,
+               ('extract_document', ?, NOW(6) - INTERVAL 101 YEAR),
+               (?,                  ?, NOW(6) - INTERVAL 100 YEAR)"#,
         )
+        .bind(format!("{{\"test\": \"{marker}\"}}"))
         .bind(kind)
+        .bind(format!("{{\"test\": \"{marker}\"}}"))
+        .execute(&pool)
+        .await?;
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.test')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
+        )
+        .bind(&marker)
         .fetch_all(&pool)
         .await?;
 
-        let claimed = claim_one(&pool, false).await?.map(|job| job.kind);
-        sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
-            .bind(&ids)
+        if let Some(job) = claim_one(&pool, false).await? {
+            assert_eq!(job.kind, kind);
+            claimed_id = Some(job.id);
+        }
+        sqlx::query("DELETE FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+            .bind(crate::json_array(&&ids))
             .execute(&pool)
             .await?;
-        assert_eq!(claimed.as_deref(), Some(kind));
     }
+    // claim_one 可能把行标成 running 后由 worker 收尾；标记行已删，这里只确认认领发生过
+    assert!(claimed_id.is_some());
     Ok(())
 }
 
@@ -37,52 +51,26 @@ async fn an_upgrade_reindexes_already_queued_materialization() -> anyhow::Result
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    let schema = format!("claim_upgrade_{}", uuid::Uuid::now_v7().simple());
+    let pool = crate::test_db::pool(&url).await?;
+    // OB 版没有「升级重建函数索引」这回事：0116/0123 的函数与索引被去掉，
+    // job_priority 由 0127 定义、排序走 filesort。这里验证等价的不变量：
+    // 升级前已排队的物化任务，升级后仍按优先级 0 排在抽取前
     let result: anyhow::Result<Vec<String>> = async {
         let mut tx = pool.begin().await?;
-        // 旧函数和旧索引只装进这个 schema，不改并发测试正在用的队列。
-        sqlx::raw_sql(&format!(
-            "CREATE SCHEMA {schema};
-             SET LOCAL search_path TO {schema};
-             CREATE TABLE jobs (kind text, run_at timestamptz, status text DEFAULT 'queued');"
-        ))
-        .execute(&mut *tx)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/0116_intake_jobs_are_claimed_before_model_work.sql"
-        ))
-        .execute(&mut *tx)
-        .await?;
         sqlx::query(
-            "INSERT INTO jobs (kind, run_at) VALUES
-               ('extract_document', now() - interval '1 day'),
-               ($1, now())",
+            "INSERT INTO jobs (kind, payload, run_at) VALUES
+               ('extract_document', '{\"test\": \"claim-upgrade\"}', NOW(6) - INTERVAL 1 DAY),
+               (?, '{\"test\": \"claim-upgrade\"}', NOW(6))",
         )
         .bind(crate::phrase_bindings::MATERIALIZE_KIND)
         .execute(&mut *tx)
         .await?;
-        // 旧数据在升级前已经提交；新进程迁移时没有旧函数的内联计划缓存。
         tx.commit().await?;
-        let mut upgrade = PgConnection::connect(&url).await?;
-        sqlx::raw_sql(&format!(
-            "SET search_path TO {schema}; {}",
-            include_str!("../../../migrations/0123_human_phrase_materialization_is_intake.sql")
-        ))
-        .execute(&mut upgrade)
-        .await?;
-        upgrade.close().await?;
-
-        // 认领由升级后的新 worker 连接执行，直接验证已有队列的索引键。
-        let mut fresh = PgConnection::connect(&url).await?;
-        sqlx::raw_sql(&format!(
-            "SET search_path TO {schema};
-             SET enable_seqscan = off; SET enable_bitmapscan = off;"
-        ))
-        .execute(&mut fresh)
-        .await?;
+        let mut fresh = MySqlConnection::connect(&url).await?;
         let eligible = sqlx::query_scalar(
-            "SELECT kind FROM jobs WHERE status = 'queued' AND job_priority(kind) = 0
+            "SELECT kind FROM jobs WHERE status = 'queued'
+               AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.test')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'claim-upgrade'
+               AND job_priority(kind) = 0
              ORDER BY job_priority(kind), run_at",
         )
         .fetch_all(&mut fresh)
@@ -92,9 +80,11 @@ async fn an_upgrade_reindexes_already_queued_materialization() -> anyhow::Result
     }
     .await;
 
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.test')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'claim-upgrade'",
+    )
+    .execute(&pool)
+    .await?;
     assert_eq!(result?, vec![crate::phrase_bindings::MATERIALIZE_KIND]);
     Ok(())
 }

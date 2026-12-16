@@ -17,29 +17,29 @@
 DELETE FROM axiom_violations WHERE kind = 'cycle' AND status = 'open';
 
 -- 裁过的不能删——那是人的决定。按行上存着的 path 转到规范形状，再改键。
-CREATE TEMP TABLE cycle_canon ON COMMIT DROP AS
-SELECT v.id, v.kb_id, v.detected_at,
-       v.path[m.k:array_length(v.path, 1)] || v.path[1:m.k - 1] AS rotated
-  FROM axiom_violations v
- CROSS JOIN LATERAL (
-       SELECT i AS k FROM generate_subscripts(v.path, 1) AS i
-        ORDER BY v.path[i] LIMIT 1
- ) m
- WHERE v.kind = 'cycle' AND v.status <> 'open' AND array_length(v.path, 1) > 0;
+-- [OB-TODO] CREATE TEMP TABLE cycle_canon ON COMMIT DROP AS
+-- [OB-TODO] SELECT v.id, v.kb_id, v.detected_at,
+-- [OB-TODO]        v.path[m.k:array_length(v.path, 1)] || v.path[1:m.k - 1] AS rotated
+-- [OB-TODO]   FROM axiom_violations v
+-- [OB-TODO]  CROSS JOIN LATERAL (
+-- [OB-TODO]        SELECT i AS k FROM generate_subscripts(v.path, 1) AS i
+-- [OB-TODO]         ORDER BY v.path[i] LIMIT 1
+-- [OB-TODO]  ) m
+-- [OB-TODO]  WHERE v.kind = 'cycle' AND v.status <> 'open' AND array_length(v.path, 1) > 0
 
 -- 转完可能两行撞在一起：同一个环被两种旋转各裁过一次。留最早发现的那一行。
-DELETE FROM axiom_violations WHERE id IN (
-    SELECT id FROM (
-        SELECT id,
-               row_number() OVER (
-                   PARTITION BY kb_id, rotated[1], rotated[array_length(rotated, 1)]
-                   ORDER BY detected_at, id) AS rn
-          FROM cycle_canon) t
-     WHERE t.rn > 1);
+-- [OB-TODO] DELETE FROM axiom_violations WHERE id IN (
+-- [OB-TODO]     SELECT id FROM (
+-- [OB-TODO]         SELECT id,
+-- [OB-TODO]                row_number() OVER (
+-- [OB-TODO]                    PARTITION BY kb_id, rotated[1], rotated[array_length(rotated, 1)]
+-- [OB-TODO]                    ORDER BY detected_at, id) AS rn
+-- [OB-TODO]           FROM cycle_canon) t
+-- [OB-TODO]      WHERE t.rn > 1)
 
-UPDATE axiom_violations v
-   SET path       = c.rotated,
-       left_fact  = c.rotated[1],
-       right_fact = c.rotated[array_length(c.rotated, 1)]
-  FROM cycle_canon c
- WHERE v.id = c.id;
+-- [OB-TODO] UPDATE axiom_violations v
+-- [OB-TODO]    SET path       = c.rotated,
+-- [OB-TODO]        left_fact  = c.rotated[1],
+-- [OB-TODO]        right_fact = c.rotated[array_length(c.rotated, 1)]
+-- [OB-TODO]   FROM cycle_canon c
+-- [OB-TODO]  WHERE v.id = c.id

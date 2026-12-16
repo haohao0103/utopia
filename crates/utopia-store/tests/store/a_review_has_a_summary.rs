@@ -11,7 +11,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Seed {
@@ -23,7 +23,7 @@ struct Seed {
     review_at: DateTime<Utc>,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Seed> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, rel) = (Uuid::now_v7(), Uuid::now_v7());
     let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -31,38 +31,36 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     let (ada, bo) = (Uuid::now_v7(), Uuid::now_v7());
     let now = Utc::now();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'review-summary-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'review-summary-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'review-summary-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'review-summary-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'review-summary-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'review-summary-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, $3, $3)")
-        .bind(rel)
-        .bind(kb)
-        .bind(format!("knows_{}", Uuid::now_v7().simple()))
+    sqlx::query("INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
+        .bind(rel).bind(kb).bind((format!("knows_{}", Uuid::now_v7().simple())).clone()).bind((format!("knows_{}", Uuid::now_v7().simple())).clone())
         .execute(pool)
         .await?;
     for (id, name) in [(a, "Ada"), (b, "Bo"), (c, "Cy")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -75,7 +73,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     for (id, s, o, conf) in [(f1, a, b, 0.9f32), (f2, a, c, 0.5), (f3, b, c, 0.9)] {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -89,7 +87,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     let conflict_at = now - Duration::days(3);
     sqlx::query(
         "INSERT INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason, created_at)
-         VALUES ($1, $2, $3, $4, 'simultaneous', $5)",
+         VALUES (?, ?, ?, ?, 'simultaneous', ?)",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -101,7 +99,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     let review_at = now - Duration::days(5);
     sqlx::query(
         "INSERT INTO resolution_reviews (id, kb_id, left_id, right_id, score, created_at)
-         VALUES ($1, $2, $3, $4, 0.8, $5)",
+         VALUES (?, ?, ?, ?, 0.8, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -123,8 +121,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     ];
     for (actor, label, action, days_ago) in events {
         sqlx::query(
-            "INSERT INTO audit_events (id, kb_id, actor_id, actor_label, action, target_kind, created_at)
-             VALUES ($1, $2, $3, $4, $5, 'test', $6)",
+            "INSERT INTO audit_events (id, kb_id, actor_id, actor_label, action, target_kind, created_at, detail)
+             VALUES (?, ?, ?, ?, ?, 'test', ?, CAST('{}' AS JSON))",
         )
         .bind(Uuid::now_v7())
         .bind(kb)
@@ -145,14 +143,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     })
 }
 
-async fn teardown(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
+async fn teardown(pool: &MySqlPool, s: &Seed) -> anyhow::Result<()> {
     // 台账只增不删（触发器挡着 DELETE），这几行留在库里，挂着一个已经不存在
     // 的 kb_id，谁也读不到；组织不级联到库，两个都要删
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(s.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(s.org)
         .execute(pool)
         .await?;
@@ -164,7 +162,7 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let s = seed(&pool).await?;
     let other = seed(&pool).await?;
     let run = async {
@@ -175,9 +173,9 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                     confidence, invalidated_at)
-                 SELECT $1, kb_id, subject_id, predicate_id, object_id, $2,
-                        CASE WHEN $3 THEN now() END
-                   FROM facts WHERE id = $4",
+                 SELECT ?, kb_id, subject_id, predicate_id, object_id, ?,
+                        CASE WHEN ? THEN now(6) END
+                   FROM facts WHERE id = ?",
             )
             .bind(id)
             .bind(confidence)
@@ -195,7 +193,7 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
         ] {
             sqlx::query(
                 "INSERT INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason, status)
-                 VALUES ($1, $2, $3, $4, 'simultaneous', $5)",
+                 VALUES (?, ?, ?, ?, 'simultaneous', ?)",
             )
             .bind(Uuid::now_v7())
             .bind(s.kb)
@@ -207,7 +205,7 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
         }
         let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'old.txt', $3)",
+            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, 'old.txt', ?)",
         )
         .bind(doc)
         .bind(s.kb)
@@ -216,7 +214,7 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
         .await?;
         sqlx::query(
             "INSERT INTO chunks (id, kb_id, document_id, seq, text, superseded_at)
-             VALUES ($1, $2, $3, 0, 'old evidence', now())",
+             VALUES (?, ?, ?, 0, 'old evidence', now(6))",
         )
         .bind(chunk)
         .bind(s.kb)
@@ -224,7 +222,7 @@ async fn shared_conflict_endpoints_do_not_multiply_health_counts() -> anyhow::Re
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES ($1, $2, $3)",
+            "INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES (?, ?, ?)",
         )
         .bind(f1)
         .bind(chunk)
@@ -259,7 +257,7 @@ async fn the_summary_reads_the_three_ledgers_with_one_yardstick() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let s = seed(&pool).await?;
 
     let got = utopia_store::review_summary::summary(&pool, s.kb).await;

@@ -13,7 +13,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::jobs::{self, RequeueScope};
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ struct Fx {
     src2: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb1, kb2) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -33,39 +33,39 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
     );
     let (src1, doc1, src2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'requeue-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'requeue-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'requeue-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'requeue-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for kb in [kb1, kb2] {
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'requeue-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'requeue-test')",
         )
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'f')")
+    sqlx::query("INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, 'folder', 'f', CAST('{}' AS JSON))")
         .bind(src1)
         .bind(kb1)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'a.md', 'requeue', 'ready')",
+         VALUES (?, ?, ?, 'a.md', 'requeue', 'ready')",
     )
     .bind(doc1)
     .bind(kb1)
     .bind(src1)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'url', 'u')")
+    sqlx::query("INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, 'url', 'u', CAST('{}' AS JSON))")
         .bind(src2)
         .bind(kb2)
         .execute(pool)
@@ -80,28 +80,28 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
 }
 
 async fn job(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kind: &str,
     payload: serde_json::Value,
     status: &str,
     failed_ago: Duration,
 ) -> anyhow::Result<i64> {
-    let (id,): (i64,) = sqlx::query_as(
+    let res = sqlx::query(
         "INSERT INTO jobs (kind, payload, status, attempts, last_error, updated_at)
-         VALUES ($1, $2, $3, 3, 'out of credit', $4) RETURNING id",
+         VALUES (?, ?, ?, 3, 'out of credit', ?)",
     )
     .bind(kind)
     .bind(payload)
     .bind(status)
     .bind(Utc::now() - failed_ago)
-    .fetch_one(pool)
+    .execute(pool)
     .await?;
-    Ok(id)
+    Ok(res.last_insert_id() as i64)
 }
 
-async fn state(pool: &PgPool, id: i64) -> anyhow::Result<(String, i32)> {
+async fn state(pool: &MySqlPool, id: i64) -> anyhow::Result<(String, i32)> {
     Ok(
-        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = $1")
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -113,7 +113,7 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let mut ids: Vec<i64> = Vec::new();
 
@@ -243,11 +243,11 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
     .await;
 
     // 自拆：任务表不随组织级联，手动清
-    let _ = sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
-        .bind(&ids)
+    let _ = sqlx::query("DELETE FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+        .bind(utopia_store::json_array(&&ids))
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

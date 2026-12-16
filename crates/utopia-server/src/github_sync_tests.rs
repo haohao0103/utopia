@@ -74,7 +74,7 @@ async fn document(
 
 async fn versions(state: &crate::state::AppState, document_id: Uuid) -> anyhow::Result<i64> {
     Ok(
-        sqlx::query_scalar("SELECT count(*) FROM document_versions WHERE document_id=$1")
+        sqlx::query_scalar("SELECT count(*) FROM document_versions WHERE document_id=?")
             .bind(document_id)
             .fetch_one(&state.pool)
             .await?,
@@ -86,31 +86,31 @@ async fn incremental_github_sync_preserves_the_complete_discussion() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source_id) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'github-sync-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'github-sync-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'github-sync-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'github-sync-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'github-sync-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'github-sync-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'github_issues','fixture',$3)",
+        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'github_issues','fixture',?)",
     )
     .bind(source_id)
     .bind(kb)
@@ -280,11 +280,11 @@ async fn incremental_github_sync_preserves_the_complete_discussion() -> anyhow::
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

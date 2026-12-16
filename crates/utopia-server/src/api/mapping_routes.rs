@@ -289,7 +289,7 @@ pub async fn create(
         .await
         .map_err(AppError::Other)?;
     let (type_id,): (Uuid,) =
-        sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(&req.kind)
             .fetch_one(&state.pool)

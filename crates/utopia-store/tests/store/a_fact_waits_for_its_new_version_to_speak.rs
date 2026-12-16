@@ -4,7 +4,7 @@
 //! 回放不问这一句：分块哪天被读没有历史，重抽会把它挪走。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{documents, graph, review};
 use uuid::Uuid;
 
@@ -20,37 +20,36 @@ struct Seeded {
     said: Uuid,
 }
 
-async fn seed(pool: &PgPool, status: &str, graph_status: &str) -> anyhow::Result<Seeded> {
+async fn seed(pool: &MySqlPool, status: &str, graph_status: &str) -> anyhow::Result<Seeded> {
     let [org, ws, kb, class, ada, port, based_in, binding] =
         std::array::from_fn(|_| Uuid::now_v7());
     let [source, doc, old, fresh, said] = std::array::from_fn(|_| Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','fact-waits');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','fact-waits');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','fact-waits');
-         INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{class}','{kb}','thing','Thing');
-         INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at) VALUES
-              ('{ada}','{kb}','{class}','Ada','2025-01-01'),
-              ('{port}','{kb}','{class}','Port Ellen','2025-01-01');
-         INSERT INTO relation_types (id,kb_id,key,label,temporal)
-              VALUES ('{based_in}','{kb}','based_in','based in','state');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'fact-waits');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'fact-waits');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'fact-waits');
+         INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (UUID_TO_BIN('{class}'),UUID_TO_BIN('{kb}'),'thing','Thing');
+         INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at, attrs) VALUES
+              (UUID_TO_BIN('{ada}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{class}'),'Ada','2025-01-01', CAST('{{}}' AS JSON)),
+              (UUID_TO_BIN('{port}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{class}'),'Port Ellen','2025-01-01', CAST('{{}}' AS JSON));
+         INSERT INTO relation_types (id,kb_id,`key`,label,temporal)
+              VALUES (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{kb}'),'based_in','based in','state');
          INSERT INTO phrase_bindings
               (id,kb_id,phrase,subject_type_id,object_type_id,object_is_value,
-               relation_type_id,direction,status)
-              VALUES ('{binding}','{kb}','is based in','{class}','{class}',false,
-                      '{based_in}','forward','bound');
-         INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','statements','mirror');
+               relation_type_id,direction,status, examples)
+              VALUES (UUID_TO_BIN('{binding}'),UUID_TO_BIN('{kb}'),'is based in',UUID_TO_BIN('{class}'),UUID_TO_BIN('{class}'),false,UUID_TO_BIN('{based_in}'),'forward','bound', CAST('[]' AS JSON));
+         INSERT INTO sources(id,kb_id,kind,name, config) VALUES (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','mirror', CAST('{{}}' AS JSON));
          INSERT INTO documents(id,kb_id,filename,sha256,source_id,status,graph_status,created_at)
-              VALUES ('{doc}','{kb}','a.md','sha-a','{source}','{status}','{graph_status}','2025-01-01');
+              VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'a.md','sha-a',UUID_TO_BIN('{source}'),'{status}','{graph_status}','2025-01-01');
          INSERT INTO chunks(id,kb_id,document_id,seq,text,doc_version,created_at,superseded_at,extracted_at) VALUES
-              ('{old}','{kb}','{doc}',0,'v1','1','2025-01-01','{REPUSHED}','2025-01-02'),
-              ('{fresh}','{kb}','{doc}',1,'v2','2','{REPUSHED}',NULL,NULL);
+              (UUID_TO_BIN('{old}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'v1','1','2025-01-01','{REPUSHED}','2025-01-02'),
+              (UUID_TO_BIN('{fresh}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),1,'v2','2','{REPUSHED}',NULL,NULL);
          INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence,
                             valid_from,valid_from_precision,recorded_at)
-              VALUES ('{said}','{kb}','{ada}','{port}','open','is based in',0.9,'2020-01-01','day',
+              VALUES (UUID_TO_BIN('{said}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ada}'),UUID_TO_BIN('{port}'),'open','is based in',0.9,'2020-01-01','day',
                       '2025-01-02');
          INSERT INTO fact_evidence (fact_id,chunk_id,document_id,quote)
-              VALUES ('{said}','{old}','{doc}','q');"
+              VALUES (UUID_TO_BIN('{said}'),UUID_TO_BIN('{old}'),UUID_TO_BIN('{doc}'),'q');"
     ))
     .execute(pool)
     .await?;
@@ -64,12 +63,12 @@ async fn seed(pool: &PgPool, status: &str, graph_status: &str) -> anyhow::Result
     })
 }
 
-async fn is_stale(pool: &PgPool, seeded: &Seeded) -> anyhow::Result<bool> {
+async fn is_stale(pool: &MySqlPool, seeded: &Seeded) -> anyhow::Result<bool> {
     is_stale_as_of(pool, seeded, None).await
 }
 
 async fn is_stale_as_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     seeded: &Seeded,
     as_of: Option<DateTime<Utc>>,
 ) -> anyhow::Result<bool> {
@@ -81,21 +80,21 @@ async fn is_stale_as_of(
     Ok(fact.stale)
 }
 
-async fn is_listed_stale(pool: &PgPool, seeded: &Seeded) -> anyhow::Result<bool> {
+async fn is_listed_stale(pool: &MySqlPool, seeded: &Seeded) -> anyhow::Result<bool> {
     let listed = graph::stale_facts(pool, seeded.kb, 100, 0).await?;
     Ok(listed.iter().any(|item| item.id == seeded.said))
 }
 
-async fn is_counted_unconfirmed(pool: &PgPool, seeded: &Seeded) -> anyhow::Result<bool> {
+async fn is_counted_unconfirmed(pool: &MySqlPool, seeded: &Seeded) -> anyhow::Result<bool> {
     Ok(review::counts(pool, seeded.kb).await?.unconfirmed == 1)
 }
 
-async fn drop_seeded(pool: &PgPool, seeded: &Seeded) -> anyhow::Result<()> {
+async fn drop_seeded(pool: &MySqlPool, seeded: &Seeded) -> anyhow::Result<()> {
     let Seeded { kb, org, .. } = seeded;
     sqlx::raw_sql(&format!(
-        "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
-         DELETE FROM knowledge_bases WHERE id = '{kb}';
-         DELETE FROM organizations WHERE id = '{org}';"
+        "DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = '{kb}';
+         DELETE FROM knowledge_bases WHERE id = UUID_TO_BIN('{kb}');
+         DELETE FROM organizations WHERE id = UUID_TO_BIN('{org}');"
     ))
     .execute(pool)
     .await?;
@@ -107,7 +106,7 @@ async fn a_fact_is_not_stale_until_the_new_version_has_been_read() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let seeded = seed(&pool, "ready", "queued").await?;
     let run = async {
         assert!(
@@ -124,9 +123,8 @@ async fn a_fact_is_not_stale_until_the_new_version_has_been_read() -> anyhow::Re
         );
 
         let read_at: DateTime<Utc> = Utc::now();
-        sqlx::query("UPDATE chunks SET extracted_at = $2 WHERE id = $1")
-            .bind(seeded.fresh)
-            .bind(read_at)
+        sqlx::query("UPDATE chunks SET extracted_at = ? WHERE id = ?")
+            .bind(read_at).bind(seeded.fresh)
             .execute(&pool)
             .await?;
         assert!(
@@ -153,7 +151,7 @@ async fn a_fact_does_not_wait_for_a_version_nobody_will_read() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     for (status, graph_status) in [
         ("ready", "none"),
         ("ready", "skipped"),
@@ -184,7 +182,7 @@ async fn a_fact_waits_while_its_new_version_is_still_being_ingested() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let seeded = seed(&pool, "pending", "none").await?;
     let run = async {
         assert!(
@@ -208,10 +206,10 @@ async fn a_fact_whose_evidence_names_no_document_still_waits_for_the_new_version
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let seeded = seed(&pool, "ready", "queued").await?;
     let run = async {
-        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = $1")
+        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = ?")
             .bind(seeded.said)
             .execute(&pool)
             .await?;
@@ -237,10 +235,10 @@ async fn a_replay_to_june_15_shows_the_fact_stale_after_a_later_forced_re_extrac
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let seeded = seed(&pool, "ready", "done").await?;
     let run = async {
-        sqlx::query("UPDATE chunks SET extracted_at = '2025-06-02T00:00:00Z' WHERE id = $1")
+        sqlx::query("UPDATE chunks SET extracted_at = '2025-06-02T00:00:00Z' WHERE id = ?")
             .bind(seeded.fresh)
             .execute(&pool)
             .await?;

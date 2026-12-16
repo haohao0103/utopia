@@ -3,7 +3,7 @@
 use super::*;
 use crate::{materialize, phrase_bindings};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 
 struct Fx {
     org: Uuid,
@@ -20,26 +20,26 @@ struct Fx {
 
 /// 一个库：类 film / place，属性 country_of_origin / located_in / country；
 /// 「Loud Tour」是 british film；一条陈述 Loud Tour —located in→ Piedmont（place）
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let ids: Vec<Uuid> = (0..11).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, film, place, coo, li, country, loud, piedmont, stmt) = (
         ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9], ids[10],
     );
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','implication-test');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','implication-test');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','implication-test');
-         INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-             ('{film}','{kb}','film','Film','#000','circle'), ('{place}','{kb}','place','Place','#000','circle');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,temporal) VALUES
-             ('{coo}','{kb}','country_of_origin','country of origin','relation','state'),
-             ('{li}','{kb}','located_in','located in','relation','state'),
-             ('{country}','{kb}','country','country','relation','state');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'implication-test');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'implication-test');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'implication-test');
+         INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+             (UUID_TO_BIN('{film}'),UUID_TO_BIN('{kb}'),'film','Film','#000','circle'), (UUID_TO_BIN('{place}'),UUID_TO_BIN('{kb}'),'place','Place','#000','circle');
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal) VALUES
+             (UUID_TO_BIN('{coo}'),UUID_TO_BIN('{kb}'),'country_of_origin','country of origin','relation','state'),
+             (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),'located_in','located in','relation','state'),
+             (UUID_TO_BIN('{country}'),UUID_TO_BIN('{kb}'),'country','country','relation','state');
          INSERT INTO entities(id,kb_id,canonical_name,type_id,specific_type) VALUES
-             ('{loud}','{kb}','Loud Tour','{film}','British film'),
-             ('{piedmont}','{kb}','Piedmont','{place}','region');
+             (UUID_TO_BIN('{loud}'),UUID_TO_BIN('{kb}'),'Loud Tour',UUID_TO_BIN('{film}'),'British film'),
+             (UUID_TO_BIN('{piedmont}'),UUID_TO_BIN('{kb}'),'Piedmont',UUID_TO_BIN('{place}'),'region');
          INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES
-             ('{stmt}','{kb}','{loud}','{piedmont}','open','located in');"
+             (UUID_TO_BIN('{stmt}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{loud}'),UUID_TO_BIN('{piedmont}'),'open','located in');"
     ))
     .execute(pool)
     .await?;
@@ -57,12 +57,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &Fx) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+async fn cleanup(pool: &MySqlPool, f: &Fx) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(f.kb.to_string())
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -86,10 +86,10 @@ fn phrase_rule<'a>(f: &Fx, reading: Option<&'a str>, property: Uuid) -> Proposal
     }
 }
 
-async fn implied_rows(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<(Uuid, Uuid, Option<Uuid>)>> {
+async fn implied_rows(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<(Uuid, Uuid, Option<Uuid>)>> {
     Ok(sqlx::query_as(
         "SELECT subject_id, predicate_id, object_id FROM facts
-          WHERE kb_id=$1 AND layer='typed' AND implied AND invalidated_at IS NULL ORDER BY recorded_at",
+          WHERE kb_id=? AND layer='typed' AND implied AND invalidated_at IS NULL ORDER BY recorded_at",
     )
     .bind(kb)
     .fetch_all(pool)
@@ -101,8 +101,8 @@ async fn a_proposal_lands_once_and_a_person_decides_it_with_its_job() -> anyhow:
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let p = phrase_rule(&f, Some("country_of_place"), f.country);
@@ -115,7 +115,7 @@ async fn a_proposal_lands_once_and_a_person_decides_it_with_its_job() -> anyhow:
             .await?
             .expect("decided");
         let (kind, status): (String, String) =
-            sqlx::query_as("SELECT kind, status FROM jobs WHERE id=$1")
+            sqlx::query_as("SELECT kind, status FROM jobs WHERE id=?")
                 .bind(job)
                 .fetch_one(&pool)
                 .await?;
@@ -134,7 +134,7 @@ async fn a_proposal_lands_once_and_a_person_decides_it_with_its_job() -> anyhow:
         let job2 = decide_with_delivery(&pool, f.kb, plain, true, &json!({}))
             .await?
             .unwrap();
-        let kind2: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id=$1")
+        let kind2: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id=?")
             .bind(job2)
             .fetch_one(&pool)
             .await?;
@@ -152,8 +152,8 @@ async fn an_approved_rule_waits_for_its_reading_then_implies_a_fact_with_evidenc
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let id = propose(
@@ -197,7 +197,7 @@ async fn an_approved_rule_waits_for_its_reading_then_implies_a_fact_with_evidenc
         // 按库过滤：CI 上各测试并行共用一个库，别的库的来源行会被 fetch_one 先拿到
         let src: (Uuid, Option<Uuid>) = sqlx::query_as(
             "SELECT i.rule_id, i.statement_id FROM implied_fact_sources i
-               JOIN facts t ON t.id = i.fact_id WHERE t.kb_id = $1",
+               JOIN facts t ON t.id = i.fact_id WHERE t.kb_id = ?",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -219,8 +219,8 @@ async fn rejecting_the_rule_or_losing_the_statement_retires_the_implied_row() ->
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         // 不要读数的规则：located in 的陈述还蕴含 country_of_origin = 陈述的宾语（就当测试）
@@ -238,7 +238,7 @@ async fn rejecting_the_rule_or_losing_the_statement_retires_the_implied_row() ->
         // 再批回来，行回来；陈述作废，行再退
         decide_with_delivery(&pool, f.kb, id, true, &json!({})).await?;
         assert_eq!(materialize::materialize(&pool, f.kb).await?.implied, 1);
-        sqlx::query("UPDATE facts SET invalidated_at=now() WHERE id=$1")
+        sqlx::query("UPDATE facts SET invalidated_at=now(6) WHERE id=?")
             .bind(f.statement)
             .execute(&pool)
             .await?;
@@ -256,8 +256,8 @@ async fn a_kind_word_rule_implies_a_fact_for_every_thing_so_called() -> anyhow::
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let votes = json!({});

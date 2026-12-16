@@ -15,22 +15,19 @@
 --
 -- **老数据全归第 0 组**：默认值就是它，没有数据迁移要判断，既有规则的
 -- 语义一个字不变。
-ALTER TABLE attribute_rule_conditions
-    ADD COLUMN group_seq INT NOT NULL DEFAULT 0;
+ALTER TABLE attribute_rule_conditions ADD COLUMN group_seq INT NOT NULL DEFAULT 0;
 
 -- 同一条规则里，(组, 序) 才是一条条件的位置。原来的 (rule_id, seq) 唯一约束
 -- 会挡住两组各自从 0 编号
-ALTER TABLE attribute_rule_conditions
-    DROP CONSTRAINT attribute_rule_conditions_rule_id_seq_key;
-ALTER TABLE attribute_rule_conditions
-    ADD CONSTRAINT attribute_rule_conditions_rule_group_seq_key
+ALTER TABLE attribute_rule_conditions DROP INDEX attribute_rule_conditions_rule_id_seq_key;
+
+ALTER TABLE attribute_rule_conditions ADD CONSTRAINT attribute_rule_conditions_rule_group_seq_key
     UNIQUE (rule_id, group_seq, seq);
 
 -- `is not one of`：对一条**存在的**事实做值判断，所以照样有前提、有区间，
 -- 与别的条件同构。而「压根没有这个属性」不在这里——缺失没有前提事实可挂
 -- 区间，开放世界里「没记」也不等于「没有」（见 0029 末节）
-ALTER TABLE attribute_rule_conditions
-    DROP CONSTRAINT attribute_rule_conditions_op_check;
-ALTER TABLE attribute_rule_conditions
-    ADD CONSTRAINT attribute_rule_conditions_op_check
+ALTER TABLE attribute_rule_conditions DROP CHECK attribute_rule_conditions_op_check;
+
+ALTER TABLE attribute_rule_conditions ADD CONSTRAINT attribute_rule_conditions_op_check
     CHECK (op IN ('gt', 'gte', 'lt', 'lte', 'between', 'in', 'not_in', 'present'));

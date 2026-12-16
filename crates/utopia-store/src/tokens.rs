@@ -12,7 +12,7 @@
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::TokenView;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
@@ -67,7 +67,7 @@ fn hash(token: &str) -> String {
 
 /// 发一枚。**返回的明文是它唯一一次出现**——库里只存哈希，丢了只能重发。
 pub async fn issue(
-    pool: &PgPool,
+    pool: &MySqlPool,
     user_id: Uuid,
     name: &str,
     scope: &str,
@@ -95,12 +95,12 @@ pub async fn issue(
         Uuid::new_v4().simple()
     );
     let id = Uuid::now_v7();
-    let view: TokenView = sqlx::query_as(
+    // OB 没有 RETURNING：写完按主键回查，两步得在同一个事务里
+    let mut tx = pool.begin().await?;
+    sqlx::query(
         "INSERT INTO personal_tokens
              (id, user_id, name, token_hash, token_prefix, scope, kb_ids, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING id, name, token_prefix, scope, kb_ids, expires_at,
-                   last_used_at, revoked_at, created_at",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(user_id)
@@ -108,19 +108,28 @@ pub async fn issue(
     .bind(hash(&plain))
     .bind(&plain[..SHOWN])
     .bind(scope)
-    .bind(kb_ids)
+    .bind(kb_ids.map(crate::json_array))
     .bind(expires_at)
-    .fetch_one(pool)
+    .execute(&mut *tx)
     .await?;
+    let view: TokenView = sqlx::query_as(
+        "SELECT id, name, token_prefix, scope, kb_ids, expires_at,
+                last_used_at, revoked_at, created_at
+           FROM personal_tokens WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok((view, plain))
 }
 
 /// 我发过哪几把。撤销过的也列——**撤过这件事本身要看得见**。
-pub async fn list(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<TokenView>> {
+pub async fn list(pool: &MySqlPool, user_id: Uuid) -> AppResult<Vec<TokenView>> {
     Ok(sqlx::query_as(
         "SELECT id, name, token_prefix, scope, kb_ids, expires_at,
                 last_used_at, revoked_at, created_at
-           FROM personal_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+           FROM personal_tokens WHERE user_id = ? ORDER BY created_at DESC",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -129,13 +138,12 @@ pub async fn list(pool: &PgPool, user_id: Uuid) -> AppResult<Vec<TokenView>> {
 
 /// 撤一把。**打戳不删行**：删了行，「这把钥匙存在过」就查不到了，
 /// 而那正是事后追查要问的第一件事。
-pub async fn revoke(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> AppResult<()> {
+pub async fn revoke(pool: &MySqlPool, user_id: Uuid, token_id: Uuid) -> AppResult<()> {
     let res = sqlx::query(
-        "UPDATE personal_tokens SET revoked_at = now()
-          WHERE id = $2 AND user_id = $1 AND revoked_at IS NULL",
+        "UPDATE personal_tokens SET revoked_at = now(6)
+          WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
     )
-    .bind(user_id)
-    .bind(token_id)
+    .bind(token_id).bind(user_id)
     .execute(pool)
     .await?;
     if res.rows_affected() == 0 {
@@ -152,20 +160,32 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> AppResult<(
 ///
 /// 顺手写 `last_used_at`：撤销之前人要答得出「这把还在用吗」，
 /// 没有这个数没人敢撤。
-pub async fn authenticate(pool: &PgPool, plain: &str) -> AppResult<Authenticated> {
+pub async fn authenticate(pool: &MySqlPool, plain: &str) -> AppResult<Authenticated> {
     if !plain.starts_with(PREFIX) {
         return Err(AppError::Unauthorized);
     }
-    let row: Option<(Uuid, Uuid, String, Option<Vec<Uuid>>)> = sqlx::query_as(
-        "UPDATE personal_tokens SET last_used_at = now()
-          WHERE token_hash = $1
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里。回查的条件要和 UPDATE 的
+    // 条件一样，否则 UPDATE 命中 0 行之后回查会把一条已撤销/已过期的令牌当成有效
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE personal_tokens SET last_used_at = now(6)
+          WHERE token_hash = ?
             AND revoked_at IS NULL
-            AND (expires_at IS NULL OR expires_at > now())
-        RETURNING id, user_id, scope, kb_ids",
+            AND (expires_at IS NULL OR expires_at > now(6))",
     )
     .bind(hash(plain))
-    .fetch_optional(pool)
+    .execute(&mut *tx)
     .await?;
+    let row: Option<(Uuid, Uuid, String, Option<sqlx::types::Json<Vec<Uuid>>>)> = sqlx::query_as(
+        "SELECT id, user_id, scope, kb_ids FROM personal_tokens
+          WHERE token_hash = ?
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > now(6))",
+    )
+    .bind(hash(plain))
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
     let Some((token_id, user_id, scope, kb_ids)) = row else {
         return Err(AppError::Unauthorized);
     };
@@ -173,6 +193,6 @@ pub async fn authenticate(pool: &PgPool, plain: &str) -> AppResult<Authenticated
         user_id,
         token_id,
         scope,
-        kb_ids,
+        kb_ids: kb_ids.map(|j| j.0),
     })
 }

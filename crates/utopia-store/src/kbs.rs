@@ -1,11 +1,11 @@
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::{KnowledgeBase, Readiness};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
-pub async fn list(pool: &PgPool, workspace_id: Uuid) -> AppResult<Vec<KnowledgeBase>> {
+pub async fn list(pool: &MySqlPool, workspace_id: Uuid) -> AppResult<Vec<KnowledgeBase>> {
     let rows =
-        sqlx::query_as("SELECT * FROM knowledge_bases WHERE workspace_id = $1 ORDER BY created_at")
+        sqlx::query_as("SELECT * FROM knowledge_bases WHERE workspace_id = ? ORDER BY created_at")
             .bind(workspace_id)
             .fetch_all(pool)
             .await?;
@@ -14,30 +14,28 @@ pub async fn list(pool: &PgPool, workspace_id: Uuid) -> AppResult<Vec<KnowledgeB
 
 /// 用户可见的 KB：系统管理员全见；其余 = open 库 + 自己在矩阵里的 restricted 库。
 pub async fn list_visible(
-    pool: &PgPool,
+    pool: &MySqlPool,
     workspace_id: Uuid,
     user_id: Uuid,
     is_admin: bool,
 ) -> AppResult<Vec<KnowledgeBase>> {
     let rows = sqlx::query_as(
         "SELECT * FROM knowledge_bases k
-         WHERE k.workspace_id = $1
-           AND ($3
+         WHERE k.workspace_id = ?
+           AND (?
                 OR k.visibility = 'open'
                 OR EXISTS (SELECT 1 FROM kb_members m
-                           WHERE m.kb_id = k.id AND m.user_id = $2))
+                           WHERE m.kb_id = k.id AND m.user_id = ?))
          ORDER BY k.created_at",
     )
-    .bind(workspace_id)
-    .bind(user_id)
-    .bind(is_admin)
+    .bind(workspace_id).bind(is_admin).bind(user_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
 pub async fn create(
-    pool: &PgPool,
+    pool: &MySqlPool,
     workspace_id: Uuid,
     name: &str,
     kind: &str,
@@ -47,26 +45,34 @@ pub async fn create(
     //
     // ontology_lang 取部署默认值：中文部署不该每建一个库就手动选一次。
     // 之后按库可改——同一个部署里完全可能一个库读中文合同、另一个读英文论文
-    let kb = sqlx::query_as(
+    let kb_id = Uuid::now_v7();
+    // OB 没有 RETURNING：id 是客户端生成的，写完按主键回查。
+    // workspace_id 在这条语句里出现两次，绑两次
+    sqlx::query(
         "INSERT INTO knowledge_bases
-             (id, workspace_id, name, kind, description, is_default, ontology_lang)
-         VALUES ($1, $2, $3, $4, $5,
-                 NOT EXISTS (SELECT 1 FROM knowledge_bases WHERE workspace_id = $2),
-                 COALESCE((SELECT default_ontology_lang FROM deployment_settings LIMIT 1), 'en'))
-         RETURNING *",
+             (id, workspace_id, name, kind, description, is_default, ontology_lang, data_questions)
+         VALUES (?, ?, ?, ?, ?,
+                 NOT EXISTS (SELECT 1 FROM knowledge_bases WHERE workspace_id = ?),
+                 COALESCE((SELECT default_ontology_lang FROM deployment_settings LIMIT 1), 'en'),
+                 '[]')",
     )
-    .bind(Uuid::now_v7())
+    .bind(kb_id)
     .bind(workspace_id)
     .bind(name)
     .bind(kind)
     .bind(description)
-    .fetch_one(pool)
+    .bind(workspace_id)
+    .execute(pool)
     .await?;
+    let kb = sqlx::query_as("SELECT * FROM knowledge_bases WHERE id = ?")
+        .bind(kb_id)
+        .fetch_one(pool)
+        .await?;
     Ok(kb)
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<KnowledgeBase> {
-    sqlx::query_as("SELECT * FROM knowledge_bases WHERE id = $1")
+pub async fn get(pool: &MySqlPool, id: Uuid) -> AppResult<KnowledgeBase> {
+    sqlx::query_as("SELECT * FROM knowledge_bases WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -78,19 +84,17 @@ pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<KnowledgeBase> {
 /// **不碰 `data_conventions`。** 那是人写的；探索每跑一次都重写描述，两样混在
 /// 一个字段里，下一次探索就把人的答案盖了。所以是两列、两条写入路径。
 pub async fn set_data_description(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     description: &str,
     questions: &[String],
 ) -> AppResult<()> {
     sqlx::query(
         "UPDATE knowledge_bases
-            SET data_description = $2, data_questions = $3, updated_at = now()
-          WHERE id = $1",
+            SET data_description = ?, data_questions = ?, updated_at = now(6)
+          WHERE id = ?",
     )
-    .bind(id)
-    .bind(description)
-    .bind(serde_json::json!(questions))
+    .bind(description).bind(serde_json::json!(questions)).bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -98,7 +102,7 @@ pub async fn set_data_description(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     name: Option<&str>,
     description: Option<&str>,
@@ -135,26 +139,27 @@ pub async fn update(
             }
         }
     }
-    sqlx::query_as(
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里。governance 出现两次，绑两次
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
         "UPDATE knowledge_bases
-         SET name = COALESCE($2, name),
-             description = COALESCE($3, description),
-             visibility = COALESCE($4, visibility),
-             auto_extend_ontology = COALESCE($5, auto_extend_ontology),
-             ontology_lang = COALESCE($6, ontology_lang),
-             materialize_inferences = COALESCE($7, materialize_inferences),
-             inference_interval_minutes = COALESCE($8, inference_interval_minutes),
-             auto_type_resolution = COALESCE($9, auto_type_resolution),
-             governance = COALESCE($10, governance),
+         SET name = COALESCE(?, name),
+             description = COALESCE(?, description),
+             visibility = COALESCE(?, visibility),
+             auto_extend_ontology = COALESCE(?, auto_extend_ontology),
+             ontology_lang = COALESCE(?, ontology_lang),
+             materialize_inferences = COALESCE(?, materialize_inferences),
+             inference_interval_minutes = COALESCE(?, inference_interval_minutes),
+             auto_type_resolution = COALESCE(?, auto_type_resolution),
+             governance = COALESCE(?, governance),
              -- 从关到开的那一刻记下来：保险丝只数它之后的撤回。SET 右边读的是旧值
-             governance_since = CASE WHEN $10 IS TRUE AND NOT governance THEN now()
+             governance_since = CASE WHEN ? IS TRUE AND NOT governance THEN now(6)
                                      ELSE governance_since END,
              -- 人写的约定；清空要送空串，送 null 等于不改（与 description 同一约定）
-             data_conventions = COALESCE($11, data_conventions),
-             updated_at = now()
-         WHERE id = $1 RETURNING *",
+             data_conventions = COALESCE(?, data_conventions),
+             updated_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
     .bind(name)
     .bind(description)
     .bind(visibility)
@@ -164,41 +169,51 @@ pub async fn update(
     .bind(inference_interval_minutes)
     .bind(auto_type_resolution)
     .bind(governance)
+    .bind(governance)
     .bind(data_conventions)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(AppError::NotFound)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    let kb = sqlx::query_as("SELECT * FROM knowledge_bases WHERE id = ?")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(kb)
 }
 
-pub async fn readiness(pool: &PgPool, kb_id: Uuid) -> AppResult<Readiness> {
+pub async fn readiness(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Readiness> {
     // 一次查询拿全，四个页面各发一次请求也只是一次点查
     let r: Readiness = sqlx::query_as(
         "SELECT
            EXISTS (
              SELECT 1 FROM llm_settings s
              JOIN knowledge_bases k ON k.workspace_id = s.workspace_id
-             WHERE k.id = $1 AND coalesce(s.chat_model, '') <> ''
+             WHERE k.id = ? AND coalesce(s.chat_model, '') <> ''
            ) AS has_chat_model,
            (SELECT count(*) FROM documents
-             WHERE kb_id = $1 AND deleted_at IS NULL) AS documents,
+             WHERE kb_id = ? AND deleted_at IS NULL) AS documents,
            -- 两条轴各有各的进行时：内容还没进库（status），或图还没抽完（graph_status）
            (SELECT count(*) FROM documents
-             WHERE kb_id = $1 AND deleted_at IS NULL
+             WHERE kb_id = ? AND deleted_at IS NULL
                AND (status IN ('pending', 'parsing', 'indexing', 'embedding')
                     OR graph_status IN ('queued', 'extracting'))) AS processing,
            (SELECT count(*) FROM documents
-             WHERE kb_id = $1 AND deleted_at IS NULL
+             WHERE kb_id = ? AND deleted_at IS NULL
                AND (status = 'failed' OR graph_status = 'failed')) AS failed,
            (SELECT count(*) FROM entities
-             WHERE kb_id = $1 AND merged_into IS NULL) AS entities",
+             WHERE kb_id = ? AND merged_into IS NULL) AS entities",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone()).bind((kb_id).clone()).bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_one(pool)
     .await?;
     Ok(r)
 }
 
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn delete(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
     let current = get(pool, id).await?;
     if current.is_default {
         return Err(AppError::invalid(
@@ -206,7 +221,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
             "The default knowledge base cannot be deleted.",
         ));
     }
-    let res = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let res = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;

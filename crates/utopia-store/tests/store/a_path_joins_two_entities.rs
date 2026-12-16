@@ -1,7 +1,7 @@
 //! `paths_between`（#558）：两点之间的链，短的在前，每条边都要在 `at` 成立，
 //! 枢纽不穿越，记录轴照走。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::paths::{paths_between, Limits, Path};
 use uuid::Uuid;
@@ -29,7 +29,7 @@ struct Fixture {
     direct: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (organization, person) = (Uuid::now_v7(), Uuid::now_v7());
     let (acme, beta, gamma) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -41,17 +41,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'path-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'path-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'path-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'path-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'path-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'path-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -61,7 +61,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (organization, "organization", "Organization"),
         (person, "person", "Person"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -76,11 +76,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (advises, "advises"),
     ] {
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal) VALUES ($1, $2, $3, $3, 'state')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal) VALUES (?, ?, ?, ?, 'state')",
         )
-        .bind(id)
-        .bind(kb)
-        .bind(key)
+        .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
         .execute(pool)
         .await?;
     }
@@ -93,7 +91,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (dan, person, "Dan"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -161,12 +159,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn teardown(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -183,7 +181,7 @@ async fn paths_come_shortest_first_and_stop_at_max_hops() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let all = paths_between(&pool, f.kb, f.acme, f.beta, None, None, Limits::default()).await?;
@@ -231,7 +229,7 @@ async fn a_path_holds_only_when_every_edge_holds() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let mid_2021 = Some(t("2021-06-15T00:00:00Z"));
@@ -273,7 +271,7 @@ async fn a_hub_is_not_walked_through() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let tight = Limits {
@@ -286,7 +284,7 @@ async fn a_hub_is_not_walked_through() -> anyhow::Result<()> {
         for _ in 0..3 {
             let other = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'Other')",
+                "INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'Other')",
             )
             .bind(other)
             .bind(f.kb)
@@ -325,14 +323,12 @@ async fn a_path_reads_the_base_as_it_was() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let two_days_ago = chrono::Utc::now() - chrono::Duration::days(2);
-        sqlx::query("UPDATE facts SET recorded_at = $3 WHERE kb_id = $1 AND id <> $2")
-            .bind(f.kb)
-            .bind(f.direct)
-            .bind(two_days_ago)
+        sqlx::query("UPDATE facts SET recorded_at = ? WHERE kb_id = ? AND id <> ?")
+            .bind(two_days_ago).bind(f.kb).bind(f.direct)
             .execute(&pool)
             .await?;
         let yesterday = Some(chrono::Utc::now() - chrono::Duration::days(1));
@@ -363,13 +359,13 @@ async fn opposite_directions_remain_distinct_at_every_hop_count() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let result = async {
         let nodes = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
         for node in nodes {
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,created_at) VALUES ($1,$2,$1::text,'2020-01-01')")
-                .bind(node).bind(f.kb).execute(&pool).await?;
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,created_at) VALUES (?,?,?,'2020-01-01')")
+                .bind((node).clone()).bind(f.kb).bind(node.to_string()).execute(&pool).await?;
         }
         let mut facts = Vec::new();
         for (s, o, year, confidence) in [
@@ -382,10 +378,17 @@ async fn opposite_directions_remain_distinct_at_every_hop_count() -> anyhow::Res
             facts.push(utopia_store::graph::insert_fact(&pool, f.kb, s, Some(f.partner), o,
                 Validity::starting(Some(t(year)), Some("day")), confidence).await?.0);
         }
-        sqlx::query("UPDATE facts SET recorded_at='2022-01-01' WHERE id=ANY($1)")
-            .bind(&facts).execute(&pool).await?;
-        let snapshot_sql = "SELECT jsonb_agg(to_jsonb(f) ORDER BY id) FROM facts f WHERE kb_id=$1";
-        let before: serde_json::Value = sqlx::query_scalar(snapshot_sql).bind(f.kb).fetch_one(&pool).await?;
+        sqlx::query("UPDATE facts SET recorded_at='2022-01-01' WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)")
+            .bind(utopia_store::json_array(&&facts)).execute(&pool).await?;
+        // OB 没有 `jsonb_agg(to_jsonb(f) ORDER BY id)`：整行快照按库里现拼的 JSON_OBJECT 逐行取，
+        // 顺序由 ORDER BY 保证（`test_db::rows_json_sql`）
+        async fn snapshot(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<serde_json::Value> {
+            let sql = utopia_store::test_db::rows_json_sql(pool, "facts", "kb_id = ?", "id").await?;
+            let rows: Vec<sqlx::types::Json<serde_json::Value>> =
+                sqlx::query_scalar(&sql).bind(kb).fetch_all(pool).await?;
+            Ok(utopia_store::test_db::json_array(rows))
+        }
+        let before = snapshot(&pool, f.kb).await?;
         let at = Some(t("2023-01-01T00:00:00Z"));
         for hops in 1..=3 {
             for (from, to) in [(nodes[0], nodes[hops]), (nodes[hops], nodes[0])] {
@@ -406,9 +409,9 @@ async fn opposite_directions_remain_distinct_at_every_hop_count() -> anyhow::Res
                     "cross-KB path escaped isolation");
             }
         }
-        let after: serde_json::Value = sqlx::query_scalar(snapshot_sql).bind(f.kb).fetch_one(&pool).await?;
+        let after = snapshot(&pool, f.kb).await?;
         anyhow::ensure!(before == after, "path reads changed facts");
-        sqlx::query("UPDATE facts SET invalidated_at='2024-01-01' WHERE id=$1")
+        sqlx::query("UPDATE facts SET invalidated_at='2024-01-01' WHERE id=?")
             .bind(facts[2]).execute(&pool).await?;
         let historic = paths_between(&pool, f.kb, nodes[0], nodes[1], at, at, Limits::default()).await?;
         let current = paths_between(&pool, f.kb, nodes[0], nodes[1], at,

@@ -3,7 +3,7 @@
 //! 建实体时本名就是一条名字事实；记下的别名让后来的提及找得到它；名字不进事实列表、
 //! 不算度数；合并把名字当普通事实搬走，撤回合并再搬回来。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{graph, names, resolution};
 use uuid::Uuid;
 
@@ -13,30 +13,30 @@ struct Fixture {
     equipment: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb, equipment) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'names-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'names-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'names-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'names-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'names-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'names-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'equipment', 'Equipment')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'equipment', 'Equipment')")
         .bind(equipment)
         .bind(kb)
         .execute(pool)
@@ -44,19 +44,19 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     Ok(Fixture { org, kb, equipment })
 }
 
-async fn teardown(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn mention(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<resolution::Resolution> {
+async fn mention(pool: &MySqlPool, f: &Fixture, name: &str) -> anyhow::Result<resolution::Resolution> {
     // 不给向量：召回到候选就走「并到事实最多的那个」，量的正是召回找不找得到
     Ok(
         resolution::resolve_mention(pool, f.kb, Some(f.equipment), name, None, None, None, &[])
@@ -76,7 +76,7 @@ async fn a_new_entity_carries_its_name_and_an_alias_brings_a_later_mention_home(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let probe = mention(&pool, &f, "海洋探测器1号").await?;
@@ -118,7 +118,7 @@ async fn a_name_is_neither_a_listed_fact_nor_a_degree() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let probe = mention(&pool, &f, "海洋探测器1号").await?;
@@ -138,7 +138,7 @@ async fn merging_moves_names_and_reverting_brings_them_back() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let full = mention(&pool, &f, "海洋探测器1号").await?.entity_id;
@@ -179,7 +179,7 @@ async fn a_name_another_entity_already_has_queues_the_pair_without_merging() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         // 倒序到达：只写简称的那篇先建出「海探1」，写着全称的那篇后到
@@ -192,12 +192,9 @@ async fn a_name_another_entity_already_has_queues_the_pair_without_merging() -> 
         );
         let (reason, stage, status): (String, String, String) = sqlx::query_as(
             "SELECT reason, stage, status FROM resolution_reviews
-              WHERE kb_id = $1 AND least(left_id, right_id) = least($2, $3)
-                AND greatest(left_id, right_id) = greatest($2, $3)",
+              WHERE kb_id = ? AND ((left_id = ? AND right_id = ?) OR (left_id = ? AND right_id = ?))",
         )
-        .bind(f.kb)
-        .bind(short)
-        .bind(full)
+        .bind(f.kb).bind((short).clone()).bind((full).clone()).bind((full).clone()).bind((short).clone())
         .fetch_one(&pool)
         .await?;
         assert_eq!(reason, "shared_name|海探1");
@@ -206,7 +203,7 @@ async fn a_name_another_entity_already_has_queues_the_pair_without_merging() -> 
             ("adjudicating", "pending")
         );
         let merged: Option<Uuid> =
-            sqlx::query_scalar("SELECT merged_into FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT merged_into FROM entities WHERE id = ?")
                 .bind(short)
                 .fetch_one(&pool)
                 .await?;
@@ -216,7 +213,7 @@ async fn a_name_another_entity_already_has_queues_the_pair_without_merging() -> 
             names::pair_shared_name(&pool, f.kb, full, "海探1").await?,
             1
         );
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id = $1")
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&pool)
             .await?;
@@ -233,7 +230,7 @@ async fn the_adjudicator_sees_the_other_names_and_never_the_shared_one() -> anyh
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let full = mention(&pool, &f, "海洋探测器1号").await?.entity_id;
@@ -260,7 +257,7 @@ async fn a_pair_kept_apart_is_not_queued_again() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         mention(&pool, &f, "海探1").await?;
@@ -271,7 +268,7 @@ async fn a_pair_kept_apart_is_not_queued_again() -> anyhow::Result<()> {
             1
         );
         sqlx::query(
-            "UPDATE resolution_reviews SET status = 'kept', decided_at = now() WHERE kb_id = $1",
+            "UPDATE resolution_reviews SET status = 'kept', decided_at = now(6) WHERE kb_id = ?",
         )
         .bind(f.kb)
         .execute(&pool)
@@ -282,7 +279,7 @@ async fn a_pair_kept_apart_is_not_queued_again() -> anyhow::Result<()> {
             "判过不是一个的，不再配"
         );
         let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM resolution_reviews WHERE kb_id = $1 AND status = 'pending'",
+            "SELECT count(*) FROM resolution_reviews WHERE kb_id = ? AND status = 'pending'",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -303,7 +300,7 @@ async fn the_name_attribute_is_not_an_ordinary_attribute() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let known_as = names::ensure_known_as(&pool, f.kb).await?;
@@ -326,7 +323,7 @@ async fn the_name_attribute_is_not_an_ordinary_attribute() -> anyhow::Result<()>
         .await;
         assert!(edited.is_err(), "内建的名字属性不能改成 functional");
         let functional: bool =
-            sqlx::query_scalar("SELECT functional FROM relation_types WHERE id = $1")
+            sqlx::query_scalar("SELECT functional FROM relation_types WHERE id = ?")
                 .bind(known_as)
                 .fetch_one(&pool)
                 .await?;
@@ -353,12 +350,12 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let full = mention(&pool, &f, "海洋探测器1号").await?.entity_id;
         let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'probe.txt', $3)")
+        sqlx::query("INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, 'probe.txt', ?)")
             .bind(doc)
             .bind(f.kb)
             .bind(doc.to_string())
@@ -366,7 +363,7 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
             .await?;
         sqlx::query(
             "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-             VALUES ($1, $2, $3, 0, '海洋探测器1号（简称海探1）于2026年下水。')",
+             VALUES (?, ?, ?, 0, '海洋探测器1号（简称海探1）于2026年下水。')",
         )
         .bind(chunk)
         .bind(f.kb)
@@ -385,13 +382,14 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
         let alias = names::record(&pool, f.kb, full, "海探1", source("简称海探1"), None)
             .await?
             .expect("alias fact");
-        let launched: Uuid = sqlx::query_scalar(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal)
-             VALUES ($1, $2, 'launch_year', 'launch year', 'attribute', 'text', 'event') RETURNING id",
+        let launched = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal)
+             VALUES (?, ?, 'launch_year', 'launch year', 'attribute', 'text', 'event')",
         )
-        .bind(Uuid::now_v7())
+        .bind(launched)
         .bind(f.kb)
-        .fetch_one(&pool)
+        .execute(&pool)
         .await?;
         let (fact, _) = graph::insert_value_fact(
             &pool,
@@ -419,7 +417,7 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
             let pool = pool.clone();
             async move {
                 sqlx::query_scalar::<_, bool>(
-                    "SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $1",
+                    "SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?",
                 )
                 .bind(id)
                 .fetch_one(&pool)

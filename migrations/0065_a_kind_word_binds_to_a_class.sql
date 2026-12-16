@@ -14,31 +14,34 @@
 
 -- 类改过没有，从前谁也答不上来——只有 created_at。绑定要靠它判过期，每条 UPDATE
 -- entity_types 都得摸一下
-ALTER TABLE entity_types ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE entity_types ADD COLUMN updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6);
 
-ALTER TABLE entities DROP CONSTRAINT entities_type_source_check;
+ALTER TABLE entities DROP CHECK entities_type_source_check;
+
 ALTER TABLE entities ADD CONSTRAINT entities_type_source_check
     CHECK (type_source IN ('extracted', 'human', 'inferred', 'aligned'));
 
 CREATE TABLE type_bindings (
-    id          UUID PRIMARY KEY,
-    kb_id       UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
     -- 归一过的：空白折成一个空格、小写、去两端空白。"Company" 与 "company" 是一个词
-    kind_word   TEXT NOT NULL,
+    kind_word VARCHAR(255) NOT NULL,
     -- 文档里见过的写法
-    words       TEXT[] NOT NULL DEFAULT '{}',
+    words JSON NOT NULL,
     -- status 为 none / undecided 时为空；类删了绑定跟着走
-    type_id     UUID REFERENCES entity_types(id) ON DELETE CASCADE,
+    type_id BINARY(16),
     --   bound      绑上了
     --   none       没有类对得上（已按老流程提成建议加类）
     --   undecided  两票不一致，留给审核
-    status      TEXT NOT NULL CHECK (status IN ('bound', 'none', 'undecided')),
+    status VARCHAR(255) NOT NULL CONSTRAINT type_bindings_status_check CHECK (status IN ('bound', 'none', 'undecided')),
     -- 得出这个判定的那几票
-    votes       JSONB,
-    decided_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    votes JSON,
+    decided_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     -- 人的判定不被代理覆盖
-    decided_by  TEXT NOT NULL DEFAULT 'agent' CHECK (decided_by IN ('agent', 'person')),
-    UNIQUE (kb_id, kind_word),
+    decided_by VARCHAR(255) NOT NULL DEFAULT 'agent' CONSTRAINT type_bindings_decided_by_check CHECK (decided_by IN ('agent', 'person')),
+    CONSTRAINT type_bindings_kb_id_kind_word_key UNIQUE (kb_id, kind_word),
     -- 绑上了就得有类，没绑就不能有
-    CONSTRAINT type_bindings_shape CHECK ((status = 'bound') = (type_id IS NOT NULL))
-);
+    CONSTRAINT type_bindings_shape CHECK ((status = 'bound') = (type_id IS NOT NULL)),
+    CONSTRAINT type_bindings_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT type_bindings_type_id_fkey FOREIGN KEY (type_id) REFERENCES entity_types (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

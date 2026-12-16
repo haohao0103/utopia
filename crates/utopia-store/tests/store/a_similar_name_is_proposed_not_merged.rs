@@ -8,7 +8,7 @@
 //! 连库才测得到：近邻是 SQL 里的 `<=>`。没有 `UTOPIA_DATABASE_URL` 时跳过，自建自拆。
 //! 向量都是手摆的三维——测的是召回和提议的规矩，不是某个嵌入模型的远近观。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::resolution::ReviewStage;
 use utopia_store::{name_vectors, names};
 use uuid::Uuid;
@@ -22,22 +22,22 @@ struct Fx {
     captain: Uuid,
 }
 
-async fn seed(pool: &PgPool, tag: &str) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool, tag: &str) -> anyhow::Result<Fx> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (device, person) = (Uuid::now_v7(), Uuid::now_v7());
     let (probe, captain) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(tag)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(tag)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(tag)
@@ -45,7 +45,7 @@ async fn seed(pool: &PgPool, tag: &str) -> anyhow::Result<Fx> {
         .await?;
     // 两个大类：设备（type_family 认不出，None）与人（Person）
     for (id, key, label) in [(device, "device", "Device"), (person, "person", "Person")] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -58,7 +58,7 @@ async fn seed(pool: &PgPool, tag: &str) -> anyhow::Result<Fx> {
         (captain, person, "海洋探测队长"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -69,8 +69,13 @@ async fn seed(pool: &PgPool, tag: &str) -> anyhow::Result<Fx> {
         let fact = names::record(pool, kb, id, name, None, None)
             .await?
             .expect("a named entity gets a name fact");
-        // 两个名字的向量故意一样：只有大类能把它们分开
-        name_vectors::set(pool, kb, &[(fact, id, vec![1.0, 0.0, 0.0])]).await?;
+        // 两个名字的向量故意一样：只有大类能把它们分开（列定维 1024，短向量写不进去）
+        name_vectors::set(
+            pool,
+            kb,
+            &[(fact, id, utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]))],
+        )
+        .await?;
     }
     Ok(Fx {
         org,
@@ -82,12 +87,12 @@ async fn seed(pool: &PgPool, tag: &str) -> anyhow::Result<Fx> {
     })
 }
 
-async fn teardown(pool: &PgPool, f: &Fx) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, f: &Fx) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -116,10 +121,10 @@ async fn a_near_name_creates_an_entity_and_proposes_a_pair() -> anyhow::Result<(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-near").await?;
     let run = async {
-        let near: Vec<f32> = vec![0.95, 0.31, 0.0];
+        let near: Vec<f32> = utopia_store::test_db::padded_vec(&[0.95, 0.31, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -173,19 +178,19 @@ async fn a_near_name_of_another_family_is_not_proposed() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-family").await?;
     let run = async {
         // mention 是个人；海洋探测器1号 的类 Device 认不出大类（None），照规矩不拦；
         // 海洋探测队长 是 Person，同类，拦不住——所以两条都会进来。换成 Organization
         // 的 mention 才能看到 Person 被拦：
         let organization = Uuid::now_v7();
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'organization', 'Organization')")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'organization', 'Organization')")
             .bind(organization)
             .bind(f.kb)
             .execute(&pool)
             .await?;
-        let near: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let near: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -222,10 +227,10 @@ async fn a_far_name_or_no_vector_proposes_nothing() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-far").await?;
     let run = async {
-        let far: Vec<f32> = vec![0.0, 1.0, 0.0];
+        let far: Vec<f32> = utopia_store::test_db::padded_vec(&[0.0, 1.0, 0.0]);
         let r = utopia_store::resolution::resolve_mention(
             &pool,
             f.kb,
@@ -271,21 +276,20 @@ async fn the_same_literal_name_is_not_proposed_twice() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-literal").await?;
     let run = async {
-        let same: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let same: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         // A second entity with the same name stays a channel-1 decision, including
         // when the mention carries Markdown. Neither candidate is excluded here.
         sqlx::query(
-            "UPDATE entities SET canonical_name = '海洋探测器1号', type_id = $2 WHERE id = $1",
+            "UPDATE entities SET canonical_name = '海洋探测器1号', type_id = ? WHERE id = ?",
         )
-        .bind(f.captain)
-        .bind(f.device)
+        .bind(f.device).bind(f.captain)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "UPDATE facts SET object_value = '{\"value\":\"海洋探测器1号\"}' WHERE subject_id = $1",
+            "UPDATE facts SET object_value = '{\"value\":\"海洋探测器1号\"}' WHERE subject_id = ?",
         )
         .bind(f.captain)
         .execute(&pool)
@@ -323,12 +327,12 @@ async fn a_new_name_is_pending_until_its_vector_is_set() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-pending").await?;
     let run = async {
         let fresh = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, '远洋重工')",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, '远洋重工')",
         )
         .bind(fresh)
         .bind(f.kb)
@@ -345,7 +349,12 @@ async fn a_new_name_is_pending_until_its_vector_is_set() -> anyhow::Result<()> {
         );
         // 夹具里两个已有向量的名字不在清单里
         assert!(pending.iter().all(|(_, eid, _)| *eid != f.probe && *eid != f.captain));
-        name_vectors::set(&pool, f.kb, &[(fact, fresh, vec![0.0, 0.0, 1.0])]).await?;
+        name_vectors::set(
+            &pool,
+            f.kb,
+            &[(fact, fresh, utopia_store::test_db::padded_vec(&[0.0, 0.0, 1.0]))],
+        )
+        .await?;
         let after = name_vectors::pending(&pool, f.kb, 100).await?;
         assert!(after.iter().all(|(fid, _, _)| *fid != fact), "写了向量就不该再待补");
         Ok::<_, anyhow::Error>(())
@@ -362,14 +371,14 @@ async fn a_name_left_without_a_vector_earlier_is_pending_before_a_new_one() -> a
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-backlog").await?;
     let run = async {
         let mut recorded = Vec::new();
         for name in ["远洋重工", "深蓝船舶"] {
             let entity = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
             )
             .bind(entity)
             .bind(f.kb)
@@ -399,10 +408,10 @@ async fn a_pair_kept_apart_is_not_proposed_again() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-kept-apart").await?;
     let run = async {
-        let near: Vec<f32> = vec![0.95, 0.31, 0.0];
+        let near: Vec<f32> = utopia_store::test_db::padded_vec(&[0.95, 0.31, 0.0]);
         let mention = || {
             utopia_store::resolution::resolve_mention(
                 &pool,
@@ -431,8 +440,8 @@ async fn a_pair_kept_apart_is_not_proposed_again() -> anyhow::Result<()> {
         }
         // 裁决器判 海探1 与 海洋探测器1号 不是一个；跟 海洋探测队长 的那一对还没判
         let (review,): (Uuid,) = sqlx::query_as(
-            "SELECT id FROM resolution_reviews WHERE kb_id = $1 AND status = 'pending'
-              AND $2 IN (left_id, right_id)",
+            "SELECT id FROM resolution_reviews WHERE kb_id = ? AND status = 'pending'
+              AND ? IN (left_id, right_id)",
         )
         .bind(f.kb)
         .bind(f.probe)
@@ -472,7 +481,7 @@ async fn names_that_carry_different_numbers_are_not_proposed() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "name-vector-numbers").await?;
     let run = async {
         let resolve = |name: &'static str, vector: Option<&'static [f32]>| {
@@ -488,7 +497,10 @@ async fn names_that_carry_different_numbers_are_not_proposed() -> anyhow::Result
             )
         };
         // 名字向量：2号 的向量跟 1号 一模一样，照样不提议；没有数字的 队长 不受影响
-        let second = resolve("海洋探测器2号", Some(&[1.0, 0.0, 0.0])).await?;
+        let near: &'static [f32] = Box::leak(
+            utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]).into_boxed_slice(),
+        );
+        let second = resolve("海洋探测器2号", Some(near)).await?;
         let proposed: Vec<Uuid> = vector_reviews(&second)
             .into_iter()
             .map(|(id, _)| id)
@@ -535,7 +547,7 @@ async fn an_underscore_in_a_name_is_not_a_wildcard() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "contain-underscore").await?;
     let run = async {
         let resolve = |name: &'static str| {
@@ -578,7 +590,7 @@ async fn mr_holmes_is_paired_with_sherlock_holmes_through_its_alias_holmes() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "contain-alias").await?;
     let run = async {
         let resolve = |name: &'static str| {
@@ -616,7 +628,7 @@ async fn a_described_entity_is_not_paired_by_containment() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "contain-described").await?;
     let run = async {
         let described = utopia_store::resolution::create_described(
@@ -667,7 +679,7 @@ async fn a_latin_name_is_contained_only_at_word_edges() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool, "contain-word-edges").await?;
     let run = async {
         let resolve = |name: &'static str| {

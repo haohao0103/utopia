@@ -8,7 +8,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject};
 use utopia_store::time_mentions;
 use uuid::Uuid;
@@ -25,7 +25,7 @@ struct Fixture {
     chunk_b: Uuid,
 }
 
-async fn seed(pool: &PgPool, org_name: &str) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool, org_name: &str) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let (acme, beta) = (Uuid::now_v7(), Uuid::now_v7());
@@ -35,31 +35,31 @@ async fn seed(pool: &PgPool, org_name: &str) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(org_name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(org_name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(org_name)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'org', '组织')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'org', '组织')")
         .bind(etype)
         .bind(kb)
         .execute(pool)
         .await?;
     for (id, name) in [(acme, "Acme"), (beta, "Beta")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -68,14 +68,14 @@ async fn seed(pool: &PgPool, org_name: &str) -> anyhow::Result<Fixture> {
         .execute(pool)
         .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, '临时来源')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, '临时来源', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'deal.md', 'openstatement', 'ready')",
+         VALUES (?, ?, ?, 'deal.md', 'openstatement', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -84,7 +84,7 @@ async fn seed(pool: &PgPool, org_name: &str) -> anyhow::Result<Fixture> {
     .await?;
     for (id, seq, text) in [(chunk_a, 0i32, TEXT_A), (chunk_b, 1i32, TEXT_B)] {
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -115,8 +115,8 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -175,7 +175,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
             valid_to: Option<chrono::DateTime<chrono::Utc>>,
         }
         let row: Row = sqlx::query_as(
-            "SELECT layer, phrase, predicate_id, valid_from, valid_to FROM facts WHERE id = $1",
+            "SELECT layer, phrase, predicate_id, valid_from, valid_to FROM facts WHERE id = ?",
         )
         .bind(fact)
         .fetch_one(&pool)
@@ -279,7 +279,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
         )
         .await?;
         let evidence: Vec<(Uuid, Option<i32>, Option<i32>)> = sqlx::query_as(
-            "SELECT chunk_id, quote_start, quote_end FROM fact_evidence WHERE fact_id = $1
+            "SELECT chunk_id, quote_start, quote_end FROM fact_evidence WHERE fact_id = ?
              ORDER BY quote_start",
         )
         .bind(fact)
@@ -291,7 +291,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
         assert_eq!(evidence[1], (f.chunk_b, Some(b_start), Some(b_end)));
         let live: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM facts
-             WHERE kb_id = $1 AND layer = 'open' AND invalidated_at IS NULL",
+             WHERE kb_id = ? AND layer = 'open' AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&pool)
@@ -335,7 +335,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
         }
         let amounts: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
             "SELECT chunk_id, value FROM statement_qualifiers
-             WHERE fact_id = $1 AND role = 'amount' ORDER BY chunk_id",
+             WHERE fact_id = ? AND role = 'amount' ORDER BY chunk_id",
         )
         .bind(fact)
         .fetch_all(&pool)
@@ -385,7 +385,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
         // 6. 库拒绝没有短语的开放行
         let bad = sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, layer, object_id)
-             VALUES ($1, $2, $3, 'open', $4)",
+             VALUES (?, ?, ?, 'open', ?)",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -396,13 +396,10 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
         assert!(bad.is_err(), "开放行必须带短语");
         let bad = sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, layer, phrase, predicate_id, object_id)
-             SELECT $1, $2, $3, 'open', 'acquired', r.id, $4
-             FROM relation_types r WHERE r.kb_id = $2 LIMIT 1",
+             SELECT ?, ?, ?, 'open', 'acquired', r.id, ?
+             FROM relation_types r WHERE r.kb_id = ? LIMIT 1",
         )
-        .bind(Uuid::now_v7())
-        .bind(f.kb)
-        .bind(f.acme)
-        .bind(f.beta)
+        .bind(Uuid::now_v7()).bind((f.kb).clone()).bind(f.acme).bind(f.beta).bind((f.kb).clone())
         .execute(&pool)
         .await;
         // 库里没有关系类型时这句什么也不插；有的话必须被约束挡下
@@ -413,7 +410,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -421,7 +418,7 @@ async fn an_open_statement_shows_under_its_phrase_and_reuses_its_row() -> anyhow
 }
 
 /// 一条陈述，两块都是它的证据；每块记下自己说的角色词
-async fn stated(pool: &PgPool, f: &Fixture, words: &[(Uuid, &str, &str)]) -> anyhow::Result<Uuid> {
+async fn stated(pool: &MySqlPool, f: &Fixture, words: &[(Uuid, &str, &str)]) -> anyhow::Result<Uuid> {
     let (fact, _) = graph::insert_open_statement(
         pool,
         f.kb,
@@ -449,10 +446,9 @@ async fn stated(pool: &PgPool, f: &Fixture, words: &[(Uuid, &str, &str)]) -> any
     Ok(fact)
 }
 
-async fn supersede(pool: &PgPool, chunk: Uuid, at: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE chunks SET superseded_at = $2::timestamptz WHERE id = $1")
-        .bind(chunk)
-        .bind(at)
+async fn supersede(pool: &MySqlPool, chunk: Uuid, at: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE chunks SET superseded_at = CAST(? AS DATETIME) WHERE id = ?")
+        .bind(at).bind(chunk)
         .execute(pool)
         .await?;
     Ok(())
@@ -460,7 +456,7 @@ async fn supersede(pool: &PgPool, chunk: Uuid, at: &str) -> anyhow::Result<()> {
 
 /// 现在说话的角色词：(角色, 值, 说它的块)
 async fn speaking(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fact: Uuid,
 ) -> anyhow::Result<Vec<(String, serde_json::Value, Vec<Uuid>)>> {
     let read = graph::statement_qualifiers_for(pool, &[fact], None).await?;
@@ -481,15 +477,15 @@ async fn speaking(
 /// 每个测试自己的组织：建库、跑完、拆掉
 async fn with_fixture<F, Fut>(org_name: &str, run: F) -> anyhow::Result<()>
 where
-    F: FnOnce(PgPool, Fixture) -> Fut,
+    F: FnOnce(MySqlPool, Fixture) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    let clean = |pool: PgPool| async move {
-        sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query("DELETE FROM organizations WHERE name = ?")
             .bind(org_name)
             .execute(&pool)
             .await
@@ -595,7 +591,7 @@ async fn a_deleted_documents_chunk_is_dated_by_its_deleted_at() -> anyhow::Resul
         )
         .await?;
         supersede(&pool, f.chunk_a, "2026-03-01").await?;
-        sqlx::query("UPDATE documents SET deleted_at = now() WHERE kb_id = $1")
+        sqlx::query("UPDATE documents SET deleted_at = now(6) WHERE kb_id = ?")
             .bind(f.kb)
             .execute(&pool)
             .await?;
@@ -619,9 +615,8 @@ async fn a_restored_document_lets_its_live_chunk_speak_58_70_alone_again() -> an
         .await?;
         supersede(&pool, f.chunk_a, "2026-03-01").await?;
         let deleted_at = |at: Option<&'static str>| {
-            sqlx::query("UPDATE documents SET deleted_at = $2::timestamptz WHERE kb_id = $1")
-                .bind(f.kb)
-                .bind(at)
+            sqlx::query("UPDATE documents SET deleted_at = CAST(? AS DATETIME) WHERE kb_id = ?")
+                .bind(at).bind(f.kb)
                 .execute(&pool)
         };
         // 删在取代之前：两块同一刻到头，都说话
@@ -651,11 +646,11 @@ async fn a_stale_read_as_of_february_shows_40_52_before_the_latest_chunk_existed
         )
         .await?;
         sqlx::raw_sql(&format!(
-            "UPDATE documents SET created_at = '2026-01-01' WHERE kb_id = '{kb}';
+            "UPDATE documents SET created_at = '2026-01-01' WHERE kb_id = UUID_TO_BIN('{kb}');
              UPDATE chunks SET created_at = '2026-01-01', superseded_at = '2026-02-01'
-              WHERE id = '{a}';
+              WHERE id = UUID_TO_BIN('{a}');
              UPDATE chunks SET created_at = '2026-03-01', superseded_at = '2026-04-01'
-              WHERE id = '{b}';",
+              WHERE id = UUID_TO_BIN('{b}');",
             kb = f.kb,
             a = f.chunk_a,
             b = f.chunk_b,
@@ -686,12 +681,12 @@ async fn a_read_as_of_february_shows_40_52_said_before_the_march_push() -> anyho
         )
         .await?;
         sqlx::raw_sql(&format!(
-            "UPDATE entities SET created_at = '2026-01-01' WHERE kb_id = '{kb}';
-             UPDATE documents SET created_at = '2026-01-01' WHERE kb_id = '{kb}';
-             UPDATE facts SET recorded_at = '2026-01-01' WHERE id = '{fact}';
+            "UPDATE entities SET created_at = '2026-01-01' WHERE kb_id = UUID_TO_BIN('{kb}');
+             UPDATE documents SET created_at = '2026-01-01' WHERE kb_id = UUID_TO_BIN('{kb}');
+             UPDATE facts SET recorded_at = '2026-01-01' WHERE id = UUID_TO_BIN('{fact}');
              UPDATE chunks SET created_at = '2026-01-01', superseded_at = '2026-03-01'
-              WHERE id = '{a}';
-             UPDATE chunks SET created_at = '2026-03-01' WHERE id = '{b}';",
+              WHERE id = UUID_TO_BIN('{a}');
+             UPDATE chunks SET created_at = '2026-03-01' WHERE id = UUID_TO_BIN('{b}');",
             kb = f.kb,
             a = f.chunk_a,
             b = f.chunk_b,

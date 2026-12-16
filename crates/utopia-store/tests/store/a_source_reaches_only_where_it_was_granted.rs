@@ -13,7 +13,7 @@
 //! - **收回是真收回**:撤授权连同已挂上的一起卸掉。只删授权行的话,问数读的
 //!   还是 `kb_data_sources`,等于撤销不生效——一个不生效的权限撤销比没有还危险
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::datasources;
 use uuid::Uuid;
 
@@ -29,18 +29,18 @@ struct Fixture {
     actor: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let org = Uuid::now_v7();
     let (ours, theirs) = (Uuid::now_v7(), Uuid::now_v7());
     let (our_kb, their_kb) = (Uuid::now_v7(), Uuid::now_v7());
     let (source, actor) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'grant-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'grant-test')")
         .bind(org)
         .execute(pool)
         .await?;
     for (id, name) in [(ours, "ours"), (theirs, "theirs")] {
-        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
             .bind(id)
             .bind(org)
             .bind(name)
@@ -48,7 +48,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     for (kb, ws, name) in [(our_kb, ours, "our-kb"), (their_kb, theirs, "their-kb")] {
-        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
             .bind(kb)
             .bind(ws)
             .bind(name)
@@ -57,7 +57,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name, is_admin)
-         VALUES ($1, $2, $3, 'x', 'Grant Test', TRUE)",
+         VALUES (?, ?, ?, 'x', 'Grant Test', TRUE)",
     )
     .bind(actor)
     .bind(org)
@@ -66,7 +66,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO data_sources (id, name, engine, conn_string, created_by)
-         VALUES ($1, $2, 'postgres', 'postgres://u:p@db.test:5432/w', $3)",
+         VALUES (?, ?, 'postgres', 'postgres://u:p@db.test:5432/w', ?)",
     )
     .bind(source)
     .bind(format!("warehouse-{source}"))
@@ -90,7 +90,7 @@ async fn a_source_reaches_only_where_it_was_granted() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -160,11 +160,11 @@ async fn a_source_reaches_only_where_it_was_granted() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM data_sources WHERE id = $1")
+    sqlx::query("DELETE FROM data_sources WHERE id = ?")
         .bind(f.source)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

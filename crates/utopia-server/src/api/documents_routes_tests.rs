@@ -344,7 +344,7 @@ async fn content_reads_keep_viewer_access_pat_scope_and_reject_source_tokens() -
     let content_path = format!("/api/v1/documents/{}/content", doc.id);
     let versions_path = format!("/api/v1/documents/{}/versions", doc.id);
 
-    sqlx::query("UPDATE kb_members SET role='viewer' WHERE kb_id=$1 AND user_id=$2")
+    sqlx::query("UPDATE kb_members SET role='viewer' WHERE kb_id=? AND user_id=?")
         .bind(f.kb)
         .bind(f.user)
         .execute(&f.pool)
@@ -409,7 +409,7 @@ fn header_decoding_is_bounded_and_never_accepts_a_truncated_line() {
 }
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: crate::state::AppState,
     app: axum::Router,
     org: Uuid,
@@ -427,8 +427,8 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, other_kb, user, folder, foreign_folder, source) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -441,18 +441,18 @@ impl Fixture {
         );
         // Only locally generated UUIDs are interpolated into fixture SQL.
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','upload-date-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','upload-date-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'upload-date-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'upload-date-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash)
-                 VALUES ('{user}','{org}','{user}@upload.test','upload-test','unused');
+                 VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'),'{user}@upload.test','upload-test','unused');
              INSERT INTO knowledge_bases(id,workspace_id,name) VALUES
-                 ('{kb}','{ws}','uploads'), ('{other_kb}','{ws}','other-uploads');
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'uploads'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{ws}'),'other-uploads');
              INSERT INTO kb_members(kb_id,user_id,role) VALUES
-                 ('{kb}','{user}','editor'), ('{other_kb}','{user}','editor');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES
-                 ('{folder}','{kb}','folder','uploads'),
-                 ('{foreign_folder}','{other_kb}','folder','other-folder'),
-                 ('{source}','{kb}','api','api-source');"
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{user}'),'editor'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{user}'),'editor');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES
+                 (UUID_TO_BIN('{folder}'),UUID_TO_BIN('{kb}'),'folder','uploads', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{foreign_folder}'),UUID_TO_BIN('{other_kb}'),'folder','other-folder', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'api','api-source', CAST('{{}}' AS JSON));"
         ))
         .execute(&pool)
         .await?;
@@ -557,9 +557,9 @@ impl Fixture {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id IN ($1,$2))")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) IN (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id IN (?,?))")
             .bind(self.kb).bind(self.other_kb).execute(&self.pool).await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -587,7 +587,7 @@ async fn each_upload_keeps_its_own_date_before_processing_and_extraction() -> an
     let created = f.created_docs(&response).await?;
     assert_eq!(created.len(), 2);
     assert_eq!(response["skipped"].as_array().unwrap().len(), 2);
-    let independent = sqlx::PgPool::connect(&utopia_store::test_db::url().unwrap()).await?;
+    let independent = utopia_store::test_db::pool(&utopia_store::test_db::url().unwrap()).await?;
     for (doc, expected) in created
         .iter()
         .zip(["2024-02-29T00:00:00Z", "2025-03-01T00:00:00Z"])
@@ -603,7 +603,7 @@ async fn each_upload_keeps_its_own_date_before_processing_and_extraction() -> an
         assert_eq!(versions[0].sha256, doc.sha256);
         assert_eq!(versions[0].size_bytes, doc.size_bytes);
         let version_date: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT doc_time FROM document_versions WHERE document_id=$1 AND version=1",
+            "SELECT doc_time FROM document_versions WHERE document_id=? AND version=1",
         )
         .bind(doc.id)
         .fetch_one(&independent)
@@ -626,25 +626,31 @@ async fn each_upload_keeps_its_own_date_before_processing_and_extraction() -> an
             assert_eq!(bytes, original.as_bytes());
         }
         // Claim only this test's job, using an independent connection as a worker would.
+        // OB 没有 `UPDATE … RETURNING`，也没有 `->>`：先按同一谓词选出 id，再改这一行。
         let id: i64 = sqlx::query_scalar(
-            "UPDATE jobs SET status='running', locked_at=now() WHERE kind='process_document'
-             AND payload->>'document_id'=$1 AND status='queued' AND run_at<=now() RETURNING id",
+            "SELECT id FROM jobs WHERE kind='process_document'
+             AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?
+             AND status='queued' AND run_at<=now(6) LIMIT 1",
         )
         .bind(doc.id.to_string())
         .fetch_one(&independent)
         .await?;
+        sqlx::query("UPDATE jobs SET status='running', locked_at=now(6) WHERE id=?")
+            .bind(id)
+            .execute(&independent)
+            .await?;
         let stored = documents::get(&independent, doc.id).await?;
         assert_eq!(
             (stored.doc_time, stored.doc_time_source.as_str()),
             (date, "content")
         );
         crate::pipeline::process_document(&f.state, doc.id).await?;
-        sqlx::query("UPDATE jobs SET status='done' WHERE id=$1")
+        sqlx::query("UPDATE jobs SET status='done' WHERE id=?")
             .bind(id)
             .execute(&independent)
             .await?;
         let queued: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind='extract_document' AND status='queued' AND payload->>'document_id'=$1"
+            "SELECT count(*) FROM jobs WHERE kind='extract_document' AND status='queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?"
         ).bind(doc.id.to_string()).fetch_one(&independent).await?;
         assert_eq!(queued, 1);
         let stored = documents::get(&independent, doc.id).await?;
@@ -655,8 +661,8 @@ async fn each_upload_keeps_its_own_date_before_processing_and_extraction() -> an
     }
     let (_, duplicate) = f.upload(f.kb, "", &files).await?;
     assert_eq!(duplicate["created"], json!([]));
-    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='process_document' AND payload->>'document_id'=ANY($1)")
-        .bind(created.iter().map(|d| d.id.to_string()).collect::<Vec<_>>()).fetch_one(&f.pool).await?;
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='process_document' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) MEMBER OF (CAST(? AS JSON))")
+        .bind(utopia_store::json_array(&created.iter().map(|d| d.id.to_string()).collect::<Vec<_>>())).fetch_one(&f.pool).await?;
     assert_eq!(jobs, 2, "duplicates must not queue more processing");
     let (status, other) = f.upload(f.other_kb, "", &[files[0]]).await?;
     assert_eq!(status, StatusCode::OK, "{other}");
@@ -686,7 +692,7 @@ async fn reupload_restores_one_version_and_requeues_processing() -> anyhow::Resu
     assert_eq!(restored.doc_time_source, "none");
     assert_eq!(documents::versions(&f.pool, restored.id).await?.len(), 1);
     let jobs: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind='process_document' AND payload->>'document_id'=$1",
+        "SELECT count(*) FROM jobs WHERE kind='process_document' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(restored.id.to_string())
     .fetch_one(&f.pool)
@@ -719,7 +725,7 @@ async fn a_pushed_document_serves_its_original() -> anyhow::Result<()> {
     )
     .await?;
     let id: Uuid =
-        sqlx::query_scalar("SELECT id FROM documents WHERE kb_id=$1 AND filename='pushed.md'")
+        sqlx::query_scalar("SELECT id FROM documents WHERE kb_id=? AND filename='pushed.md'")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -743,13 +749,15 @@ async fn failed_upload_queue_rolls_back_creation_and_restoration() -> anyhow::Re
     documents::delete(&f.pool, f.kb, doc.id, None).await?;
     let guard = format!("fail_upload_queue_{}", f.kb.simple());
     // Reject only this fixture's jobs, after the document and version were written.
-    sqlx::raw_sql(&format!(
-        "CREATE FUNCTION {guard}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    sqlx::query(&format!(
+        "CREATE TRIGGER {guard} BEFORE INSERT ON jobs FOR EACH ROW
+         BEGIN
            IF NEW.kind='process_document' AND EXISTS
-             (SELECT 1 FROM documents WHERE id::text=NEW.payload->>'document_id' AND kb_id='{}')
-           THEN RAISE EXCEPTION 'fixture rejects upload queue'; END IF;
-           RETURN NEW; END $$;
-         CREATE TRIGGER {guard} BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION {guard}();",
+             (SELECT 1 FROM documents WHERE BIN_TO_UUID(id)=(CAST(JSON_UNQUOTE(JSON_EXTRACT(NEW.payload,'$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AND kb_id=UUID_TO_BIN('{}'))
+           THEN
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture rejects upload queue';
+           END IF;
+         END",
         f.kb
     ))
     .execute(&f.pool)
@@ -760,12 +768,11 @@ async fn failed_upload_queue_rolls_back_creation_and_restoration() -> anyhow::Re
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         }
         let state: (i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM documents WHERE kb_id=$1),
-                    (SELECT count(*) FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.kb_id=$1),
-                    (SELECT count(*) FROM jobs WHERE payload->>'document_id'=$2)",
+            "SELECT (SELECT count(*) FROM documents WHERE kb_id=?),
+                    (SELECT count(*) FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE d.kb_id=?),
+                    (SELECT count(*) FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?)",
         )
-        .bind(f.kb)
-        .bind(doc.id.to_string())
+        .bind((f.kb).clone()).bind((f.kb).clone()).bind(doc.id.to_string())
         .fetch_one(&f.pool)
         .await?;
         assert_eq!(state, (1, 1, 1));
@@ -773,11 +780,9 @@ async fn failed_upload_queue_rolls_back_creation_and_restoration() -> anyhow::Re
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    sqlx::raw_sql(&format!(
-        "DROP TRIGGER {guard} ON jobs; DROP FUNCTION {guard}();"
-    ))
-    .execute(&f.pool)
-    .await?;
+    sqlx::query(&format!("DROP TRIGGER {guard}"))
+        .execute(&f.pool)
+        .await?;
     f.cleanup().await?;
     result
 }
@@ -908,7 +913,7 @@ async fn fallback_restore_and_other_ingest_dates_do_not_change() -> anyhow::Resu
     .await?;
     for name in ["json.txt", "sync.md"] {
         let doc: Document =
-            sqlx::query_as("SELECT * FROM documents WHERE kb_id=$1 AND filename=$2")
+            sqlx::query_as("SELECT * FROM documents WHERE kb_id=? AND filename=?")
                 .bind(f.kb)
                 .bind(name)
                 .fetch_one(&f.pool)

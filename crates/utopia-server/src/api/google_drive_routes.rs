@@ -92,14 +92,14 @@ fn refuse_someone_elses_connection(source: &Source, user_id: Uuid) -> Result<(),
 /// 同一个 Google 账号是不是还连着别的来源。Google 撤销一枚刷新令牌，撤的是这个人对
 /// 我们这个客户端的整份授权，他别的 Drive 来源会一起失效；还有别的在用就不撤
 pub(super) async fn grant_still_used(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     source_id: Uuid,
     account_email: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sources
-          WHERE kind = 'google_drive' AND id <> $1
-            AND lower(config->>'account_email') = lower($2) AND config ? 'refresh_token')",
+          WHERE kind = 'google_drive' AND id <> ?
+            AND lower((CAST(JSON_UNQUOTE(JSON_EXTRACT(config, '$.account_email')) AS CHAR) COLLATE utf8mb4_0900_as_cs)) = lower(?) AND JSON_CONTAINS_PATH(config, 'one', '$.refresh_token'))",
     )
     .bind(source_id)
     .bind(account_email)
@@ -122,7 +122,7 @@ pub(super) fn revokes_previous(previous: Option<&str>, now: Option<&str>) -> boo
 /// 请 Google 作废一枚刷新令牌，除非同一个账号还连着别的来源（[`grant_still_used`]）。
 /// 不知道是哪个账号就不作废。失败只记一笔：库里已经没有它了
 async fn revoke_unless_still_used(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     source_id: Uuid,
     token: &str,
     account: Option<&str>,
@@ -149,28 +149,23 @@ async fn revoke_unless_still_used(
 
 /// 落一次连接流程。总数与这个人的在途数都在同一条插入里判，满了就不插，回 `None`
 pub(super) async fn record_flow(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     user_id: Uuid,
     source_id: Uuid,
 ) -> Result<Option<(String, String)>, sqlx::Error> {
-    sqlx::query("DELETE FROM google_drive_flows WHERE expires_at < now()")
+    sqlx::query("DELETE FROM google_drive_flows WHERE expires_at < now(6)")
         .execute(pool)
         .await?;
     let flow_state = auth::generate_jwt_secret();
     let verifier = auth::generate_jwt_secret();
+    // OB 没有 make_interval：INTERVAL ? SECOND
     let inserted = sqlx::query(
         "INSERT INTO google_drive_flows (state, verifier, user_id, source_id, expires_at)
-         SELECT $1, $2, $3, $4, now() + make_interval(secs => $5)
-         WHERE (SELECT count(*) FROM google_drive_flows WHERE user_id = $3) < $6
-           AND (SELECT count(*) FROM google_drive_flows) < $7",
+         SELECT ?, ?, ?, ?, now(6) + INTERVAL ? SECOND
+         WHERE (SELECT count(*) FROM google_drive_flows WHERE user_id = ?) < ?
+           AND (SELECT count(*) FROM google_drive_flows) < ?",
     )
-    .bind(&flow_state)
-    .bind(&verifier)
-    .bind(user_id)
-    .bind(source_id)
-    .bind(FLOW_TTL_SECS as f64)
-    .bind(MAX_PENDING_FLOWS_PER_USER)
-    .bind(MAX_PENDING_FLOWS)
+    .bind(&flow_state).bind(&verifier).bind(user_id).bind(source_id).bind(FLOW_TTL_SECS as i64).bind(user_id).bind(MAX_PENDING_FLOWS_PER_USER).bind(MAX_PENDING_FLOWS)
     .execute(pool)
     .await?;
     Ok((inserted.rows_affected() == 1).then_some((flow_state, verifier)))
@@ -268,17 +263,26 @@ pub(super) async fn finish(
             None => ("invalid", "callback without code or state".into()),
         });
     };
-    // 一次性：先删后用，同一个 state 第二次到就什么都取不出来
+    // 一次性：先删后用，同一个 state 第二次到就什么都取不出来。
+    // OB 没有 DELETE ... RETURNING：事务里先 SELECT FOR UPDATE 占住行再 DELETE，
+    // 并发的第二次回调要么等锁后读到空、要么删 0 行
+    let mut tx = state.pool.begin().await.map_err(db)?;
     let flow: Option<(String, Uuid, Uuid)> = sqlx::query_as(
-        "DELETE FROM google_drive_flows WHERE state = $1 AND expires_at > now()
-         RETURNING verifier, user_id, source_id",
+        "SELECT verifier, user_id, source_id FROM google_drive_flows
+          WHERE state = ? AND expires_at > now(6) FOR UPDATE",
     )
     .bind(&flow_state)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
     let (verifier, flow_user, source_id) =
         flow.ok_or(("expired", "unknown or expired state".to_string()))?;
+    sqlx::query("DELETE FROM google_drive_flows WHERE state = ?")
+        .bind(&flow_state)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
     if let Some(e) = q.error {
         return Err(("cancelled", format!("google returned {e}")));
     }

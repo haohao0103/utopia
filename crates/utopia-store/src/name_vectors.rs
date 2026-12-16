@@ -10,8 +10,8 @@
 //! `<=>` 两侧 cast 到字面维度、谓词里带 `vector_dims(...) = N`，HNSW 建好了就走索引，
 //! 没建走精确路径，结果一样。
 
-use pgvector::Vector;
-use sqlx::PgPool;
+use utopia_core::Vector;
+use sqlx::MySqlPool;
 use utopia_core::AppResult;
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ macro_rules! has_identity_evidence {
                        JOIN sources s ON s.id = d.source_id
                       WHERE fe.fact_id = ",
             $fact,
-            " AND s.kind = 'statements' AND s.config->>'names' = 'identity')"
+            " AND s.kind = 'statements' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(s.config, '$.names')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'identity')"
         )
     };
 }
@@ -46,19 +46,19 @@ macro_rules! has_identity_evidence {
 ///
 /// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）
 const PENDING_SQL: &str = concat!(
-    "SELECT f.id, f.subject_id, f.object_value->>'value'
+    "SELECT f.id, f.subject_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)
        FROM facts f
        LEFT JOIN name_vectors v ON v.fact_id = f.id
-      WHERE f.kb_id = $1
+      WHERE f.kb_id = ?
         AND f.predicate_id = (SELECT nr.id FROM relation_types nr
-                               WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $2)
+                               WHERE nr.kb_id = ? AND nr.builtin AND nr.key = ?)
         AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
         AND v.fact_id IS NULL
         AND NOT ",
     has_identity_evidence!("f.id"),
     "
       ORDER BY f.id
-      LIMIT $3"
+      LIMIT ?"
 );
 
 /// 还没有向量的名字事实：现行的、`known_as` 上的、`name_vectors` 里没有它的、
@@ -66,11 +66,12 @@ const PENDING_SQL: &str = concat!(
 /// 按写入先后取（`facts.id` 是 uuid v7，按它排即按写入排；这张表没有 created_at——
 /// 端到端跑出来的：按一个不存在的列排，补向量每篇都静默失败），一次取一批
 pub async fn pending(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
 ) -> AppResult<Vec<(Uuid, Uuid, String)>> {
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(PENDING_SQL)
+        .bind(kb_id)
         .bind(kb_id)
         .bind(crate::names::KNOWN_AS)
         .bind(limit)
@@ -79,16 +80,18 @@ pub async fn pending(
     Ok(rows)
 }
 
-const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
-          USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
-          WHERE fe.fact_id = v.fact_id AND d.source_id = $1";
+const DROP_FOR_SOURCE_SQL: &str = "DELETE v FROM name_vectors v
+          JOIN fact_evidence fe ON fe.fact_id = v.fact_id
+          JOIN documents d ON d.id = fe.document_id
+          WHERE d.source_id = ?";
 
-const DROP_FOR_DOCUMENT_SQL: &str = "DELETE FROM name_vectors v USING fact_evidence fe
-          WHERE fe.fact_id = v.fact_id AND fe.document_id = $1";
+const DROP_FOR_DOCUMENT_SQL: &str = "DELETE v FROM name_vectors v
+          JOIN fact_evidence fe ON fe.fact_id = v.fact_id
+          WHERE fe.document_id = ?";
 
 /// 来源刚开了身份名（0071 决定 6）：删掉有它文档证据的名字向量，与改配置同一个事务
 pub async fn drop_for_source(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     source_id: Uuid,
 ) -> AppResult<()> {
     sqlx::query(DROP_FOR_SOURCE_SQL)
@@ -99,7 +102,7 @@ pub async fn drop_for_source(
 }
 
 /// 身份来源的文档抽完（0071 决定 5）：散文先写下的名字向量，这篇给了它身份证据就删
-pub async fn drop_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()> {
+pub async fn drop_for_document(pool: &MySqlPool, document_id: Uuid) -> AppResult<()> {
     sqlx::query(DROP_FOR_DOCUMENT_SQL)
         .bind(document_id)
         .execute(pool)
@@ -109,17 +112,17 @@ pub async fn drop_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()
 
 /// 合并把重复名字的证据抄到了存活的名字上（#1426）：其中有了身份证据的，删掉向量
 pub async fn drop_with_identity_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     facts: &[Uuid],
 ) -> AppResult<()> {
     if facts.is_empty() {
         return Ok(());
     }
     sqlx::query(concat!(
-        "DELETE FROM name_vectors v WHERE v.fact_id = ANY($1) AND ",
+        "DELETE FROM name_vectors v WHERE v.fact_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND ",
         has_identity_evidence!("v.fact_id")
     ))
-    .bind(facts)
+    .bind(crate::json_array(facts))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -129,22 +132,25 @@ pub async fn drop_with_identity_evidence(
 /// 重算）。第一次写下这个维度的向量，索引就该排上了（0035）。
 /// 写的时候再查一次身份证据：补向量算到一半，来源开了身份名或身份文档抽完删过一轮，
 /// 这里不能把它写回去
-pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -> AppResult<()> {
+pub async fn set(pool: &MySqlPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -> AppResult<()> {
     if items.is_empty() {
         return Ok(());
     }
     let mut tx = pool.begin().await?;
     for (fact_id, entity_id, emb) in items {
+        // OB 没有 `ON CONFLICT`：唯一的守卫是 `WHERE NOT EXISTS`——已经有了就不插，
+        // 也就不会触发 `ON DUPLICATE KEY UPDATE`，与 PG 那句的语义一样
         sqlx::query(concat!(
             "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-                 SELECT $1::uuid, $2::uuid, $3::uuid, $4::vector WHERE NOT ",
-            has_identity_evidence!("$1"),
-            " ON CONFLICT (fact_id) DO UPDATE SET embedding = EXCLUDED.embedding"
+                 SELECT ?, ?, ?, ? WHERE NOT ",
+            has_identity_evidence!("?"),
+            " ON DUPLICATE KEY UPDATE embedding = VALUES(embedding)"
         ))
         .bind(fact_id)
         .bind(kb_id)
         .bind(entity_id)
         .bind(Vector::from(emb.clone()))
+        .bind(fact_id)
         .execute(&mut *tx)
         .await?;
     }
@@ -173,36 +179,38 @@ pub struct Near {
 /// 里层按索引能接住的形状取 `k * 4` 条最近的，外层再用事实与实体的状态过滤——过滤
 /// 放在里层会让索引用不上（0035）；取四倍是给过滤留余量，名字事实作废和实体合并
 /// 都不常见，通常一条都不会被滤掉
-pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> AppResult<Vec<Near>> {
+pub async fn nearest(pool: &MySqlPool, kb_id: Uuid, query: &[f32], k: usize) -> AppResult<Vec<Near>> {
     let dims = query.len();
     if dims == 0 || k == 0 {
         return Ok(Vec::new());
     }
-    let distance = vector_index::distance("v.embedding", 2, dims);
+    let distance = vector_index::distance("v.embedding");
     let same_dims = vector_index::same_dims("v.embedding", dims);
     let sql = format!(
         // 外层次序照 `vector_index::RESORT` 的规矩（`distance + 0, id`），列名限定到 CTE：
         // 外层还联着 facts / entities / entity_types，裸写 `id` 会二义
-        "WITH near AS MATERIALIZED (
+        "WITH near AS (
              SELECT v.fact_id AS id, v.entity_id, ({distance}) AS distance
                FROM name_vectors v
-              WHERE v.kb_id = $1 AND {same_dims}
+              WHERE v.kb_id = ? AND {same_dims}
               ORDER BY {distance}
-              LIMIT $3
+              LIMIT ?
          )
          SELECT n.entity_id, n.id AS fact_id,
-                f.object_value->>'value' AS name,
+                (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) AS name,
                 e.type_id,
                 et.label AS type_label,
-                (1 - n.distance)::real AS similarity
+                CAST((1 - n.distance) AS DOUBLE) AS similarity
            FROM near n
            JOIN facts f ON f.id = n.id AND f.invalidated_at IS NULL
            JOIN entities e ON e.id = n.entity_id AND e.merged_into IS NULL
            LEFT JOIN entity_types et ON et.id = e.type_id
           ORDER BY n.distance + 0, n.id
-          LIMIT $4",
+          LIMIT ?",
     );
+    // OB 的 `?` 是位置参数：距离在 SELECT 与 ORDER BY 各出现一次，各绑一次
     let rows: Vec<Near> = sqlx::query_as(&sql)
+        .bind(Vector::from(query.to_vec()))
         .bind(kb_id)
         .bind(Vector::from(query.to_vec()))
         .bind((k * 4) as i64)
@@ -212,6 +220,9 @@ pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> App
     Ok(rows)
 }
 
-#[cfg(test)]
-#[path = "name_vectors_plan_tests.rs"]
-mod plan_tests;
+// [OB-TODO] 两个计划守卫依赖 PG 专有观测手段（EXPLAIN (ANALYZE, FORMAT JSON) 逐节点
+// 行数、pg_temp 影子表、generate_series/ANALYZE pg_temp、SET LOCAL enable_seqscan），
+// MySQL 模式没有等价物；待按 OB 的 EXPLAIN EXTENDED + 真实临时表重写并恢复。
+// #[cfg(test)]
+// #[path = "name_vectors_plan_tests.rs"]
+// mod plan_tests;

@@ -5,13 +5,13 @@
 //!
 //! Skipped without `UTOPIA_DATABASE_URL`. Builds and removes its own rows.
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn entity(pool: &PgPool, kb: Uuid, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, kb: Uuid, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -27,26 +27,26 @@ async fn an_exact_name_search_returns_only_that_entity() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, ty) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'exact-only-search-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'exact-only-search-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'exact-only-search-test')",
+        "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'exact-only-search-test')",
     )
     .bind(ws)
     .bind(org)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'exact-only-search-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'exact-only-search-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -55,7 +55,7 @@ async fn an_exact_name_search_returns_only_that_entity() -> anyhow::Result<()> {
 
     let run = async {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'file', 'File')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'file', 'File')",
         )
         .bind(ty)
         .bind(kb)
@@ -117,11 +117,11 @@ async fn an_exact_name_search_returns_only_that_entity() -> anyhow::Result<()> {
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

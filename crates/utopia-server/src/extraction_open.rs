@@ -25,7 +25,7 @@ use crate::extraction::{
     span_in_quote,
 };
 use crate::state::AppState;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::collections::{HashMap, HashSet};
 use utopia_core::models::{Document, KnowledgeBase, LlmSettings, Proposer};
 use utopia_extract::KnownEntity;
@@ -276,7 +276,7 @@ async fn call_and_parse_one_chunk(
 #[allow(clippy::too_many_arguments)]
 async fn apply_open_extraction(
     state: &AppState,
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
     chunk: &ChunkForExtract,
@@ -978,7 +978,7 @@ async fn embed_pending_names(
 /// 描述不是实体，只是一句话的一部分——所以描述先记在 `deferred` 里，第一条指到它的陈述
 /// 才把它建出来；同一篇里同一段描述只建一次（`described`）
 async fn place(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     local: &mut HashMap<String, Uuid>,
     known: &HashMap<String, Uuid>,

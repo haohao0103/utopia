@@ -165,7 +165,7 @@ impl Respond for Scripted {
 
 pub(super) struct Fx {
     state: AppState,
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     org: Uuid,
     kb: Uuid,
     user: User,
@@ -178,24 +178,24 @@ pub(super) async fn fixture(fake: Scripted) -> anyhow::Result<Option<Fx>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, uid) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'empty-reply-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'empty-reply-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'empty-reply-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'empty-reply-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'empty-reply-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'empty-reply-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -203,14 +203,14 @@ pub(super) async fn fixture(fake: Scripted) -> anyhow::Result<Option<Fx>> {
     .await?;
     sqlx::query(
         "INSERT INTO users(id,org_id,email,password_hash,display_name,is_admin)
-         VALUES($1,$2,$3,'','Empty Reply',TRUE)",
+         VALUES(?,?,?,'','Empty Reply',TRUE)",
     )
     .bind(uid)
     .bind(org)
     .bind(format!("empty-reply-{uid}@test.local"))
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES($1,$2,'viewer')")
+    sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES(?,?,'viewer')")
         .bind(kb)
         .bind(uid)
         .execute(&pool)
@@ -242,7 +242,7 @@ pub(super) async fn fixture(fake: Scripted) -> anyhow::Result<Option<Fx>> {
     };
     let search = Arc::new(utopia_search::SearchIndex::open(&dir.join("search"))?);
     let state = AppState::new(pool.clone(), &cfg, search, "test-only".into());
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
         .bind(uid)
         .fetch_one(&pool)
         .await?;
@@ -272,7 +272,7 @@ impl Fx {
             }),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("chat handler refused the request"))?;
+        .map_err(|e| anyhow::anyhow!("chat handler refused the request: {}", e.0))?;
         let body = axum::body::to_bytes(sse.into_response().into_body(), 4 * 1024 * 1024).await?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
@@ -281,7 +281,7 @@ impl Fx {
         Ok(sqlx::query_scalar(
             "SELECT m.content FROM conversation_messages m
                JOIN conversations c ON c.id = m.conversation_id
-              WHERE c.kb_id = $1 AND m.role = 'assistant'
+              WHERE c.kb_id = ? AND m.role = 'assistant'
               ORDER BY m.created_at DESC LIMIT 1",
         )
         .bind(self.kb)
@@ -294,7 +294,7 @@ impl Fx {
     }
 
     pub(super) async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -306,34 +306,39 @@ impl Fx {
     /// and never dropped, rejects marked bases: creating and dropping a trigger per test locks
     /// `conversation_messages` under every other test, and a queued `DROP TRIGGER` deadlocks
     /// with a test that holds a row lock while it reads messages.
+    /// OB supports compound trigger bodies with IF/EXISTS/SIGNAL (probe 17), so the PG
+    /// plpgsql function becomes a single BEFORE INSERT trigger; SIGNAL raises 1644.
     pub(super) async fn reject_answer_saves(&self) -> anyhow::Result<()> {
         static INSTALLED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
         INSTALLED
             .get_or_try_init(|| async {
-                sqlx::raw_sql(
-                    "SELECT pg_advisory_xact_lock(hashtext('test_reject_answer_save'));
-                     CREATE OR REPLACE FUNCTION test_reject_answer_save() RETURNS trigger
-                     LANGUAGE plpgsql AS $$ BEGIN
-                       IF NEW.role = 'assistant' AND EXISTS(
-                         SELECT 1 FROM conversations c JOIN knowledge_bases k ON k.id = c.kb_id
-                          WHERE c.id = NEW.conversation_id AND k.name = 'reject-answer-saves')
-                       THEN RAISE EXCEPTION 'private persistence diagnostic'; END IF;
-                       RETURN NEW;
-                     END $$;
-                     DO $$ BEGIN
-                       IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname = 'test_reject_answer_save'
-                                        AND tgrelid = 'conversation_messages'::regclass) THEN
-                         CREATE TRIGGER test_reject_answer_save BEFORE INSERT ON conversation_messages
-                           FOR EACH ROW EXECUTE FUNCTION test_reject_answer_save();
-                       END IF;
-                     END $$;",
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.triggers
+                      WHERE trigger_name = 'test_reject_answer_save'
+                        AND event_object_table = 'conversation_messages'",
                 )
-                .execute(&self.pool)
-                .await
-                .map(drop)
+                .fetch_one(&self.pool)
+                .await?;
+                if exists == 0 {
+                    sqlx::query(
+                        "CREATE TRIGGER test_reject_answer_save BEFORE INSERT ON conversation_messages
+                         FOR EACH ROW
+                         BEGIN
+                           IF NEW.role = 'assistant' AND EXISTS(
+                             SELECT 1 FROM conversations c JOIN knowledge_bases k ON k.id = c.kb_id
+                              WHERE c.id = NEW.conversation_id AND k.name = 'reject-answer-saves')
+                           THEN
+                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'private persistence diagnostic';
+                           END IF;
+                         END",
+                    )
+                    .execute(&self.pool)
+                    .await?;
+                }
+                anyhow::Ok(())
             })
             .await?;
-        sqlx::query("UPDATE knowledge_bases SET name = 'reject-answer-saves' WHERE id = $1")
+        sqlx::query("UPDATE knowledge_bases SET name = 'reject-answer-saves' WHERE id = ?")
             .bind(self.kb)
             .execute(&self.pool)
             .await?;
@@ -747,7 +752,7 @@ async fn finalization_recovers_once_from_existing_evidence_without_tools() -> an
             "same frozen evidence on repair"
         );
         let stored_exchange: serde_json::Value = sqlx::query_scalar(
-            "SELECT m.tool_exchange FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.kb_id=$1 AND m.role='assistant'"
+            "SELECT m.tool_exchange FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.kb_id=? AND m.role='assistant'"
         ).bind(f.kb).fetch_one(&f.pool).await?;
         let original: Vec<_> = stored_exchange
             .as_array()
@@ -818,9 +823,9 @@ async fn final_sources_include_document_citations_live_and_after_reload() -> any
         let Some(f) = fixture(Scripted::new(replies)).await? else {
             return Ok(());
         };
-        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES($1,$2,'target.md',repeat('0',64))")
+        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES(?,?,'target.md',repeat('0',64))")
             .bind(document).bind(f.kb).execute(&f.pool).await?;
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,0,'The planned target is 95%, not a measured result.')")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,0,'The planned target is 95%, not a measured result.')")
             .bind(Uuid::now_v7()).bind(f.kb).bind(document).execute(&f.pool).await?;
         let sse = f.ask("What is the documented target?").await?;
         assert!(sse.contains("event: done"), "{sse}");
@@ -839,7 +844,7 @@ async fn final_sources_include_document_citations_live_and_after_reload() -> any
         assert_eq!(sources.as_array().unwrap().len(), 1);
         assert_eq!(sources[0]["n"], 1);
         let stored: serde_json::Value = sqlx::query_scalar(
-            "SELECT m.sources FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.kb_id=$1 AND m.role='assistant'"
+            "SELECT m.sources FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.kb_id=? AND m.role='assistant'"
         ).bind(f.kb).fetch_one(&f.pool).await?;
         assert_eq!(sources, stored);
         assert_eq!(

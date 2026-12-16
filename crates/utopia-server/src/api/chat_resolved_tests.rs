@@ -10,7 +10,7 @@ fn args(value: serde_json::Value) -> &'static str {
 }
 
 async fn entity(f: &Fx, id: Uuid, ty: Uuid, name: &str) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES ($1,$2,$3,$4)")
+    sqlx::query("INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES (?,?,?,?)")
         .bind(id)
         .bind(f.kb)
         .bind(ty)
@@ -22,7 +22,7 @@ async fn entity(f: &Fx, id: Uuid, ty: Uuid, name: &str) -> anyhow::Result<()> {
 
 async fn entity_type(f: &Fx, key: &str, label: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES ($1,$2,$3,$4)")
+    sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,?,?)")
         .bind(id)
         .bind(f.kb)
         .bind(key)
@@ -37,7 +37,7 @@ async fn recorded(f: &Fx) -> anyhow::Result<Vec<Vec<String>>> {
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT m.resolved FROM conversation_messages m
            JOIN conversations c ON c.id = m.conversation_id
-          WHERE c.kb_id = $1 AND m.role = 'assistant'
+          WHERE c.kb_id = ? AND m.role = 'assistant'
           ORDER BY m.created_at",
     )
     .bind(f.kb)
@@ -81,7 +81,7 @@ async fn a_turn_remembers_the_entity_it_read_not_every_candidate() -> anyhow::Re
         "the search's candidates are not identified; the one read by id is"
     );
 
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = $1")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = ?")
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;

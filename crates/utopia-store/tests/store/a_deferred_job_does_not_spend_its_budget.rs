@@ -13,26 +13,42 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::Deferred;
 use utopia_store::jobs;
+
+/// 插一行「正在跑」的任务再整行读回来——OB 没有 `INSERT … RETURNING`
+async fn running_job(pool: &MySqlPool, payload: &str, attempts: i32) -> anyhow::Result<jobs::Job> {
+    let res = sqlx::query(
+        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+         VALUES ('extract_document', ?, 'running', ?, 3, now(6))",
+    )
+    .bind(payload)
+    .bind(attempts)
+    .execute(pool)
+    .await?;
+    Ok(sqlx::query_as(
+        "SELECT id, kind, payload, attempts, max_attempts, locked_at FROM jobs WHERE id = ?",
+    )
+    .bind(res.last_insert_id() as i64)
+    .fetch_one(pool)
+    .await?)
+}
 
 #[tokio::test]
 async fn a_deferred_job_does_not_spend_its_budget() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
 
     // 直接插一行「正在跑」的任务——attempts 已经由 `claim_one` 加过一次，
     // 这一关的语义是 `mark_failed(Deferred)` 写回时把它退回去。
-    let job: jobs::Job = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
-         VALUES ('extract_document', '{\"document_id\":\"00000000-0000-0000-0000-000000000000\"}',
-                 'running', 2, 3, now())
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+    let job = running_job(
+        &pool,
+        "{\"document_id\":\"00000000-0000-0000-0000-000000000000\"}",
+        2,
     )
-    .fetch_one(&pool)
     .await?;
     let id = job.id;
 
@@ -41,7 +57,7 @@ async fn a_deferred_job_does_not_spend_its_budget() -> anyhow::Result<()> {
     jobs::mark_failed(&pool, &job, &err).await?;
 
     let (status, attempts, last_error): (String, i32, String) =
-        sqlx::query_as("SELECT status, attempts, last_error FROM jobs WHERE id = $1")
+        sqlx::query_as("SELECT status, attempts, last_error FROM jobs WHERE id = ?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -54,7 +70,7 @@ async fn a_deferred_job_does_not_spend_its_budget() -> anyhow::Result<()> {
 
     // `run_at` 落在未来——不是「立刻又来抢锁」。
     let run_at: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT run_at FROM jobs WHERE id = $1")
+        sqlx::query_scalar("SELECT run_at FROM jobs WHERE id = ?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -68,17 +84,22 @@ async fn a_deferred_job_does_not_spend_its_budget() -> anyhow::Result<()> {
     // 第二次等待：同一个任务、同一段等待。**预算不烧**——
     // 这是与「限流重试」的关键区别。
     let err2 = anyhow!("waiting on ontology index").context(Deferred::new(Duration::from_secs(30)));
+    sqlx::query(
+        "UPDATE jobs SET status='running', attempts=attempts+1, locked_at=now(6)
+         WHERE id = ? AND status='queued'",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
     let job2: jobs::Job = sqlx::query_as(
-        "UPDATE jobs SET status='running', attempts=attempts+1, locked_at=now()
-         WHERE id=$1 AND status='queued'
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+        "SELECT id, kind, payload, attempts, max_attempts, locked_at FROM jobs WHERE id = ?",
     )
     .bind(id)
     .fetch_one(&pool)
     .await?;
     jobs::mark_failed(&pool, &job2, &err2).await?;
     let (status2, attempts2, _): (String, i32, String) =
-        sqlx::query_as("SELECT status, attempts, last_error FROM jobs WHERE id = $1")
+        sqlx::query_as("SELECT status, attempts, last_error FROM jobs WHERE id = ?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -86,7 +107,7 @@ async fn a_deferred_job_does_not_spend_its_budget() -> anyhow::Result<()> {
     assert_eq!(attempts2, 1, "第二次认领再 Deferred 不应消耗重试预算");
 
     // 收尾：避免污染下一次跑（其它测试共享同一个库）
-    sqlx::query("DELETE FROM jobs WHERE id = $1")
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
         .bind(id)
         .execute(&pool)
         .await?;
@@ -100,15 +121,13 @@ async fn terminal_wins_over_deferred_when_both_attached() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
 
-    let job: jobs::Job = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
-         VALUES ('extract_document', '{\"document_id\":\"00000000-0000-0000-0000-000000000000\"}',
-                 'running', 1, 3, now())
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+    let job = running_job(
+        &pool,
+        "{\"document_id\":\"00000000-0000-0000-0000-000000000000\"}",
+        1,
     )
-    .fetch_one(&pool)
     .await?;
     let id = job.id;
 
@@ -118,7 +137,7 @@ async fn terminal_wins_over_deferred_when_both_attached() -> anyhow::Result<()> 
     jobs::mark_failed(&pool, &job, &err).await?;
 
     let (status, attempts): (String, i32) =
-        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = $1")
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = ?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -126,7 +145,7 @@ async fn terminal_wins_over_deferred_when_both_attached() -> anyhow::Result<()> 
     // attempts 不会被退回去——`failed` 走的是另一条 SQL 路径。
     assert_eq!(attempts, 1);
 
-    sqlx::query("DELETE FROM jobs WHERE id = $1")
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
         .bind(id)
         .execute(&pool)
         .await?;
@@ -140,49 +159,43 @@ async fn a_wait_past_its_window_is_a_failure() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
 
     // 第一次挂回去时记下开始等的时刻
-    let job: jobs::Job = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
-         VALUES ('extract_document', '{}', 'running', 1, 3, now())
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
-    )
-    .fetch_one(&pool)
-    .await?;
+    let job = running_job(&pool, "{}", 1).await?;
     let fresh = job.id;
     let err = anyhow!("waiting on ontology index").context(Deferred::new(Duration::from_secs(30)));
     jobs::mark_failed(&pool, &job, &err).await?;
     let since: Option<String> =
-        sqlx::query_scalar("SELECT payload->>'deferred_since' FROM jobs WHERE id = $1")
+        sqlx::query_scalar("SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.deferred_since')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM jobs WHERE id = ?")
             .bind(fresh)
             .fetch_one(&pool)
             .await?;
     assert!(since.is_some(), "第一次等待应当记下 deferred_since");
 
     // 已经等过了期限：不再退回 attempts，走普通退避
-    let job: jobs::Job = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
-         VALUES ('extract_document',
-                 jsonb_build_object('deferred_since', (now() - make_interval(secs => $1::float8))::text),
-                 'running', 1, 3, now())
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+    // OB 没有 jsonb_build_object / make_interval：deferred_since 按 `mark_failed` 写回的
+    // 同一种 RFC3339 文本在 Rust 里算好再塞进 payload
+    let stale_since =
+        chrono::Utc::now() - chrono::Duration::seconds(jobs::DEFER_WINDOW_SECS + 60);
+    let job = running_job(
+        &pool,
+        &serde_json::json!({ "deferred_since": stale_since.to_rfc3339() }).to_string(),
+        1,
     )
-    .bind((jobs::DEFER_WINDOW_SECS + 60) as f64)
-    .fetch_one(&pool)
     .await?;
     let stale = job.id;
     jobs::mark_failed(&pool, &job, &err).await?;
     let (status, attempts): (String, i32) =
-        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = $1")
+        sqlx::query_as("SELECT status, attempts FROM jobs WHERE id = ?")
             .bind(stale)
             .fetch_one(&pool)
             .await?;
     assert_eq!(status, "queued", "还有预算，按退避重排");
     assert_eq!(attempts, 1, "过了期限的等待要烧预算，attempts 不再退回");
 
-    sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
-        .bind(vec![fresh, stale])
+    sqlx::query("DELETE FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+        .bind(utopia_store::json_array(&vec![fresh, stale]))
         .execute(&pool)
         .await?;
     Ok(())

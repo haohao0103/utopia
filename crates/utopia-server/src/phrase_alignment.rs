@@ -229,7 +229,7 @@ fn settled(
 /// 的规矩），已经由本体按同一条关系判过的不重写——判定时刻和回归记录不该随每次推送翻新。
 /// 返回写下的判定数
 pub(crate) async fn bind_declared(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
 ) -> anyhow::Result<usize> {
@@ -723,31 +723,31 @@ pub async fn align_phrases_reasking(
         .await?;
         return Ok(());
     }
-    // 一个库同时只跑一份，理由同类别词对齐（并行跑会把端点打出 502）
-    let mut guard = pool.acquire().await?;
-    let locked: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('align_phrases'), hashtext($1))")
-            .bind(kb_id.to_string())
-            .fetch_one(&mut *guard)
-            .await?;
-    if !locked {
-        // 正在跑的那份结束时会自己看一眼有没有新东西（见 align_phrases_locked 末尾）；这里
-        // 不排——排回去会和跑着的那份互相踢成死循环
-        tracing::info!(%kb_id, "短语对齐已有一份在跑，这次跳过");
-        return Ok(());
+    // 一个库同时只跑一份，理由同类别词对齐（并行跑会把端点打出 502）。
+    // 租约锁（见 utopia_store::locks）：后台续租，跑完放锁
+    let ran = utopia_store::locks::with_lease(
+        pool,
+        "align_phrases",
+        &kb_id.to_string(),
+        10,
+        align_phrases_locked(state, kb_id, reask, &settings, &client),
+    )
+    .await?;
+    match ran {
+        Some(result) => result,
+        None => {
+            // 正在跑的那份结束时会自己看一眼有没有新东西（见 align_phrases_locked 末尾）；这里
+            // 不排——排回去会和跑着的那份互相踢成死循环
+            tracing::info!(%kb_id, "短语对齐已有一份在跑，这次跳过");
+            Ok(())
+        }
     }
-    let result = align_phrases_locked(state, kb_id, reask, &settings, &client).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('align_phrases'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *guard)
-        .await;
-    result
 }
 
 /// 对齐收尾：没绑上的形状够多，叫本体代理来看（0061 决定 2）。代理自己跳过提过的，
 /// 所以这里只数不筛；一分钟的去抖让连着几篇文档只叫一次。有属性没属性都从这里过——
 /// 空本体的签名全判「没有」，正是代理该来的时候
-async fn queue_ontology_agent_if_unbound(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<()> {
+async fn queue_ontology_agent_if_unbound(pool: &sqlx::MySqlPool, kb_id: Uuid) -> anyhow::Result<()> {
     let unbound = phrase_bindings::bindings(pool, kb_id)
         .await?
         .iter()
@@ -1278,9 +1278,9 @@ async fn align_phrases_locked(
                 continue;
             }
             let previous: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT votes FROM phrase_bindings WHERE kb_id=$1 AND phrase=$2
-             AND subject_type_id IS NOT DISTINCT FROM $3
-             AND object_type_id IS NOT DISTINCT FROM $4 AND object_is_value=$5",
+                "SELECT votes FROM phrase_bindings WHERE kb_id=? AND phrase=?
+             AND (subject_type_id <=> ?)
+             AND (object_type_id <=> ?) AND object_is_value=?",
             )
             .bind(kb_id)
             .bind(&s.phrase)

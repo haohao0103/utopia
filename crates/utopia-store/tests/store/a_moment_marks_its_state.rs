@@ -23,7 +23,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::errata::{self, ActionInput, Candidate, Proposed};
 use utopia_store::graph::{self, Validity};
 use utopia_store::materialize::{materialize, Outcome};
@@ -70,7 +70,7 @@ fn ending(at: DateTime<Utc>) -> Validity<'static> {
 /// 一个库：person、organization；works_for（状态）、acquired（事件）；Lin Zhao、
 /// Meridian Systems、Aster Labs
 struct Base {
-    pool: PgPool,
+    pool: MySqlPool,
     org: Uuid,
     kb: Uuid,
     person: Uuid,
@@ -83,26 +83,26 @@ struct Base {
 }
 
 impl Base {
-    async fn new(pool: &PgPool) -> anyhow::Result<Self> {
+    async fn new(pool: &MySqlPool) -> anyhow::Result<Self> {
         let ids: Vec<Uuid> = (0..10).map(|_| Uuid::now_v7()).collect();
         let (org, ws, kb, person, company) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
         let (works_for, acquired, lin, meridian, aster) = (ids[5], ids[6], ids[7], ids[8], ids[9]);
         // Only locally generated UUIDs are interpolated into fixture SQL.
-        sqlx::raw_sql(&format!(
-            "INSERT INTO organizations (id, name) VALUES ('{org}', 'a-moment-marks-its-state');
-             INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'a-moment-marks-its-state');
+    sqlx::raw_sql(&format!(
+            "INSERT INTO organizations (id, name) VALUES (UUID_TO_BIN('{org}'), 'a-moment-marks-its-state');
+             INSERT INTO workspaces (id, org_id, name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'), 'a-moment-marks-its-state');
              INSERT INTO knowledge_bases (id, workspace_id, name)
-                  VALUES ('{kb}', '{ws}', 'a-moment-marks-its-state');
-             INSERT INTO entity_types (id, kb_id, key, label, color, shape) VALUES
-                 ('{person}', '{kb}', 'person', 'person', '#7fd0ff', 'circle'),
-                 ('{company}', '{kb}', 'organization', 'organization', '#7fd0ff', 'circle');
-             INSERT INTO relation_types (id, kb_id, key, label, temporal) VALUES
-                 ('{works_for}', '{kb}', 'works_for', 'works for', 'state'),
-                 ('{acquired}', '{kb}', 'acquired', 'acquired', 'event');
-             INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-                 ('{lin}', '{kb}', '{person}', 'Lin Zhao'),
-                 ('{meridian}', '{kb}', '{company}', 'Meridian Systems'),
-                 ('{aster}', '{kb}', '{company}', 'Aster Labs');"
+                  VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'), 'a-moment-marks-its-state');
+             INSERT INTO entity_types (id, kb_id, `key`, label, color, shape) VALUES
+                 (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'), 'person', 'person', '#7fd0ff', 'circle'),
+                 (UUID_TO_BIN('{company}'),UUID_TO_BIN('{kb}'), 'organization', 'organization', '#7fd0ff', 'circle');
+             INSERT INTO relation_types (id, kb_id, `key`, label, temporal) VALUES
+                 (UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{kb}'), 'works_for', 'works for', 'state'),
+                 (UUID_TO_BIN('{acquired}'),UUID_TO_BIN('{kb}'), 'acquired', 'acquired', 'event');
+             INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES
+                 (UUID_TO_BIN('{lin}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Lin Zhao', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{meridian}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Meridian Systems', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{aster}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Aster Labs', CAST('{{}}' AS JSON));"
         ))
         .execute(pool)
         .await?;
@@ -157,19 +157,12 @@ impl Base {
             "INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase, confidence,
                                 valid_from, valid_from_precision, valid_from_grade,
                                 valid_to, valid_to_precision)
-             VALUES ($1, $2, $3, $4, 'open', $5, 0.9,
-                     $6, CASE WHEN $6 IS NULL THEN NULL ELSE $8 END,
-                     CASE WHEN $6 IS NULL THEN NULL ELSE 'A' END,
-                     $7, CASE WHEN $7 IS NULL THEN NULL ELSE $8 END)",
+             VALUES (?, ?, ?, ?, 'open', ?, 0.9,
+                     ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END,
+                     CASE WHEN ? IS NULL THEN NULL ELSE 'A' END,
+                     ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END)",
         )
-        .bind(id)
-        .bind(self.kb)
-        .bind(self.lin)
-        .bind(object)
-        .bind(phrase)
-        .bind(from)
-        .bind(to)
-        .bind(precision)
+        .bind(id).bind(self.kb).bind(self.lin).bind(object).bind(phrase).bind((from).clone()).bind((from).clone()).bind((precision).clone()).bind((from).clone()).bind((to).clone()).bind((to).clone()).bind((precision).clone())
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -190,10 +183,9 @@ impl Base {
         sqlx::query(
             "INSERT INTO phrase_bindings
                  (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,
-                  relation_type_id, direction, status, marks)
-             VALUES ($1, $2, $3, $4, $5, false, $6, 'forward', 'bound', $7)
-             ON CONFLICT (kb_id, phrase, subject_type_id, object_type_id, object_is_value)
-             DO UPDATE SET marks = EXCLUDED.marks",
+                  relation_type_id, direction, status, marks, examples)
+             VALUES (?, ?, ?, ?, ?, false, ?, 'forward', 'bound', ?, CAST('[]' AS JSON))
+             ON DUPLICATE KEY UPDATE marks = VALUES(marks)",
         )
         .bind(Uuid::now_v7())
         .bind(self.kb)
@@ -215,15 +207,9 @@ impl Base {
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer,
                                 valid_from, valid_from_precision, valid_to, valid_to_precision,
                                 confidence, from_statement_id)
-             VALUES ($1, $2, $3, $4, $5, 'typed', $6, 'day', $6, 'day', 0.9, $7)",
+             VALUES (?, ?, ?, ?, ?, 'typed', ?, 'day', ?, 'day', 0.9, ?)",
         )
-        .bind(id)
-        .bind(self.kb)
-        .bind(self.lin)
-        .bind(self.works_for)
-        .bind(object)
-        .bind(day())
-        .bind(statement)
+        .bind(id).bind(self.kb).bind(self.lin).bind(self.works_for).bind(object).bind((day()).clone()).bind((day()).clone()).bind(statement)
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -237,9 +223,9 @@ impl Base {
             "SELECT t.valid_from, t.valid_to,
                     (SELECT count(*) FROM typed_fact_sources s WHERE s.fact_id = t.id)
                FROM facts t
-              WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
-                AND t.object_id = $2
-              ORDER BY t.valid_from NULLS FIRST, t.valid_to NULLS LAST",
+              WHERE t.kb_id = ? AND t.layer = 'typed' AND t.invalidated_at IS NULL
+                AND t.object_id = ?
+              ORDER BY (t.valid_from IS NOT NULL), t.valid_from, (t.valid_to IS NULL), t.valid_to",
         )
         .bind(self.kb)
         .bind(self.meridian)
@@ -274,7 +260,7 @@ impl Base {
 
     async fn live(&self, fact: Uuid) -> anyhow::Result<(bool, Option<DateTime<Utc>>)> {
         Ok(
-            sqlx::query_as("SELECT invalidated_at IS NULL, valid_to FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT invalidated_at IS NULL, valid_to FROM facts WHERE id = ?")
                 .bind(fact)
                 .fetch_one(&self.pool)
                 .await?,
@@ -297,7 +283,7 @@ impl Base {
     }
 
     async fn remove(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -305,11 +291,11 @@ impl Base {
     }
 }
 
-async fn pool() -> anyhow::Result<Option<PgPool>> {
+async fn pool() -> anyhow::Result<Option<MySqlPool>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    Ok(Some(PgPool::connect(&url).await?))
+    Ok(Some(utopia_store::test_db::pool(&url).await?))
 }
 
 fn refused_as_empty(e: &utopia_core::AppError) -> bool {
@@ -461,11 +447,9 @@ async fn a_row_that_held_at_no_moment_is_computed_again() -> anyhow::Result<()> 
         base.bind("works for", None).await?;
         let computed = base.empty_row(base.meridian, Some(joined)).await?;
         sqlx::query(
-            "INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2), ($1, $3)",
+            "INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES (?, ?), (?, ?)",
         )
-        .bind(computed)
-        .bind(joined)
-        .bind(works)
+        .bind((computed).clone()).bind(joined).bind((computed).clone()).bind(works)
         .execute(&pool)
         .await?;
         let by_hand = base.empty_row(base.aster, None).await?;
@@ -708,14 +692,14 @@ async fn a_revision_cannot_take_a_time_that_holds_at_no_moment() -> anyhow::Resu
         let text = "Lin Zhao joined Aster Labs on 2023-06-01.";
         let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'offer.txt', 'x')",
+            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, 'offer.txt', 'x')",
         )
         .bind(doc)
         .bind(kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
         )
         .bind(chunk)
         .bind(kb)
@@ -770,8 +754,8 @@ async fn a_revision_cannot_take_a_time_that_holds_at_no_moment() -> anyhow::Resu
         sqlx::query(
             "INSERT INTO errata_actions (id, kb_id, run_id, document_id, fact_id, predicate_id,
                                          action, reason, quote, proposed, status)
-             VALUES ($1, $2, $3, $4, $5, $6, 'revise', 'held before the upgrade',
-                     'Lin Zhao joined Aster Labs', $7, 'held')",
+             VALUES (?, ?, ?, ?, ?, ?, 'revise', 'held before the upgrade',
+                     'Lin Zhao joined Aster Labs', ?, 'held')",
         )
         .bind(held)
         .bind(kb)
@@ -795,7 +779,7 @@ async fn a_revision_cannot_take_a_time_that_holds_at_no_moment() -> anyhow::Resu
             (true, Some(day())),
             "the old row is not retracted first"
         );
-        let status: String = sqlx::query_scalar("SELECT status FROM errata_actions WHERE id = $1")
+        let status: String = sqlx::query_scalar("SELECT status FROM errata_actions WHERE id = ?")
             .bind(held)
             .fetch_one(&pool)
             .await?;
@@ -871,9 +855,9 @@ async fn a_rule_reads_a_start_date_but_not_a_single_date() -> anyhow::Result<()>
         for phrase in ["was hired by", "signed with"] {
             sqlx::query(
                 "INSERT INTO implication_rules
-                     (id, kb_id, trigger, phrase, subject_type_id, object_type_id, object_is_value,
-                      conclude_property_id, status, decided_by)
-                 VALUES ($1, $2, 'phrase', $3, $4, $5, false, $6, 'approved', 'person')",
+                     (id, kb_id, `trigger`, phrase, subject_type_id, object_type_id, object_is_value,
+                      conclude_property_id, status, decided_by, examples)
+                 VALUES (?, ?, 'phrase', ?, ?, ?, false, ?, 'approved', 'person', CAST('[]' AS JSON))",
             )
             .bind(Uuid::now_v7())
             .bind(base.kb)
@@ -888,7 +872,7 @@ async fn a_rule_reads_a_start_date_but_not_a_single_date() -> anyhow::Result<()>
         assert_eq!(outcome.implied, 1, "{outcome:?}");
         let rows: Vec<ImpliedRow> = sqlx::query_as(
             "SELECT valid_from, valid_to, implied FROM facts
-              WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL",
+              WHERE kb_id = ? AND layer = 'typed' AND invalidated_at IS NULL",
         )
         .bind(base.kb)
         .fetch_all(&pool)
@@ -926,9 +910,9 @@ async fn a_row_a_person_set_to_a_single_date_is_not_retired() -> anyhow::Result<
             let rule = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO implication_rules
-                     (id, kb_id, trigger, phrase, subject_type_id, object_type_id, object_is_value,
-                      conclude_property_id, status, decided_by)
-                 VALUES ($1, $2, 'phrase', $3, $4, $5, false, $6, 'approved', 'person')",
+                     (id, kb_id, `trigger`, phrase, subject_type_id, object_type_id, object_is_value,
+                      conclude_property_id, status, decided_by, examples)
+                 VALUES (?, ?, 'phrase', ?, ?, ?, false, ?, 'approved', 'person', CAST('[]' AS JSON))",
             )
             .bind(rule)
             .bind(base.kb)
@@ -945,7 +929,7 @@ async fn a_row_a_person_set_to_a_single_date_is_not_retired() -> anyhow::Result<
             let pool = pool.clone();
             async move {
                 let id: Uuid = sqlx::query_scalar(&format!(
-                    "SELECT fact_id FROM {table} WHERE statement_id = $1"
+                    "SELECT fact_id FROM {table} WHERE statement_id = ?"
                 ))
                 .bind(statement)
                 .fetch_one(&pool)
@@ -959,9 +943,9 @@ async fn a_row_a_person_set_to_a_single_date_is_not_retired() -> anyhow::Result<
         // 人把两行都改成那一天：不变量出现之前 `correct_interval` 就这样写，行带着它的来源
         sqlx::query(
             "UPDATE facts SET valid_to = valid_from, valid_to_precision = valid_from_precision
-              WHERE id = ANY($1)",
+              WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
         )
-        .bind(vec![typed, implied])
+        .bind(utopia_store::json_array(&vec![typed, implied]))
         .execute(&pool)
         .await?;
         let copied = Uuid::now_v7();
@@ -969,18 +953,13 @@ async fn a_row_a_person_set_to_a_single_date_is_not_retired() -> anyhow::Result<
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer,
                                 valid_from, valid_from_precision, valid_to, valid_to_precision,
                                 confidence, implied)
-             VALUES ($1, $2, $3, $4, $5, 'typed', $6, 'day', $6, 'day', 0.9, true)",
+             VALUES (?, ?, ?, ?, ?, 'typed', ?, 'day', ?, 'day', 0.9, true)",
         )
-        .bind(copied)
-        .bind(base.kb)
-        .bind(base.lin)
-        .bind(base.works_for)
-        .bind(base.meridian)
-        .bind(day())
+        .bind(copied).bind(base.kb).bind(base.lin).bind(base.works_for).bind(base.meridian).bind((day()).clone()).bind((day()).clone())
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id) VALUES ($1, $2, $3)",
+            "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id) VALUES (?, ?, ?)",
         )
         .bind(copied)
         .bind(rules[1])
@@ -1064,7 +1043,7 @@ async fn a_coarse_end_closes_a_row_that_starts_inside_its_period() -> anyhow::Re
             marks.push(
                 sqlx::query_scalar(
                     "SELECT end_after_period FROM facts
-                      WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL",
+                      WHERE kb_id = ? AND layer = 'typed' AND invalidated_at IS NULL",
                 )
                 .bind(base.kb)
                 .fetch_all(&pool)
@@ -1161,13 +1140,10 @@ async fn one_end_named_two_ways_is_marked() -> anyhow::Result<()> {
         };
         let (cobalt, dune) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name)
-                  VALUES ($1, $2, $3, 'Cobalt'), ($4, $2, $3, 'Dune')",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs)
+                  VALUES (?, ?, ?, 'Cobalt', CAST('{}' AS JSON)), (?, ?, ?, 'Dune', CAST('{}' AS JSON))",
         )
-        .bind(cobalt)
-        .bind(base.kb)
-        .bind(base.company)
-        .bind(dune)
+        .bind(cobalt).bind((base.kb).clone()).bind((base.company).clone()).bind(dune).bind((base.kb).clone()).bind((base.company).clone())
         .execute(&pool)
         .await?;
         for (object, end) in [(base.meridian, until_2025), (base.aster, ending(next_year))] {
@@ -1199,7 +1175,7 @@ async fn one_end_named_two_ways_is_marked() -> anyhow::Result<()> {
                     (SELECT count(*) FROM facts g WHERE g.layer = 'typed'
                         AND g.object_id = f.object_id AND g.invalidated_at IS NOT NULL)
                FROM facts f JOIN entities o ON o.id = f.object_id
-              WHERE f.kb_id = $1 AND f.layer = 'typed' AND f.invalidated_at IS NULL
+              WHERE f.kb_id = ? AND f.layer = 'typed' AND f.invalidated_at IS NULL
               ORDER BY 1",
         )
         .bind(base.kb)
@@ -1232,7 +1208,7 @@ async fn a_drawn_end_the_text_names_as_a_period_is_marked() -> anyhow::Result<()
     let base = Base::new(&pool).await?;
     let run = async {
         let next_year = t("2025-01-01T00:00:00Z");
-        sqlx::query("UPDATE relation_types SET functional = true WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET functional = 1 WHERE id = ?")
             .bind(base.works_for)
             .execute(&pool)
             .await?;
@@ -1245,7 +1221,7 @@ async fn a_drawn_end_the_text_names_as_a_period_is_marked() -> anyhow::Result<()
         let end = || {
             sqlx::query_as::<_, (String, bool, bool)>(
                 "SELECT valid_to_precision, end_derived, end_after_period FROM facts
-                  WHERE object_id = $1 AND invalidated_at IS NULL",
+                  WHERE object_id = ? AND invalidated_at IS NULL",
             )
             .bind(base.meridian)
             .fetch_one(&pool)
@@ -1290,16 +1266,16 @@ async fn a_marked_end_rides_through_a_rehome_and_a_revision() -> anyhow::Result<
         let (company, lin, works_for) = (base.company, base.lin, base.works_for);
         // Only locally generated UUIDs are interpolated into fixture SQL.
         sqlx::raw_sql(&format!(
-            "UPDATE facts SET end_after_period = TRUE WHERE id = '{row}';
-             INSERT INTO entities (id, kb_id, type_id, canonical_name)
-                  VALUES ('{cobalt}', '{kb}', '{company}', 'Cobalt');
+            "UPDATE facts SET end_after_period = 1 WHERE id = UUID_TO_BIN('{row}');
+             INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs)
+                  VALUES (UUID_TO_BIN('{cobalt}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Cobalt', CAST('{{}}' AS JSON));
              INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer, confidence,
                                 valid_from, valid_from_precision, valid_to, valid_to_precision,
                                 end_derived)
-                  VALUES ('{drawn}', '{kb}', '{lin}', '{works_for}', '{cobalt}', 'typed', 0.9,
+                  VALUES (UUID_TO_BIN('{drawn}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{lin}'),UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{cobalt}'), 'typed', 0.9,
                           '2024-03-01T00:00:00Z', 'day', '2025-01-01T00:00:00Z', 'day', TRUE);
              INSERT INTO documents (id, kb_id, filename, sha256)
-                  VALUES ('{doc}', '{kb}', 'cv.txt', 'x');"
+                  VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'), 'cv.txt', 'x');"
         ))
         .execute(&pool)
         .await?;
@@ -1330,7 +1306,7 @@ async fn a_marked_end_rides_through_a_rehome_and_a_revision() -> anyhow::Result<
         // 一行的标记，和它取代的是哪一行
         let read = |id: Uuid| {
             sqlx::query_as::<_, (bool, Option<Uuid>)>(
-                "SELECT end_after_period, supersedes FROM facts WHERE id = $1",
+                "SELECT end_after_period, supersedes FROM facts WHERE id = ?",
             )
             .bind(id)
             .fetch_one(&pool)
@@ -1391,7 +1367,7 @@ async fn closing_a_simultaneous_conflict_at_its_own_start_is_refused() -> anyhow
     };
     let base = Base::new(&pool).await?;
     let run = async {
-        sqlx::query("UPDATE relation_types SET functional = true WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET functional = 1 WHERE id = ?")
             .bind(base.works_for)
             .execute(&pool)
             .await?;
@@ -1507,14 +1483,14 @@ async fn a_row_a_person_wrote_is_kept_when_a_single_date_merged_into_it() -> any
             "one merged into the person's row, one computed: {outcome:?}"
         );
         let computed: Uuid =
-            sqlx::query_scalar("SELECT fact_id FROM typed_fact_sources WHERE statement_id = $1")
+            sqlx::query_scalar("SELECT fact_id FROM typed_fact_sources WHERE statement_id = ?")
                 .bind(to_aster)
                 .fetch_one(&pool)
                 .await?;
         let (from_statement, links): (Option<Uuid>, i64) = sqlx::query_as(
             "SELECT from_statement_id,
                     (SELECT count(*) FROM typed_fact_sources WHERE fact_id = f.id)
-               FROM facts f WHERE id = $1",
+               FROM facts f WHERE id = ?",
         )
         .bind(by_hand)
         .fetch_one(&pool)
@@ -1526,7 +1502,7 @@ async fn a_row_a_person_wrote_is_kept_when_a_single_date_merged_into_it() -> any
         );
 
         // 本体页上把 acquired 改成状态
-        sqlx::query("UPDATE relation_types SET temporal = 'state' WHERE id = $1")
+        sqlx::query("UPDATE relation_types SET temporal = 'state' WHERE id = ?")
             .bind(base.acquired)
             .execute(&pool)
             .await?;

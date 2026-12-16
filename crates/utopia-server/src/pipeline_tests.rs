@@ -33,12 +33,13 @@ use wiremock::{
 
 /// 正文 → 向量：长度、首字符、字节和取模、常数 1。四维就够分辨每一条
 fn vector_of(text: &str) -> Vec<f32> {
-    vec![
+    // OB 的向量列维度写死（VECTOR(1024)），不足维直接报 7600 / 1210
+    utopia_store::test_db::padded_vec(&[
         text.chars().count() as f32,
         text.chars().next().map(|c| c as u32 as f32).unwrap_or(0.0),
         (text.bytes().map(u32::from).sum::<u32>() % 97) as f32,
         1.0,
-    ]
+    ])
 }
 
 /// 假嵌入端点。`short_by` 每批少回几条；`fail_request` 第几个请求回 500；`delay` 每个响应压多久。
@@ -89,7 +90,7 @@ impl Respond for FakeEmbed {
 }
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: crate::state::AppState,
     server: MockServer,
     fake: FakeEmbed,
@@ -103,18 +104,18 @@ async fn fixture(fake: FakeEmbed) -> anyhow::Result<Option<Fx>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'pipeline-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'pipeline-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'pipeline-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'pipeline-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'pipeline-test')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'pipeline-test')")
         .bind(kb)
         .bind(ws)
         .execute(&pool)
@@ -161,7 +162,7 @@ impl Fx {
     async fn document_with_chunks(&self, n: usize) -> anyhow::Result<Uuid> {
         let doc = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES($1,$2,'m.md',$3,'ready')",
+            "INSERT INTO documents(id,kb_id,filename,sha256,status) VALUES(?,?,'m.md',?,'ready')",
         )
         .bind(doc)
         .bind(self.kb)
@@ -169,7 +170,7 @@ impl Fx {
         .execute(&self.pool)
         .await?;
         for seq in 0..n {
-            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,$4,$5)")
+            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,?,?)")
                 .bind(Uuid::now_v7())
                 .bind(self.kb)
                 .bind(doc)
@@ -219,7 +220,7 @@ impl Fx {
 
     async fn alerts(&self, kind: &str) -> anyhow::Result<Vec<serde_json::Value>> {
         Ok(sqlx::query_scalar(
-            "SELECT detail FROM alerts WHERE kb_id = $1 AND kind = $2 ORDER BY created_at",
+            "SELECT detail FROM alerts WHERE kb_id = ? AND kind = ? ORDER BY created_at",
         )
         .bind(self.kb)
         .bind(kind)
@@ -238,16 +239,21 @@ impl Fx {
 
     /// (正文, 向量) 按 seq；向量为空就是没嵌
     async fn stored(&self, doc: Uuid) -> anyhow::Result<Vec<(String, Option<Vec<f32>>)>> {
-        Ok(sqlx::query_as(
-            "SELECT text, embedding::real[] FROM chunks WHERE document_id = $1 ORDER BY seq",
+        // OB 的 VECTOR 列走 MySQL 协议是 JSON 数组文本，没有数组类型
+        let rows: Vec<(String, Option<utopia_core::Vector>)> = sqlx::query_as(
+            "SELECT text, embedding FROM chunks WHERE document_id = ? ORDER BY seq",
         )
         .bind(doc)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, v)| (t, v.map(|v| v.to_vec())))
+            .collect())
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -375,14 +381,13 @@ async fn a_large_statements_payload_is_searchable_without_embedding() -> anyhow:
         .document_with_bytes("observation.json", payload.to_string().as_bytes())
         .await?;
     let source = Uuid::now_v7();
-    sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES($1,$2,'statements','sensor')")
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name, config) VALUES(?,?,'statements','sensor', CAST('{}' AS JSON))")
         .bind(source)
         .bind(f.kb)
         .execute(&f.pool)
         .await?;
-    sqlx::query("UPDATE documents SET source_id = $2 WHERE id = $1")
-        .bind(doc)
-        .bind(source)
+    sqlx::query("UPDATE documents SET source_id = ? WHERE id = ?")
+        .bind(source).bind(doc)
         .execute(&f.pool)
         .await?;
 
@@ -530,20 +535,48 @@ async fn replace_document_text(f: &Fx, doc: Uuid, text: &str) -> anyhow::Result<
 }
 
 async fn processing_snapshot(f: &Fx, doc: Uuid) -> anyhow::Result<serde_json::Value> {
-    Ok(sqlx::query_scalar(
-        "SELECT jsonb_build_object(
-            'document', (SELECT to_jsonb(d) FROM documents d WHERE d.id = $1),
-            'chunks', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.seq, c.id), '[]')
-                         FROM chunks c WHERE c.document_id = $1 AND c.superseded_at IS NULL),
-            'jobs', (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.id), '[]')
-                       FROM jobs j WHERE j.payload->>'document_id' = $1::text),
-            'alerts', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.id), '[]')
-                         FROM alerts a WHERE a.kb_id = $2))",
+    use utopia_store::test_db::{json_array, rows_json_sql};
+    use sqlx::types::Json;
+    type Row = Json<serde_json::Value>;
+    // OB 没有 to_jsonb / jsonb_agg / $1：逐表取整行 JSON，形状与 PG 版一致
+    let document_sql = rows_json_sql(&f.pool, "documents", "id = ?", "id").await?;
+    let document: Option<Row> = sqlx::query_scalar(&document_sql)
+        .bind(doc)
+        .fetch_optional(&f.pool)
+        .await?;
+    let chunks_sql = rows_json_sql(
+        &f.pool,
+        "chunks",
+        "document_id = ? AND superseded_at IS NULL",
+        "seq, id",
     )
-    .bind(doc)
-    .bind(f.kb)
-    .fetch_one(&f.pool)
-    .await?)
+    .await?;
+    let chunks: Vec<Row> = sqlx::query_scalar(&chunks_sql)
+        .bind(doc)
+        .fetch_all(&f.pool)
+        .await?;
+    let jobs_sql = rows_json_sql(
+        &f.pool,
+        "jobs",
+        "(CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
+        "id",
+    )
+    .await?;
+    let jobs: Vec<Row> = sqlx::query_scalar(&jobs_sql)
+        .bind(doc.to_string())
+        .fetch_all(&f.pool)
+        .await?;
+    let alerts_sql = rows_json_sql(&f.pool, "alerts", "kb_id = ?", "id").await?;
+    let alerts: Vec<Row> = sqlx::query_scalar(&alerts_sql)
+        .bind(f.kb)
+        .fetch_all(&f.pool)
+        .await?;
+    Ok(serde_json::json!({
+        "document": document.map(|row| row.0).unwrap_or(serde_json::Value::Null),
+        "chunks": json_array(chunks),
+        "jobs": json_array(jobs),
+        "alerts": json_array(alerts),
+    }))
 }
 
 async fn late_embedding_preserves_newer_revision(
@@ -560,7 +593,7 @@ async fn late_embedding_preserves_newer_revision(
     let original_text = String::from_utf8(f.state.blob.get(&original.sha256).await?)?;
     let (resume, old, server) = pause_embedding(&f, doc, fail_old).await?;
     let old_chunks: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM chunks WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+        "SELECT id FROM chunks WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(&f.pool)
@@ -583,7 +616,7 @@ async fn late_embedding_preserves_newer_revision(
         assert!(versions.last().expect("the document has a version").version > original_version);
         let current_chunks: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM chunks
-              WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+              WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
         )
         .bind(doc)
         .fetch_all(&f.pool)
@@ -598,7 +631,7 @@ async fn late_embedding_preserves_newer_revision(
 
     // 新版抽取也已完成，旧任务不能再把它改成 queued 或另排一次抽取。
     utopia_store::documents::set_graph_status(&f.pool, doc, "done").await?;
-    sqlx::query("UPDATE jobs SET status = 'done' WHERE payload->>'document_id' = $1")
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(doc.to_string())
         .execute(&f.pool)
         .await?;
@@ -607,7 +640,7 @@ async fn late_embedding_preserves_newer_revision(
     let old_result = tokio::time::timeout(Duration::from_secs(10), old).await??;
     server.abort();
     let current = processing_snapshot(&f, doc).await?;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id' = $1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(doc.to_string())
         .execute(&f.pool)
         .await?;
@@ -674,7 +707,7 @@ async fn an_embedding_failure_does_not_hide_a_database_write_error() -> anyhow::
     let result = tokio::time::timeout(Duration::from_secs(10), processing).await??;
     server.abort();
     // 重新连接只为拆夹具，处理器持有的旧连接池仍然关闭。
-    f.pool = sqlx::PgPool::connect(&url).await?;
+    f.pool = utopia_store::test_db::pool(&url).await?;
     f.cleanup().await?;
     let error = result.expect_err("failure status could not be persisted");
     assert!(
@@ -894,7 +927,7 @@ async fn a_scan_waits_for_the_layout_service_and_keeps_its_page() -> anyhow::Res
     assert_eq!((row.status.as_str(), row.reader_needed), ("pending", None));
     let queued: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE kind = 'process_document' AND status = 'queued'
-            AND payload->>'document_id' = $1",
+            AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(doc.to_string())
     .fetch_one(&f.pool)
@@ -938,7 +971,7 @@ async fn a_scan_waits_for_the_layout_service_and_keeps_its_page() -> anyhow::Res
     type Stored = (String, String, Option<String>, Option<serde_json::Value>);
     let chunks: Vec<Stored> = sqlx::query_as(
         "SELECT text, origin, origin_model, anchor FROM chunks
-          WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+          WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(&f.pool)
@@ -1027,7 +1060,7 @@ async fn a_scan_is_read_by_the_vision_model_in_one_pass() -> anyhow::Result<()> 
     type Stored = (String, String, Option<String>, Option<serde_json::Value>);
     let chunks: Vec<Stored> = sqlx::query_as(
         "SELECT text, origin, origin_model, anchor FROM chunks
-          WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+          WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(&f.pool)
@@ -1198,14 +1231,13 @@ async fn a_late_reader_preserves_a_newer_processed_revision() -> anyhow::Result<
     };
     let doc = f.document_with_bytes("budget.mp3", &MP3).await?;
     let source = Uuid::now_v7();
-    sqlx::query("INSERT INTO sources (id, kb_id, kind, name) VALUES ($1,$2,'api','audit')")
+    sqlx::query("INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?,?,'api','audit', CAST('{}' AS JSON))")
         .bind(source)
         .bind(f.kb)
         .execute(&f.pool)
         .await?;
-    sqlx::query("UPDATE documents SET source_id=$2, external_key='budget' WHERE id=$1")
-        .bind(doc)
-        .bind(source)
+    sqlx::query("UPDATE documents SET source_id=?, external_key='budget' WHERE id=?")
+        .bind(source).bind(doc)
         .execute(&f.pool)
         .await?;
     let (resume, old, server) = pause_transcription(&f, doc).await?;
@@ -1234,12 +1266,12 @@ async fn a_late_reader_preserves_a_newer_processed_revision() -> anyhow::Result<
     super::process_document(&f.state, doc).await?;
     // 新版本任务已经完成；旧读取若覆盖其分块，不会再有后续重试修复。
     let job: i64 = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE kind = 'process_document' AND payload->>'document_id' = $1",
+        "SELECT id FROM jobs WHERE kind = 'process_document' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(doc.to_string())
     .fetch_one(&f.pool)
     .await?;
-    sqlx::query("UPDATE jobs SET status = 'done', updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE jobs SET status = 'done', updated_at = now(6) WHERE id = ?")
         .bind(job)
         .execute(&f.pool)
         .await?;
@@ -1248,7 +1280,7 @@ async fn a_late_reader_preserves_a_newer_processed_revision() -> anyhow::Result<
     let old_result = old.await?;
     server.abort();
     let live: Vec<String> = sqlx::query_scalar(
-        "SELECT text FROM chunks WHERE document_id=$1 AND superseded_at IS NULL ORDER BY seq",
+        "SELECT text FROM chunks WHERE document_id=? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(&f.pool)
@@ -1280,7 +1312,7 @@ async fn a_late_reader_does_not_repopulate_a_deleted_document() -> anyhow::Resul
     let result = processing.await?;
     server.abort();
     let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chunks WHERE document_id=$1 AND superseded_at IS NULL",
+        "SELECT count(*) FROM chunks WHERE document_id=? AND superseded_at IS NULL",
     )
     .bind(doc)
     .fetch_one(&f.pool)
@@ -1319,7 +1351,7 @@ async fn a_recording_is_read_with_who_said_what() -> anyhow::Result<()> {
     type Stored = (String, String, Option<String>, Option<serde_json::Value>);
     let chunks: Vec<Stored> = sqlx::query_as(
         "SELECT text, origin, origin_model, anchor FROM chunks
-          WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+          WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(&f.pool)

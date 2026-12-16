@@ -28,18 +28,18 @@ async fn an_empty_balance_stops_the_document_and_keeps_what_was_applied() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let [org, ws, kb, doc] = [(); 4].map(|_| Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','open-out-of-credit');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','open-out-of-credit');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','open-out-of-credit');
-         INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','acme.txt','x');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'open-out-of-credit');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'open-out-of-credit');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'open-out-of-credit');
+         INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'acme.txt','x');
          INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-             (gen_random_uuid(),'{kb}','{doc}',0,'Acme is based in London.'),
-             (gen_random_uuid(),'{kb}','{doc}',1,'Acme runs the harbour facility.'),
-             (gen_random_uuid(),'{kb}','{doc}',2,'Acme was founded in 1990.');"
+             (UUID_TO_BIN(UUID()),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'Acme is based in London.'),
+             (UUID_TO_BIN(UUID()),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),1,'Acme runs the harbour facility.'),
+             (UUID_TO_BIN(UUID()),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),2,'Acme was founded in 1990.');"
     ))
     .execute(&pool)
     .await?;
@@ -97,28 +97,46 @@ async fn an_empty_balance_stops_the_document_and_keeps_what_was_applied() -> any
             locked_at: chrono::Utc::now(),
         };
         crate::alerting::observe_job_failure(&state, &job, &err).await;
+        // OB 没有 DELETE … RETURNING：先读出要删的 kind，再按同一条件删
         let alerts: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM alerts WHERE NOT (id = ANY($1)) AND detail->>'job' = 'extract_document'
-             RETURNING kind",
+            "SELECT kind FROM alerts
+              WHERE id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]'
+                      COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.job')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'extract_document'
+              ORDER BY id",
         )
-        .bind(&alerts_before)
+        .bind(utopia_store::json_array(&alerts_before))
         .fetch_all(&pool)
         .await?;
-        let (facts, extracted, status): (i64, Vec<bool>, String) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='open'),
-                    (SELECT array_agg(extracted_at IS NOT NULL ORDER BY seq)
-                       FROM chunks WHERE document_id=$2),
+        sqlx::query(
+            "DELETE FROM alerts
+              WHERE id NOT IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]'
+                      COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.job')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'extract_document'",
+        )
+        .bind(utopia_store::json_array(&alerts_before))
+        .execute(&pool)
+        .await?;
+        // OB 没有 bool 数组：JSON_ARRAYAGG 不保证顺序，按 seq 取回来在 Rust 侧排
+        let (facts, status): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM facts WHERE kb_id=? AND layer='open'),
                     graph_status
-               FROM documents WHERE id=$2",
+               FROM documents WHERE id=?",
         )
         .bind(kb)
         .bind(doc)
         .fetch_one(&pool)
         .await?;
+        let extracted: Vec<bool> = sqlx::query_scalar(
+            "SELECT extracted_at IS NOT NULL FROM chunks WHERE document_id=? ORDER BY seq",
+        )
+        .bind(doc)
+        .fetch_all(&pool)
+        .await?;
         Ok((alerts, facts, extracted, status))
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -147,13 +165,13 @@ async fn a_memory_that_cannot_be_extracted_does_not_hold_back_the_next() -> anyh
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let [org, ws, kb] = [(); 3].map(|_| Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','memory-incomplete');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','memory-incomplete');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','memory-incomplete');"
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'memory-incomplete');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'memory-incomplete');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'memory-incomplete');"
     ))
     .execute(&pool)
     .await?;
@@ -204,9 +222,9 @@ async fn a_memory_that_cannot_be_extracted_does_not_hold_back_the_next() -> anyh
             anyhow::bail!("an attempt that left a sentence unread was reported as complete");
         };
         let (pending, resolving): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM pending_facts WHERE chunk_id=$1),
+            "SELECT (SELECT count(*) FROM pending_facts WHERE chunk_id=?),
                     (SELECT count(*) FROM jobs WHERE kind='resolve_time'
-                        AND payload->>'document_id'=$2)",
+                        AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?)",
         )
         .bind(second)
         .bind(doc.to_string())
@@ -215,12 +233,12 @@ async fn a_memory_that_cannot_be_extracted_does_not_hold_back_the_next() -> anyh
         Ok((format!("{err:#}"), pending, resolving))
     }
     .await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(doc.to_string())
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

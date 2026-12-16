@@ -9,13 +9,13 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn entity(pool: &PgPool, kb: Uuid, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, kb: Uuid, ty: Uuid, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -28,7 +28,7 @@ async fn entity(pool: &PgPool, kb: Uuid, ty: Uuid, name: &str) -> anyhow::Result
 
 /// 一条事实，让 `subject` 的度数加一
 async fn busy(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     subject: Uuid,
     rel: Uuid,
@@ -36,7 +36,7 @@ async fn busy(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, now())",
+         VALUES (?, ?, ?, ?, ?, now(6))",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -53,7 +53,7 @@ async fn a_search_puts_the_exact_name_first() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, ty, rel) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -61,19 +61,19 @@ async fn a_search_puts_the_exact_name_first() -> anyhow::Result<()> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'exact-name-search-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'exact-name-search-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'exact-name-search-test')",
+        "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'exact-name-search-test')",
     )
     .bind(ws)
     .bind(org)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'exact-name-search-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'exact-name-search-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -82,15 +82,15 @@ async fn a_search_puts_the_exact_name_first() -> anyhow::Result<()> {
 
     let run = async {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'organization', 'Organization')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'organization', 'Organization')",
         )
         .bind(ty)
         .bind(kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind)
-             VALUES ($1, $2, 'located_in', 'located in', 'relation')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind)
+             VALUES (?, ?, 'located_in', 'located in', 'relation')",
         )
         .bind(rel)
         .bind(kb)
@@ -137,11 +137,11 @@ async fn a_search_puts_the_exact_name_first() -> anyhow::Result<()> {
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

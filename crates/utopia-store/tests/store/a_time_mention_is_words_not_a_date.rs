@@ -4,7 +4,7 @@
 //! 中文一个字三个字节，按字节记偏移界面就指错地方）。把字读成日期是后面几刀的事：
 //! 这条陈述没有 `valid_from`，也没有 `valid_to`。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject};
 use utopia_store::time_mentions;
 use uuid::Uuid;
@@ -20,29 +20,29 @@ struct Fixture {
     chunk: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (nebula, beidou) = (Uuid::now_v7(), Uuid::now_v7());
     let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(ORG)
         .execute(pool)
         .await?;
     for (id, name) in [(nebula, "星云科技"), (beidou, "北斗软件")] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(name)
@@ -51,14 +51,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status)
-         VALUES ($1, $2, 'deal.txt', 'timemention', 'ready')",
+         VALUES (?, ?, 'deal.txt', 'timemention', 'ready')",
     )
     .bind(doc)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
     )
     .bind(chunk)
     .bind(kb)
@@ -80,8 +80,8 @@ async fn a_time_mention_resolves_inside_the_chunk_and_sets_no_date() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -114,11 +114,11 @@ async fn a_time_mention_resolves_inside_the_chunk_and_sets_no_date() -> anyhow::
 
         // 字与偏移在块里对得上：按字符数到那里，取同样多的字，得到的就是记下的字
         let (stored_text, stored_start): (String, i32) =
-            sqlx::query_as("SELECT text, char_start FROM time_mentions WHERE id = $1")
+            sqlx::query_as("SELECT text, char_start FROM time_mentions WHERE id = ?")
                 .bind(id)
                 .fetch_one(&pool)
                 .await?;
-        let chunk_text: String = sqlx::query_scalar("SELECT text FROM chunks WHERE id = $1")
+        let chunk_text: String = sqlx::query_scalar("SELECT text FROM chunks WHERE id = ?")
             .bind(f.chunk)
             .fetch_one(&pool)
             .await?;
@@ -132,7 +132,7 @@ async fn a_time_mention_resolves_inside_the_chunk_and_sets_no_date() -> anyhow::
         // Postgres 的 substr 也按字符数：界面用它高亮时指的是同一处
         let by_sql: String = sqlx::query_scalar(
             "SELECT substr(c.text, m.char_start + 1, char_length(m.text))
-             FROM time_mentions m JOIN chunks c ON c.id = m.chunk_id WHERE m.id = $1",
+             FROM time_mentions m JOIN chunks c ON c.id = m.chunk_id WHERE m.id = ?",
         )
         .bind(id)
         .fetch_one(&pool)
@@ -149,7 +149,7 @@ async fn a_time_mention_resolves_inside_the_chunk_and_sets_no_date() -> anyhow::
         }
         let span: Span = sqlx::query_as(
             "SELECT valid_from, valid_to, valid_from_precision, valid_to_precision
-             FROM facts WHERE id = $1",
+             FROM facts WHERE id = ?",
         )
         .bind(fact)
         .fetch_one(&pool)
@@ -193,7 +193,7 @@ async fn a_time_mention_resolves_inside_the_chunk_and_sets_no_date() -> anyhow::
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

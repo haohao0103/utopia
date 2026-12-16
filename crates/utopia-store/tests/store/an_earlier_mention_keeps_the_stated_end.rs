@@ -10,7 +10,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, Validity};
 use uuid::Uuid;
 
@@ -19,20 +19,20 @@ async fn an_earlier_mention_that_it_held_keeps_the_stated_end() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (class, location, cup) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'stated-end-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'stated-end-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'stated-end-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'stated-end-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'stated-end-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'stated-end-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -40,21 +40,21 @@ async fn an_earlier_mention_that_it_held_keeps_the_stated_end() -> anyhow::Resul
     .await?;
 
     let run = async {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'cup', 'Cup')")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'cup', 'Cup')")
             .bind(class)
             .bind(kb)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal)
-             VALUES ($1, $2, 'location', 'location', 'attribute', 'text', 'state')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal)
+             VALUES (?, ?, 'location', 'location', 'attribute', 'text', 'state')",
         )
         .bind(location)
         .bind(kb)
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, 'cup-7')",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, 'cup-7')",
         )
         .bind(cup)
         .bind(kb)
@@ -104,7 +104,7 @@ async fn an_earlier_mention_that_it_held_keeps_the_stated_end() -> anyhow::Resul
         assert_eq!(merged, (closed, false));
         let (from, to, precision): (DateTime<Utc>, Option<DateTime<Utc>>, Option<String>) =
             sqlx::query_as(
-                "SELECT attested_from, attested_to, valid_to_precision FROM facts WHERE id = $1",
+                "SELECT attested_from, attested_to, valid_to_precision FROM facts WHERE id = ?",
             )
             .bind(closed)
             .fetch_one(&pool)
@@ -129,7 +129,7 @@ async fn an_earlier_mention_that_it_held_keeps_the_stated_end() -> anyhow::Resul
         .await?;
         assert_eq!(ended, (closed, false));
         let anchors: (DateTime<Utc>, Option<DateTime<Utc>>) =
-            sqlx::query_as("SELECT attested_from, attested_to FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT attested_from, attested_to FROM facts WHERE id = ?")
                 .bind(closed)
                 .fetch_one(&pool)
                 .await?;
@@ -138,7 +138,7 @@ async fn an_earlier_mention_that_it_held_keeps_the_stated_end() -> anyhow::Resul
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -1,5 +1,5 @@
 //! Negative decisions depend on existing definitions as well as new candidates (#773).
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject};
 use utopia_store::{ontology, phrase_bindings as pb, type_bindings as tb};
 use uuid::Uuid;
@@ -27,7 +27,7 @@ impl BindingKind {
         }
     }
 
-    async fn stale(self, pool: &PgPool, kb: Uuid) -> anyhow::Result<bool> {
+    async fn stale(self, pool: &MySqlPool, kb: Uuid) -> anyhow::Result<bool> {
         Ok(match self {
             Self::KindWord => !tb::stale(pool, kb).await?.is_empty(),
             Self::Phrase => !pb::stale(pool, kb).await?.is_empty(),
@@ -36,7 +36,7 @@ impl BindingKind {
 
     async fn decide(
         self,
-        pool: &PgPool,
+        pool: &MySqlPool,
         kb: Uuid,
         chosen: Option<Uuid>,
         status: &str,
@@ -89,14 +89,14 @@ async fn lifecycle(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let org = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'negative-binding-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'negative-binding-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     let result = exercise(&pool, org, kind, status, change, actor).await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -104,7 +104,7 @@ async fn lifecycle(
 }
 
 async fn exercise(
-    pool: &PgPool,
+    pool: &MySqlPool,
     org: Uuid,
     kind: BindingKind,
     status: &str,
@@ -117,13 +117,13 @@ async fn exercise(
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'binding-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'binding-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for base in [kb, other_kb] {
-        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'test')")
+        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'test')")
             .bind(base)
             .bind(ws)
             .execute(pool)
@@ -132,8 +132,8 @@ async fn exercise(
     let table = kind.definitions();
     // Control the ordering without sleeps: creation < decision < the real edit below.
     sqlx::query(&format!(
-        "INSERT INTO {table} (id, kb_id, key, label, description, created_at, updated_at)
-         VALUES ($1, $2, 'candidate', 'candidate', 'old definition',
+        "INSERT INTO {table} (id, kb_id, `key`, label, description, created_at, updated_at)
+         VALUES (?, ?, 'candidate', 'candidate', 'old definition',
                  '2000-01-01', '2000-01-01')"
     ))
     .bind(definition)
@@ -144,7 +144,7 @@ async fn exercise(
     for entity in [subject, object] {
         sqlx::query(
             "INSERT INTO entities (id, kb_id, canonical_name, specific_type)
-             VALUES ($1, $2, $3, $4)",
+             VALUES (?, ?, ?, ?)",
         )
         .bind(entity)
         .bind(kb)
@@ -167,7 +167,7 @@ async fn exercise(
     let chosen = (status == "bound").then_some(definition);
     assert!(kind.decide(pool, kb, chosen, status, actor).await?);
     sqlx::query(&format!(
-        "UPDATE {} SET decided_at = '2000-01-02' WHERE kb_id = $1",
+        "UPDATE {} SET decided_at = '2000-01-02' WHERE kb_id = ?",
         kind.bindings()
     ))
     .bind(kb)
@@ -177,7 +177,7 @@ async fn exercise(
 
     // A newer candidate in another base must not invalidate this base's decisions.
     sqlx::query(&format!(
-        "INSERT INTO {table} (id, kb_id, key, label) VALUES ($1, $2, 'other', 'other')"
+        "INSERT INTO {table} (id, kb_id, `key`, label) VALUES (?, ?, 'other', 'other')"
     ))
     .bind(Uuid::now_v7())
     .bind(other_kb)
@@ -191,7 +191,7 @@ async fn exercise(
     match change {
         Change::Add => {
             sqlx::query(&format!(
-                "INSERT INTO {table} (id, kb_id, key, label) VALUES ($1, $2, 'new', 'new')"
+                "INSERT INTO {table} (id, kb_id, `key`, label) VALUES (?, ?, 'new', 'new')"
             ))
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -231,8 +231,8 @@ async fn exercise(
         },
     }
     let (created_before, updated_after): (bool, bool) = sqlx::query_as(&format!(
-        "SELECT created_at < '2000-01-02'::timestamptz,
-                updated_at > '2000-01-02'::timestamptz FROM {table} WHERE id = $1"
+        "SELECT created_at < CAST('2000-01-02' AS DATETIME),
+                updated_at > CAST('2000-01-02' AS DATETIME) FROM {table} WHERE id = ?"
     ))
     .bind(definition)
     .fetch_one(pool)
@@ -251,7 +251,7 @@ async fn exercise(
             "a stale person decision still rejects automatic replacement"
         );
         let (saved_status, saved_actor): (String, String) = sqlx::query_as(&format!(
-            "SELECT status, decided_by FROM {} WHERE kb_id = $1",
+            "SELECT status, decided_by FROM {} WHERE kb_id = ?",
             kind.bindings()
         ))
         .bind(kb)

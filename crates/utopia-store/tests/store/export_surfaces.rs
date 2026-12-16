@@ -9,7 +9,8 @@
 //! 触发器（0070 装上的那些也一并关），回滚即恢复——要模拟的正是绕过触发器
 //! 进来的存量坏行。
 
-use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use crate::write_guards::{drop_write_guards, restore_write_guards, DB_SERIAL};
+use sqlx::{Acquire, MySqlPool, MySql, Transaction};
 use utopia_store::export;
 use uuid::Uuid;
 
@@ -22,7 +23,7 @@ struct Fixture {
 
 /// 两个库；A 库一份文档一段一实体一事实一条证据一属性，B 库空着备查。
 /// 全部在调用方的事务里落——回滚即清场，一个 DELETE 都不用
-async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> {
+async fn seed_tx(tx: &mut Transaction<'_, MySql>) -> anyhow::Result<Fixture> {
     let (org, ws, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -38,18 +39,18 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'export-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'export-test')")
         .bind(org)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'export-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'export-test')")
         .bind(ws)
         .bind(org)
         .execute(&mut **tx)
         .await?;
     for kb in [a, b] {
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'export-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'export-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -59,7 +60,7 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     for (id, kb, name) in [(doc_a, a, "a.md"), (doc_b, b, "b.md")] {
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-             VALUES ($1, $2, $3, $4, 'ready', $5)",
+             VALUES (?, ?, ?, ?, 'ready', ?)",
         )
         .bind(id)
         .bind(kb)
@@ -71,7 +72,7 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     }
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text, doc_version)
-         VALUES ($1, $2, $3, 0, 'x', 1)",
+         VALUES (?, ?, ?, 0, 'x', 1)",
     )
     .bind(chunk_a)
     .bind(a)
@@ -79,7 +80,7 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     .execute(&mut **tx)
     .await?;
     for (id, kb) in [(ent_a, a), (ent_b, b)] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'e')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'e')")
             .bind(id)
             .bind(kb)
             .execute(&mut **tx)
@@ -87,7 +88,7 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     }
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, 0.9)",
+         VALUES (?, ?, ?, ?, 0.9)",
     )
     .bind(fact_a)
     .bind(a)
@@ -97,7 +98,7 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, document_id, doc_version)
-         VALUES ($1, $2, $3, 1)",
+         VALUES (?, ?, ?, 1)",
     )
     .bind(fact_a)
     .bind(chunk_a)
@@ -105,8 +106,8 @@ async fn seed_tx(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<Fixture> 
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype)
-         VALUES ($1, $2, 'headcount', 'headcount', 'attribute', 'number')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype)
+         VALUES (?, ?, 'headcount', 'headcount', 'attribute', 'number')",
     )
     .bind(attr_a)
     .bind(a)
@@ -127,34 +128,51 @@ async fn a_reassigned_document_breaks_the_edges_that_point_at_it() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
 
-    let mut tx = pool.begin().await?;
-    let f = seed_tx(&mut tx).await?;
-    sqlx::query("SET LOCAL session_replication_role = 'replica'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE documents SET kb_id = $2 WHERE id = $1")
-        .bind(f.doc_a)
-        .bind(f.b)
-        .execute(&mut *tx)
-        .await?;
+    // OB 没有事务级 session_replication_role：`kb_id` 不可过户那条守卫得整库摘掉
+    // （外键检查关掉也管不住触发器），回滚清场后整份重放装回去。窗口里只用
+    // ensure 不用 assert——panic 会把守卫留在摘掉的状态，共享库后面跟着假绿。
+    drop_write_guards(&pool).await?;
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    let outcome: anyhow::Result<()> = async {
+        let f = seed_tx(&mut tx).await?;
+        sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE documents SET kb_id = ? WHERE id = ?")
+            .bind(f.b).bind(f.doc_a)
+            .execute(&mut *tx)
+            .await?;
 
-    // A 的导出整体拒：evidence.document 还指着那份已经不属于本库的文档
-    let err = export::provenance_integrity(&mut tx, f.a).await;
-    let msg = format!("{err:?}");
-    assert!(err.is_err(), "文档过户后 A 的出处链必须拒导");
-    assert!(
-        msg.contains("evidence.document"),
-        "该报 evidence.document: {msg}"
-    );
-    assert!(export::facts_page(&mut tx, f.a, None).await.is_err());
+        // A 的导出整体拒：evidence.document 还指着那份已经不属于本库的文档
+        let err = export::provenance_integrity(&mut tx, f.a).await;
+        let msg = format!("{err:?}");
+        anyhow::ensure!(err.is_err(), "文档过户后 A 的出处链必须拒导");
+        anyhow::ensure!(
+            msg.contains("evidence.document"),
+            "该报 evidence.document: {msg}"
+        );
+        anyhow::ensure!(
+            export::facts_page(&mut tx, f.a, None).await.is_err(),
+            "A 的事实页必须跟着拒读"
+        );
 
-    // B 收下了文档，但它没有任何指着 A 的行：它的体检照样过
-    export::provenance_integrity(&mut tx, f.b).await?;
+        // B 收下了文档，但它没有任何指着 A 的行：它的体检照样过
+        export::provenance_integrity(&mut tx, f.b).await?;
+        Ok(())
+    }
+    .await;
     tx.rollback().await?;
-    Ok(())
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await?;
+    drop(conn);
+    restore_write_guards(&pool).await?;
+    outcome
 }
 
 /// 导出中途落下的写进不了这一份。tx 起 REPEATABLE READ 快照后，
@@ -166,28 +184,28 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
 
     let (org, ws, a) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let ent_a = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'export-race')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'export-race')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'export-race')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'export-race')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'export-race')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'export-race')",
     )
     .bind(a)
     .bind(ws)
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'e')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'e')")
         .bind(ent_a)
         .bind(a)
         .execute(&pool)
@@ -196,15 +214,15 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     // 先埋一条谓词和一条引用它的派生，作为「快照内」基线
     let (rule0, pred0) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind)
-         VALUES ($1, $2, 'p0', 'p0', 'relation')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind)
+         VALUES (?, ?, 'p0', 'p0', 'relation')",
     )
     .bind(pred0)
     .bind(a)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule0)
     .bind(a)
@@ -213,7 +231,7 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(a)
@@ -224,27 +242,28 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     .execute(&pool)
     .await?;
 
-    // 导出事务：只读 REPEATABLE READ，快照从第一条语句起钉死
+    // 导出事务：只读 REPEATABLE READ，快照从第一条语句起钉死。
+    // OB/MySQL 不许在事务开始后改事务特性（1568），所以 SET TRANSACTION 要在 BEGIN 之前发。
     let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *conn)
         .await?;
+    let mut tx = conn.begin().await?;
     export::provenance_integrity(&mut tx, a).await?;
     let _ = export::entities_page(&mut tx, a, None).await?;
 
     // 中途：另一条连接提交一条新谓词+引用它的派生事实
     let (rule_late, pred_late, derived_late) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind)
-         VALUES ($1, $2, 'p_late', 'p_late', 'relation')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind)
+         VALUES (?, ?, 'p_late', 'p_late', 'relation')",
     )
     .bind(pred_late)
     .bind(a)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule_late)
     .bind(a)
@@ -253,7 +272,7 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(derived_late)
     .bind(a)
@@ -287,11 +306,11 @@ async fn a_mid_stream_commit_stays_outside_the_snapshot() -> anyhow::Result<()> 
     assert_eq!(derived.len(), 2);
     tx2.rollback().await?;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(a)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -307,8 +326,8 @@ async fn a_nil_id_row_still_reaches_the_first_page() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
 
     let mut tx = pool.begin().await?;
     let f = seed_tx(&mut tx).await?;
@@ -316,14 +335,14 @@ async fn a_nil_id_row_still_reaches_the_first_page() -> anyhow::Result<()> {
 
     // 每张走 id 游标的表各埋一行 NIL 主键；引用一律指回这些 NIL 行自己，
     // 外键不因 NIL 失效——它们跟其他行一样合法
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'nil-e')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'nil-e')")
         .bind(nil)
         .bind(f.a)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-         VALUES ($1, $2, 'nil.md', 'nil-sha', 'ready', 'file:///nil.md')",
+         VALUES (?, ?, 'nil.md', 'nil-sha', 'ready', 'file:///nil.md')",
     )
     .bind(nil)
     .bind(f.a)
@@ -331,25 +350,22 @@ async fn a_nil_id_row_still_reaches_the_first_page() -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $3, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
-    .bind(nil)
-    .bind(f.a)
-    .bind(nil)
-    .bind(f.attr_a)
+    .bind((nil).clone()).bind(f.a).bind((nil).clone()).bind(f.attr_a).bind((nil).clone())
     .execute(&mut *tx)
     .await?;
     let (pred_r, rule_r) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind)
-         VALUES ($1, $2, 'rel_p', 'rel_p', 'relation')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind)
+         VALUES (?, ?, 'rel_p', 'rel_p', 'relation')",
     )
     .bind(pred_r)
     .bind(f.a)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule_r)
     .bind(f.a)
@@ -358,13 +374,9 @@ async fn a_nil_id_row_still_reaches_the_first_page() -> anyhow::Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $3, $5)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
-    .bind(nil)
-    .bind(f.a)
-    .bind(nil)
-    .bind(pred_r)
-    .bind(rule_r)
+    .bind((nil).clone()).bind(f.a).bind((nil).clone()).bind(pred_r).bind((nil).clone()).bind(rule_r)
     .execute(&mut *tx)
     .await?;
 

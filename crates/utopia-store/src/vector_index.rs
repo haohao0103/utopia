@@ -1,33 +1,25 @@
 //! 向量索引由任务来建，不是一条编号迁移（0035）。
 //!
-//! 列是无维的（`embedding vector`，没有 `(N)`）：维度跟着工作区选的嵌入模型走，
-//! 迁移跑的时候还不知道，pgvector 也建不了未知维度的 HNSW。另一头，
-//! `CREATE INDEX CONCURRENTLY` 进不了 sqlx 给迁移套的事务，而不带 CONCURRENTLY
-//! 就要在 `chunks` 上持 ACCESS EXCLUSIVE 锁到建完。所以：第一次写下某个维度的
-//! 向量时排一条任务，任务在事务外建一个**按维度的部分表达式索引**，
-//! `IF NOT EXISTS` 让重排无害。
+//! OB 的向量列必须带维度（`embedding VECTOR(1024)`，建表时就写死），所以索引不再
+//! 是 PG 上那条「按维度的部分表达式索引」，而是直接建在列上的 `CREATE VECTOR
+//! INDEX`——一列一条，第二条会被 OB 拒（1235）。第一次写下向量时排一条任务，
+//! 任务先看这一列上有没有向量索引，没有才建，所以重排无害。
 //!
 //! 读路径上有三条规矩，缺一条索引就悄悄不生效或悄悄少回：
-//! 1. **维度写成字面量。** `vector_dims(col) = $2` 绑参数时自定义计划能用索引，
-//!    generic plan 退回顺扫；sqlx 的预处理语句跑五次就切 generic，第六次起索引
-//!    悄悄失效。用 [`same_dims`] / [`distance`] 把整数写进 SQL。
-//! 2. **两侧都 cast 到 `vector(N)`。** 索引建在表达式 `col::vector(N)` 上，
-//!    `ORDER BY` 必须一字不差地写同一个表达式。
-//! 3. **`hnsw.iterative_scan = relaxed_order`。** HNSW 先取 `ef_search` 个候选再过
-//!    WHERE；一张按 kb 分租的表上，小库的行在候选里占不到几个，`LIMIT 10` 会回
-//!    三行甚至零行（实测 1 万行的库在 6 万行的表上：关着回 3/24，开着回满）。
-//!    iterative_scan 让它继续往下走到凑够为止。它有两个停下来的条件，都在这里放宽：
-//!    `hnsw.scan_mem_multiplier` 从 1 提到 4（默认 work_mem 4 MB 时即 16 MB）——实测
-//!    这一个才是绑住它的：真实库各占索引 1%、旁边一个 5 万行的合成租户、强制走索引，
-//!    倍数 1 时 522 问里 154 问回不满、recall 0.705、每问 32 ms；倍数 4 时全部回满、
-//!    recall 1.0、每问 74 ms，16 与 4 无异。`hnsw.max_scan_tuples` 从 20,000 提到
-//!    100,000，实测里它没绑住，提的理由是把「到顶」留成看得见的慢，而不是悄悄少回。
+//! 1. **维度写成字面量。** `vector_dims(col) = N` 把整数写进 SQL，绑定参数
+//!    会让优化器证不出维度约束。用 [`same_dims`] 把整数写进 SQL。
+//! 2. **距离写成函数。** OB 没有 `<=>`，也不认 `CAST(x AS VECTOR(N))`，
+//!    余弦距离只有 [`distance`] 这一种写法（`cosine_distance(col, ?)`），
+//!    查询向量按字符串字面量绑（`'[1,2,3]'`）。
+//! 3. **近似扫描的停止条件由数据库定。** pgvector 0.8 靠 `hnsw.iterative_scan`
+//!    一组会话参数放宽（原本的实测：关着回 3/24，开着回满）；OB 没有对应物，
+//!    也没有事务级的 `SET LOCAL`，所以 [`relaxed_order`] 什么都不设。外层照旧
+//!    补一次真排序（[`RESORT`]），保证回来的次序是精确的。
 //!
-//! 走不走索引由规划器定：有 `chunks_kb_idx` 时小库、中库它自己选精确路径，只有
-//! 占表大头的库才走 HNSW（实测 6 万行：20 行和 1 万行的库走精确，5 万的走索引）。
-//! 应用侧不设阈值——阈值是对规划器的猜测，猜错了两边都慢。
+//! 走不走索引由优化器定：小库它自己选精确路径，只有占表大头的库才走 HNSW。
+//! 应用侧不设阈值——阈值是对优化器的猜测，猜错了两边都慢。
 
-use sqlx::{Executor, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Executor, MySqlPool, MySql, Transaction};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use utopia_core::{AppError, AppResult};
@@ -35,39 +27,22 @@ use utopia_core::{AppError, AppResult};
 /// 任务种类，`main.rs` 的分发按这个名字认
 pub const JOB_KIND: &str = "build_vector_index";
 
-/// 建索引的会话级咨询锁（见 [`build`]）。key 用字符串哈希，和 temporal 里的时间线锁同一套写法。
-/// 只用 **try** 版本：阻塞的 `pg_advisory_lock` 等锁时那条语句自己就是一个带快照的事务，
-/// 而 CONCURRENTLY 建到最后一步要等所有比它老的快照结束——建的等排队的、排队的等建的，
-/// 换了个地方死锁（本地复现每轮必中）。探一下就返回、不留快照，等待放在客户端
-const BUILD_TRY_LOCK: &str =
-    "SELECT pg_try_advisory_lock(hashtextextended('vector_index:build', 0))";
-const BUILD_UNLOCK: &str = "SELECT pg_advisory_unlock(hashtextextended('vector_index:build', 0))";
-/// 没抢到锁时隔多久再探。建一次索引几十秒到几分钟，四分之一秒的粒度够了
-const BUILD_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(250);
-
-async fn lock_build(conn: &mut PgConnection) -> AppResult<()> {
-    loop {
-        let got: bool = sqlx::query_scalar(BUILD_TRY_LOCK)
-            .fetch_one(&mut *conn)
-            .await?;
-        if got {
-            return Ok(());
-        }
-        tokio::time::sleep(BUILD_LOCK_POLL).await;
-    }
+/// 建索引的进程内互斥（见 [`build`]）。OB 上没有 PG 的会话级咨询锁
+/// （`pg_try_advisory_lock` 没有对应物，`GET_LOCK` 也报 1235 不支持），
+/// 而同一列上第二条 `CREATE VECTOR INDEX` 会被 OB 自己拒掉，所以跨进程靠
+/// 「先查再建」+ 容忍「这一列已有向量索引」，进程内再排一次队省得白建一遍。
+pub(crate) fn build_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn unlock_build(mut conn: sqlx::pool::PoolConnection<Postgres>) {
-    let unlocked: Result<bool, _> = sqlx::query_scalar(BUILD_UNLOCK).fetch_one(&mut *conn).await;
-    if !matches!(unlocked, Ok(true)) {
-        let _ = conn.close().await;
-    }
-}
-
-/// pgvector 的 HNSW 对 `vector` 类型的上限。超过的维度（text-embedding-3-large
-/// 是 3072）不建索引，查询照常走精确路径。`halfvec` 能到 4000，但那是另一种
-/// 精度，等有人用到再说
-pub const MAX_DIMS: usize = 2000;
+/// OB 的 HNSW 向量索引维度上限（实测 4.3.5.6：`VECTOR(4096)` 建得成，`VECTOR(8192)`
+/// 报 1235 `vec index dim larger than 4096 is not supported`）。列本身能到 16000，
+/// 超过 4096 的维度建不了索引，查询照常走精确路径。
+///
+/// 原来写的是 pgvector 的 2000（`halfvec` 才到 4000），照搬过来会让
+/// text-embedding-3-large（3072）**静默**退回全表精确扫描——建索引任务根本不排
+pub const MAX_DIMS: usize = 4096;
 
 /// 哪一列。两张表同一套机制，名字不同而已
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,9 +97,11 @@ pub fn same_dims(column: &str, dims: usize) -> String {
     format!("vector_dims({column}) = {dims}")
 }
 
-/// `<=>` 两侧都 cast 到字面维度（规矩 1、2）；`param` 是查询向量的参数号
-pub fn distance(column: &str, param: usize, dims: usize) -> String {
-    format!("{column}::vector({dims}) <=> ${param}::vector({dims})")
+/// 余弦距离（规矩 2）。OB 没有 `<=>`，也不认 `CAST(x AS VECTOR(N))`，只有
+/// `cosine_distance(col, ?)` 这一种写法；查询向量按 `'[1,2,3]'` 字符串字面量绑。
+/// 每出现一次要绑一次向量——`?` 是位置参数，不能像 `$n` 那样复用
+pub fn distance(column: &str) -> String {
+    format!("cosine_distance({column}, ?)")
 }
 
 /// 近邻查询的外层次序（#652）。里层照规矩 2 写 `ORDER BY {distance} LIMIT n` 让索引
@@ -135,25 +112,50 @@ pub fn distance(column: &str, param: usize, dims: usize) -> String {
 ///   只在并列的组里排 id，乱序的那部分原样漏出去
 pub const RESORT: &str = "distance + 0, id";
 
-/// 索引现在的状态：`None` 没有；`Some(valid)` 有，`false` 是上次建到一半留下的
-pub async fn status(pool: &PgPool, target: Target, dims: usize) -> AppResult<Option<bool>> {
+/// 索引现在的状态：`None` 没有；`Some(true)` 有。OB 的向量索引没有「建到一半
+/// 留下的无效索引」这种东西（建完才可见），所以没有 `Some(false)`
+pub async fn status(pool: &MySqlPool, target: Target, dims: usize) -> AppResult<Option<bool>> {
     status_on(pool, target, dims).await
 }
 
 async fn status_on<'a>(
-    executor: impl Executor<'a, Database = Postgres>,
+    executor: impl Executor<'a, Database = MySql>,
     target: Target,
-    dims: usize,
+    _dims: usize,
 ) -> AppResult<Option<bool>> {
-    let row: Option<(bool,)> = sqlx::query_as(
-        "SELECT i.indisvalid FROM pg_class c
-           JOIN pg_index i ON i.indexrelid = c.oid
-          WHERE c.relname = $1 AND c.relkind = 'i'",
-    )
-    .bind(index_name(target, dims))
-    .fetch_optional(executor)
-    .await?;
-    Ok(row.map(|(v,)| v))
+    // OB 不把向量索引的列行写进 `information_schema.statistics`（那里只有它
+    // 内部辅助表的行），`Index_type = 'VECTOR'` 那条只在 `SHOW INDEX` 里。
+    // 名字里的维度只是个标签，一列一条索引才是 OB 的约束，所以按列认。
+    let present = !vector_indexes(executor, target).await?.is_empty();
+    Ok(if present { Some(true) } else { None })
+}
+
+/// 这一列上现有的向量索引名（正常至多一条）
+async fn vector_indexes<'a>(
+    executor: impl Executor<'a, Database = MySql>,
+    target: Target,
+) -> AppResult<Vec<String>> {
+    use sqlx::Row;
+    let rows = sqlx::query(&format!("SHOW INDEX FROM {}", target.table()))
+        .fetch_all(executor)
+        .await?;
+    let mut names: Vec<String> = Vec::new();
+    for row in rows {
+        let is_vector = row
+            .try_get::<String, _>("Index_type")
+            .is_ok_and(|k| k.eq_ignore_ascii_case("VECTOR"));
+        let on_column = row
+            .try_get::<String, _>("Column_name")
+            .is_ok_and(|c| c == target.column());
+        if is_vector && on_column {
+            if let Ok(name) = row.try_get::<String, _>("Key_name") {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// 进程里记住的「已经在了」的索引：往后每次写入只是一次查找
@@ -180,7 +182,7 @@ fn is_known(name: &str) -> bool {
 /// 索引在的话记在进程里，往后只是一次 HashSet 查找；不在的时候每次写入一次目录
 /// 查询加一次「没排着才排」的插入——建索引那一两分钟里写入照常，代价可忽略。
 /// 超过 [`MAX_DIMS`] 的维度什么都不排：建不了，查询走精确路径
-pub async fn request(pool: &PgPool, target: Target, dims: usize) -> AppResult<Option<i64>> {
+pub async fn request(pool: &MySqlPool, target: Target, dims: usize) -> AppResult<Option<i64>> {
     if dims == 0 || dims > MAX_DIMS {
         return Ok(None);
     }
@@ -219,7 +221,7 @@ pub struct Built {
 /// 所以分开了身份就用迁移那个身份开一条连接，建完即关——跟启动时跑迁移是同一个做法，
 /// 高权限连接不在运行期常驻。没分开时 `owner_url` 是 `None`，照旧用应用的池子
 pub async fn build_as_owner(
-    app: &PgPool,
+    app: &MySqlPool,
     owner_url: Option<&str>,
     target: Target,
     dims: usize,
@@ -227,7 +229,7 @@ pub async fn build_as_owner(
     let Some(url) = owner_url else {
         return build(app, target, dims).await;
     };
-    let owner = sqlx::postgres::PgPoolOptions::new()
+    let owner = crate::db::options()
         .max_connections(1)
         .connect(url)
         .await?;
@@ -236,11 +238,11 @@ pub async fn build_as_owner(
     built
 }
 
-/// 任务本体。**事务外**（CONCURRENTLY 的要求）、**串行**（并行建索引要共享内存，
-/// Docker 默认 64 MB 的 `/dev/shm` 会让它报 could not resize shared memory segment；
-/// 串行 6 万行 1024 维约 90 秒，到处能跑）。上一次建到一半留下的无效索引先删——
-/// `IF NOT EXISTS` 看见它会以为已经建好。
-pub async fn build(pool: &PgPool, target: Target, dims: usize) -> AppResult<Built> {
+/// 任务本体。**事务外**、**串行**（同一列上第二条向量索引会被 OB 拒，进程内先排
+/// 一次队，免得两个维度的任务同时认领时白建一遍）。OB 没有 CONCURRENTLY，也没有
+/// 「建到一半留下的无效索引」：`CREATE VECTOR INDEX` 直接建在列上，一列只有一条，
+/// 维度由列的 `VECTOR(N)` 定死，查询侧照旧用 [`same_dims`] 过滤。
+pub async fn build(pool: &MySqlPool, target: Target, dims: usize) -> AppResult<Built> {
     if dims == 0 || dims > MAX_DIMS {
         return Err(AppError::Validation(format!(
             "{dims} dims: HNSW on vector holds up to {MAX_DIMS}"
@@ -248,50 +250,38 @@ pub async fn build(pool: &PgPool, target: Target, dims: usize) -> AppResult<Buil
     }
     let name = index_name(target, dims);
     let started = std::time::Instant::now();
+    let _guard = build_lock().lock().await;
     let mut conn = pool.acquire().await?;
-    // 一次只建一条。同一张表上两条 CONCURRENTLY 各自要等表上其他事务结束、也各自算
-    // 对方要等的事务，旁边再有摄取往 chunks 写就凑成死锁（40P01；复现在
-    // a_vector_index_is_built_by_a_job，一轮约一半概率）。worker 并发默认 64，两个维度的
-    // 构建任务被同时认领就是这个局面。锁是会话级的：CONCURRENTLY 不能进事务，事务级
-    // 咨询锁没处放；跟着这条连接走，跨 worker、跨实例都排队。建索引一次几十秒到几分钟，
-    // 排队比死锁后重试便宜
-    lock_build(&mut conn).await?;
+    // Reuse the held connection: acquiring another from a busy pool can
+    // make builds wait for connections they are themselves holding.
+    let existed = status_on(&mut *conn, target, dims).await?.unwrap_or(false);
     let outcome = async {
-        conn.execute("SET max_parallel_maintenance_workers = 0")
-            .await?;
-        // 默认 64 MB 的 maintenance_work_mem 到一万四千行 1024 维就装不下图，之后
-        // 每一行都要落盘再读，5 万行建了 4 分 20 秒；512 MB 只在建的这一会儿占着
-        conn.execute("SET maintenance_work_mem = '512MB'").await?;
-        // Reuse the held connection: acquiring another from a busy pool can
-        // make builds wait for connections they are themselves holding.
-        let before = status_on(&mut *conn, target, dims).await?;
-        if before == Some(false) {
-            conn.execute(format!("DROP INDEX CONCURRENTLY IF EXISTS {name}").as_str())
-                .await?;
+        if existed {
+            return Ok::<bool, AppError>(false);
         }
-        let existed = before == Some(true);
-        conn.execute(
-            format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} \
-                 USING hnsw (({col}::vector({dims})) vector_cosine_ops) WHERE {pred}",
-                table = target.table(),
-                col = target.column(),
-                pred = same_dims(target.column(), dims),
+        match conn
+            .execute(
+                format!(
+                    "CREATE VECTOR INDEX {name} ON {table} ({col}) \
+                     WITH (distance=cosine, type=hnsw)",
+                    table = target.table(),
+                    col = target.column(),
+                )
+                .as_str(),
             )
-            .as_str(),
-        )
-        .await?;
-        Ok::<bool, AppError>(!existed)
+            .await
+        {
+            Ok(_) => Ok(true),
+            // 这一列上已经有向量索引了（另一个进程刚建完，或者另一个维度的任务先到）：
+            // OB 一列只容一条，建不成对读路径无所谓——查询照常走精确路径
+            Err(e) if already_indexed(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
     .await;
-    // 会话级 SET 跟着连接回池，成败都复位。锁也一样——解不掉就把这条连接关掉而不是
-    // 还回池子：带着锁回池，之后所有构建都会卡在它后面
-    let _ = conn.execute("RESET max_parallel_maintenance_workers").await;
-    let _ = conn.execute("RESET maintenance_work_mem").await;
     if outcome.is_ok() {
         remember(&name);
     }
-    unlock_build(conn).await;
     let created = outcome?;
     Ok(Built {
         name,
@@ -300,56 +290,36 @@ pub async fn build(pool: &PgPool, target: Target, dims: usize) -> AppResult<Buil
     })
 }
 
+/// OB 的 1235：`create vector index on column has vector index is not supported`
+fn already_indexed(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.message().contains("vector index"))
+}
+
 /// 删掉（测试与手工维护用；写路径不会走到这里）
-pub async fn drop(pool: &PgPool, target: Target, dims: usize) -> AppResult<()> {
+pub async fn drop(pool: &MySqlPool, target: Target, dims: usize) -> AppResult<()> {
     let name = index_name(target, dims);
+    let _guard = build_lock().lock().await;
     let mut conn = pool.acquire().await?;
-    // Dropping an index must take the same lock as building one: separate
-    // concurrent index operations on the table can deadlock each other.
-    lock_build(&mut conn).await?;
-    let outcome = conn
-        .execute(format!("DROP INDEX CONCURRENTLY IF EXISTS {name}").as_str())
-        .await;
-    if outcome.is_ok() {
-        forget(&name);
+    // OB 不认 `DROP INDEX IF EXISTS`，先看再删；名字以目录里实际那条为准
+    for found in vector_indexes(&mut *conn, target).await? {
+        conn.execute(
+            format!("DROP INDEX {found} ON {table}", table = target.table()).as_str(),
+        )
+        .await?;
     }
-    unlock_build(conn).await;
-    outcome?;
+    forget(&name);
     Ok(())
 }
 
-/// `hnsw.iterative_scan` 是 pgvector 0.8 才有的参数。旧版本第一次探一下、进程内
-/// 记住：探不到就不设——查询还是对的，只是共享表上的小库可能少回几行，
-/// 那正是 0.8 修的事
-async fn iterative_scan_available(pool: &PgPool) -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if let Some(v) = AVAILABLE.get() {
-        return *v;
-    }
-    let seen: Result<Option<String>, _> =
-        sqlx::query_scalar("SELECT current_setting('hnsw.iterative_scan', true)")
-            .fetch_one(pool)
-            .await;
-    let ok = matches!(seen, Ok(Some(_)));
-    let _ = AVAILABLE.set(ok);
-    ok
+/// 进程内建索引互斥的把手（测试验证「删要等建」用；生产路径 build/drop 自己拿）
+#[doc(hidden)]
+pub fn build_mutex() -> &'static tokio::sync::Mutex<()> {
+    build_lock()
 }
 
-/// 读路径的会话设置（规矩 3）。`SET LOCAL` 只在事务里生效，所以近邻查询都套一个事务
-pub async fn relaxed_order(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
-    if iterative_scan_available(pool).await {
-        (&mut **tx)
-            .execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
-            .await?;
-        // 三个参数同一个版本来的（0.8）。两个停止条件见模块注释：内存那个是实测绑住
-        // 扫描的，元组上限那个没绑住，放宽是为了把「到顶」留成看得见的慢
-        (&mut **tx)
-            .execute("SET LOCAL hnsw.scan_mem_multiplier = 4")
-            .await?;
-        (&mut **tx)
-            .execute("SET LOCAL hnsw.max_scan_tuples = 100000")
-            .await?;
-    }
+/// 读路径的会话设置。OB 上没有 pgvector 的 `hnsw.*` 参数，`SET LOCAL` 也没有
+/// 事务级版本，所以这里什么都不设——见模块注释的规矩 3
+pub async fn relaxed_order(_pool: &MySqlPool, _tx: &mut Transaction<'_, MySql>) -> AppResult<()> {
     Ok(())
 }
 
@@ -375,10 +345,7 @@ mod tests {
             same_dims("c.embedding", 1024),
             "vector_dims(c.embedding) = 1024"
         );
-        assert_eq!(
-            distance("c.embedding", 2, 1024),
-            "c.embedding::vector(1024) <=> $2::vector(1024)"
-        );
+        assert_eq!(distance("c.embedding"), "cosine_distance(c.embedding, ?)");
     }
 
     #[test]

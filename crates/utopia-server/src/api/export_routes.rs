@@ -66,11 +66,16 @@ pub async fn export(
     .await;
 
     // 整份导出占一条连接上的只读 REPEATABLE READ 事务：下面的预检与流里
-    // 每一页查询读同一个快照，事务活到流结束
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    // 每一页查询读同一个快照，事务活到流结束。
+    // OB/MySQL 不许在事务开始后改事务特性（1568），所以先拿连接设好下一条事务的特性再开事务。
+    let mut conn = state.pool.acquire().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *conn)
         .await?;
+    // 事务得是 'static：它要移进下面的流里，而流不能借用 conn。
+    // `conn.begin()` 借的是 conn 本身，交给池连接才能拿到独立生命周期的 Transaction。
+    let mut tx: sqlx::Transaction<'static, sqlx::MySql> =
+        sqlx::Transaction::begin(conn, None).await?;
 
     // 出处链越库一律拒导（0070 挡新行，这里挡存量坏行）：宁可不发一个字节，
     // 也不能把别库的对象安上本库的 IRI——那份文件看着完整、实则悬空。

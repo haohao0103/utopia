@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{graph, materialize, phrase_bindings, temporal, world_axis};
 use uuid::Uuid;
 
@@ -19,14 +19,14 @@ fn day(date: &str) -> DateTime<Utc> {
     format!("{date}T00:00:00Z").parse().unwrap()
 }
 
-async fn pool() -> anyhow::Result<Option<PgPool>> {
+async fn pool() -> anyhow::Result<Option<MySqlPool>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    Ok(Some(PgPool::connect(&url).await?))
+    Ok(Some(utopia_store::test_db::pool(&url).await?))
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, workspace, kb, subject, property, document) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -36,16 +36,16 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','chapter-timeline-test');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','chapter-timeline-test');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{workspace}','chapter-timeline-test');
-         INSERT INTO entities(id,kb_id,canonical_name) VALUES ('{subject}','{kb}','Watch');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,datatype,temporal,functional)
-             VALUES ('{property}','{kb}','market','market','attribute','text','state',TRUE);
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'chapter-timeline-test');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{workspace}'),UUID_TO_BIN('{org}'),'chapter-timeline-test');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{workspace}'),'chapter-timeline-test');
+         INSERT INTO entities(id,kb_id,canonical_name) VALUES (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'Watch');
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype,temporal,functional)
+             VALUES (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'market','market','attribute','text','state',TRUE);
          INSERT INTO documents(id,kb_id,filename,sha256,doc_time,doc_time_source)
-             VALUES ('{document}','{kb}','chapters.txt','{document}','2026-09-04','content');
+             VALUES (UUID_TO_BIN('{document}'),UUID_TO_BIN('{kb}'),'chapters.txt','{document}','2026-09-04','content');
          INSERT INTO document_versions(id,document_id,version,sha256,doc_time)
-             VALUES ('{}','{document}',1,'{document}','2026-09-04');",
+             VALUES (UUID_TO_BIN('{}'),UUID_TO_BIN('{document}'),1,'{document}','2026-09-04');",
         Uuid::now_v7()
     ))
     .execute(pool)
@@ -60,7 +60,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 async fn statement(
-    pool: &PgPool,
+    pool: &MySqlPool,
     fixture: &Fixture,
     value: &str,
     attested: Option<&str>,
@@ -80,13 +80,9 @@ async fn statement(
     let chunk = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO chunks(id,kb_id,document_id,doc_version,seq,text)
-         VALUES ($1,$2,$3,$4,$4,$5)",
+         VALUES (?,?,?,?,?,?)",
     )
-    .bind(chunk)
-    .bind(fixture.kb)
-    .bind(fixture.document)
-    .bind(version)
-    .bind(value)
+    .bind(chunk).bind(fixture.kb).bind(fixture.document).bind((version).clone()).bind((version).clone()).bind(value)
     .execute(pool)
     .await?;
     graph::add_evidence(pool, statement, chunk, Some(value), Some("market is")).await?;
@@ -96,7 +92,7 @@ async fn statement(
     Ok(statement)
 }
 
-async fn bind(pool: &PgPool, fixture: &Fixture) -> anyhow::Result<()> {
+async fn bind(pool: &MySqlPool, fixture: &Fixture) -> anyhow::Result<()> {
     for signature in phrase_bindings::signatures(pool, fixture.kb).await? {
         phrase_bindings::decide(
             pool,
@@ -132,11 +128,12 @@ struct State {
     supersedes: Option<Uuid>,
 }
 
-async fn state(pool: &PgPool, fixture: &Fixture, value: &str) -> anyhow::Result<State> {
+async fn state(pool: &MySqlPool, fixture: &Fixture, value: &str) -> anyhow::Result<State> {
     Ok(sqlx::query_as(
         "SELECT id,valid_from,valid_to,valid_to_precision,attested_from,attested_by,attested_to,valid_from_grade,end_derived,supersedes
-           FROM facts WHERE kb_id=$1 AND predicate_id=$2 AND layer='typed'
-            AND invalidated_at IS NULL AND object_value #>> '{value}'=$3",
+           FROM facts WHERE kb_id=? AND predicate_id=? AND layer='typed'
+            AND invalidated_at IS NULL
+            AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(fixture.kb)
     .bind(fixture.property)
@@ -145,29 +142,29 @@ async fn state(pool: &PgPool, fixture: &Fixture, value: &str) -> anyhow::Result<
     .await?)
 }
 
-async fn values_at(pool: &PgPool, fixture: &Fixture, date: &str) -> anyhow::Result<Vec<String>> {
-    let held = world_axis::facts_hold_at("f", 3);
+async fn values_at(pool: &MySqlPool, fixture: &Fixture, date: &str) -> anyhow::Result<Vec<String>> {
+    let held = world_axis::facts_hold_at("f", Some(day(date)));
+    let value = "(CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)";
     Ok(sqlx::query_scalar(&format!(
-        "SELECT object_value #>> '{{value}}' FROM facts f
-          WHERE kb_id=$1 AND predicate_id=$2 AND layer='typed' AND invalidated_at IS NULL
-            AND {held} ORDER BY object_value #>> '{{value}}'"
+        "SELECT {value} FROM facts f
+          WHERE f.kb_id=? AND f.predicate_id=? AND f.layer='typed' AND f.invalidated_at IS NULL
+            AND {held} ORDER BY {value}"
     ))
     .bind(fixture.kb)
     .bind(fixture.property)
-    .bind(day(date))
     .fetch_all(pool)
     .await?)
 }
 
-async fn cleanup(pool: &PgPool, fixture: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+async fn cleanup(pool: &MySqlPool, fixture: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(fixture.org)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn assert_chapter_timeline(pool: &PgPool, fixture: &Fixture) -> anyhow::Result<()> {
+async fn assert_chapter_timeline(pool: &MySqlPool, fixture: &Fixture) -> anyhow::Result<()> {
     let old = state(pool, fixture, "old").await?;
     let new = state(pool, fixture, "new").await?;
     assert_eq!(old.valid_from, None, "as-of is not a start");
@@ -181,7 +178,7 @@ async fn assert_chapter_timeline(pool: &PgPool, fixture: &Fixture) -> anyhow::Re
     assert!(old.end_derived);
     assert!(old.supersedes.is_some(), "closure must preserve the ledger");
     let historical: bool =
-        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id=$1")
+        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id=?")
             .bind(old.supersedes.unwrap())
             .fetch_one(pool)
             .await?;
@@ -335,11 +332,11 @@ async fn a_new_document_version_cannot_redate_earlier_chapter_evidence() -> anyh
     };
     let fixture = seed(&pool).await?;
     statement(&pool, &fixture, "old", Some("2015-01-01"), 1).await?;
-    sqlx::query("UPDATE documents SET doc_time='2030-01-01' WHERE id=$1")
+    sqlx::query("UPDATE documents SET doc_time='2030-01-01' WHERE id=?")
         .bind(fixture.document)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO document_versions(id,document_id,version,sha256,doc_time) VALUES ($1,$2,2,$3,'2030-01-01')")
+    sqlx::query("INSERT INTO document_versions(id,document_id,version,sha256,doc_time) VALUES (?,?,2,?,'2030-01-01')")
         .bind(Uuid::now_v7()).bind(fixture.document).bind(Uuid::now_v7().to_string()).execute(&pool).await?;
     statement(&pool, &fixture, "new", Some("2026-01-01"), 2).await?;
     bind(&pool, &fixture).await?;
@@ -347,7 +344,7 @@ async fn a_new_document_version_cannot_redate_earlier_chapter_evidence() -> anyh
     assert_chapter_timeline(&pool, &fixture).await?;
     let old = state(&pool, &fixture, "old").await?;
     let versions: Vec<i32> =
-        sqlx::query_scalar("SELECT doc_version FROM fact_evidence WHERE fact_id=$1")
+        sqlx::query_scalar("SELECT doc_version FROM fact_evidence WHERE fact_id=?")
             .bind(old.id)
             .fetch_all(&pool)
             .await?;
@@ -395,7 +392,7 @@ async fn controlled_reconciliation_reopens_an_undated_derived_end_without_overwr
     let original = state(&pool, &fixture, "old").await?;
     // Simulate a legacy engine boundary based only on document time. The repair
     // must replace this live projection through the ledger, not erase its past.
-    sqlx::query("UPDATE facts SET valid_to_precision='unknown',attested_to='2026-09-04',end_derived=TRUE WHERE id=$1")
+    sqlx::query("UPDATE facts SET valid_to_precision='unknown',attested_to='2026-09-04',end_derived= 1 WHERE id=?")
         .bind(original.id).execute(&pool).await?;
     let repaired = temporal::reconcile_predicate(&pool, fixture.kb, fixture.property).await?;
     assert_eq!(repaired.corrected.len(), 1);
@@ -407,7 +404,7 @@ async fn controlled_reconciliation_reopens_an_undated_derived_end_without_overwr
     assert!(!reopened.end_derived);
     assert_eq!(values_at(&pool, &fixture, "2030-01-01").await?, ["old"]);
     let historical: (bool, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT invalidated_at IS NOT NULL,valid_to_precision,attested_to FROM facts WHERE id=$1",
+        "SELECT invalidated_at IS NOT NULL,valid_to_precision,attested_to FROM facts WHERE id=?",
     )
     .bind(original.id)
     .fetch_one(&pool)
@@ -426,7 +423,7 @@ async fn merge_conflict_checks_use_the_same_chapter_dates_as_timeline_reconcilia
         return Ok(());
     };
     let fixture = seed(&pool).await?;
-    sqlx::query("UPDATE relation_types SET kind='relation',datatype=NULL WHERE id=$1")
+    sqlx::query("UPDATE relation_types SET kind='relation',datatype=NULL WHERE id=?")
         .bind(fixture.property)
         .execute(&pool)
         .await?;
@@ -436,7 +433,7 @@ async fn merge_conflict_checks_use_the_same_chapter_dates_as_timeline_reconcilia
         (old_market, "Old Market"),
         (new_market, "New Market"),
     ] {
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,$3)")
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES (?,?,?)")
             .bind(entity)
             .bind(fixture.kb)
             .bind(name)
@@ -460,7 +457,7 @@ async fn merge_conflict_checks_use_the_same_chapter_dates_as_timeline_reconcilia
         .await?;
         graph::attest_statement(&pool, statement, day(date), &format!("chapter {date}")).await?;
         let chunk = Uuid::now_v7();
-        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,doc_version,seq,text) VALUES ($1,$2,$3,1,0,$4)")
+        sqlx::query("INSERT INTO chunks(id,kb_id,document_id,doc_version,seq,text) VALUES (?,?,?,1,0,?)")
             .bind(chunk).bind(fixture.kb).bind(fixture.document).bind(date).execute(&pool).await?;
         graph::add_evidence(&pool, statement, chunk, Some(date), Some("market is")).await?;
         later_statement = Some(statement);

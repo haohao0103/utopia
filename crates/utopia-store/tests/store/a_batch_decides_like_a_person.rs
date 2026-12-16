@@ -12,7 +12,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::resolution::TypeFilter;
 use uuid::Uuid;
 
@@ -32,30 +32,30 @@ struct Seed {
     user: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Seed> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, company) = (Uuid::now_v7(), Uuid::now_v7());
     let user = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'batch-decide-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'batch-decide-test')")
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Batch Tester', 'x')",
+         VALUES (?, ?, ?, 'Batch Tester', 'x')",
     )
     .bind(user)
     .bind(org)
     .bind(format!("batch-{}@test.local", user.simple()))
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'batch-decide-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'batch-decide-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'batch-decide-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'batch-decide-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -65,7 +65,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         (person, "person", "Person"),
         (company, "org", "Organization"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -79,7 +79,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         let pool = pool.clone();
         async move {
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
             )
             .bind(id)
             .bind(kb)
@@ -105,7 +105,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
         async move {
             sqlx::query(
                 "INSERT INTO resolution_reviews (id, kb_id, left_id, right_id, score, reason, stage)
-                 VALUES ($1, $2, $3, $4, $5, 'namesake', 'human')",
+                 VALUES (?, ?, ?, ?, ?, 'namesake', 'human')",
             )
             .bind(id)
             .bind(kb)
@@ -133,19 +133,19 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Seed> {
     })
 }
 
-async fn teardown(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, s: &Seed) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(s.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(s.org)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
+async fn run(pool: &MySqlPool, s: &Seed) -> anyhow::Result<()> {
     // 三档筛选
     let ids = |items: Vec<utopia_core::models::ReviewItem>| {
         let mut v: Vec<Uuid> = items.into_iter().map(|i| i.id).collect();
@@ -212,16 +212,16 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     assert!(outcomes[2].error.is_none(), "第三对不受第二条拖累");
 
     let (status, decided_by): (String, Option<Uuid>) =
-        sqlx::query_as("SELECT status, decided_by FROM resolution_reviews WHERE id = $1")
+        sqlx::query_as("SELECT status, decided_by FROM resolution_reviews WHERE id = ?")
             .bind(s.same_a)
             .fetch_one(pool)
             .await?;
     assert_eq!(status, "merged");
     assert_eq!(decided_by, Some(user), "记的是这个人，与单条裁决一样");
     let merged: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM entities WHERE id = ANY($1) AND merged_into IS NOT NULL",
+        "SELECT count(*) FROM entities WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) AND merged_into IS NOT NULL",
     )
-    .bind(vec![s.pair_a.0, s.pair_a.1])
+    .bind(utopia_store::json_array(&vec![s.pair_a.0, s.pair_a.1]))
     .fetch_one(pool)
     .await?;
     assert_eq!(merged, 1, "一对里恰好一个被并进另一个");
@@ -249,7 +249,7 @@ async fn a_batch_decides_like_a_person() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let s = seed(&pool).await?;
     let outcome = run(&pool, &s).await;
     teardown(&pool, &s).await?;

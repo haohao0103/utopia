@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -6,7 +6,7 @@ async fn failed_requeue_shares_rss_admission_capacity() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, source, _) = seed_source(&pool).await?;
     let mut tx = pool.begin().await?;
     utopia_store::rss_full_content::initialize_source(&mut tx, source).await?;
@@ -18,7 +18,7 @@ async fn failed_requeue_shares_rss_admission_capacity() -> anyhow::Result<()> {
         utopia_store::rss_full_content::claim_pending_and_enqueue(&pool, source, 1, 25, 5).await?,
         25
     );
-    sqlx::query("UPDATE jobs SET status = 'failed' WHERE payload->>'source_id' = $1")
+    sqlx::query("UPDATE jobs SET status = 'failed' WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?")
         .bind(source.to_string())
         .execute(&pool)
         .await?;
@@ -40,7 +40,7 @@ async fn failed_requeue_shares_rss_admission_capacity() -> anyhow::Result<()> {
         utopia_store::rss_full_content::requeue_failed(&pool, scope)
     );
     let requeued = a? + b?;
-    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE payload->>'source_id' = $1 AND status IN ('queued', 'running')")
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ? AND status IN ('queued', 'running')")
         .bind(source.to_string()).fetch_one(&pool).await?;
     cleanup(&pool, org).await?;
     assert_eq!(live, 25, "RSS requeue exceeded the admission cap");
@@ -53,7 +53,7 @@ async fn pre_fetch_snapshot_rejects_changed_config_and_stale_generation() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, _, source, _) = seed_source(&pool).await?;
     let mut tx = pool.begin().await?;
     utopia_store::rss_full_content::initialize_source(&mut tx, source).await?;
@@ -63,7 +63,7 @@ async fn pre_fetch_snapshot_rejects_changed_config_and_stale_generation() -> any
     let (snapshot, _) =
         utopia_store::rss_full_content::begin_feed_observation(&pool, source, &old_config).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE sources SET config = jsonb_set(config, '{feed_url}', '\"https://example.com/new\"') WHERE id = $1")
+    sqlx::query("UPDATE sources SET config = JSON_SET(config, '$.feed_url', '\"https://example.com/new\"') WHERE id = ?")
         .bind(source).execute(&mut *tx).await?;
     utopia_store::rss_full_content::enable_source(&mut tx, source).await?;
     tx.commit().await?;
@@ -94,7 +94,7 @@ async fn delayed_observation_cannot_cross_purge_and_diagnostics_hide_job_errors(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, source, _) = seed_source(&pool).await?;
     let mut tx = pool.begin().await?;
     utopia_store::rss_full_content::initialize_source(&mut tx, source).await?;
@@ -144,9 +144,8 @@ async fn delayed_observation_cannot_cross_purge_and_diagnostics_hide_job_errors(
         "nested: https://user:password@example.com/?token=SECRET {}",
         "é".repeat(3000)
     );
-    sqlx::query("UPDATE jobs SET status='failed',last_error=$2 WHERE id=$1")
-        .bind(row.hydration_job_id)
-        .bind(secret)
+    sqlx::query("UPDATE jobs SET status='failed',last_error=? WHERE id=?")
+        .bind(secret).bind(row.hydration_job_id)
         .execute(&pool)
         .await?;
     let row = utopia_store::rss_full_content::get_entry(&pool, row.id)
@@ -205,7 +204,7 @@ async fn poorer_observation_preserves_candidate_without_refreshing_purge_permiss
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, source, _) = seed_source(&pool).await?;
     let mut tx = pool.begin().await?;
     utopia_store::rss_full_content::initialize_source(&mut tx, source).await?;
@@ -216,7 +215,7 @@ async fn poorer_observation_preserves_candidate_without_refreshing_purge_permiss
     rich.embedded_html = Some("<p>Retained substantive article</p>".into());
     utopia_store::rss_full_content::discover(&pool, source, 1, &[rich.clone()]).await?;
     let before: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT observed_at FROM rss_full_content_entries WHERE source_id=$1")
+        sqlx::query_scalar("SELECT observed_at FROM rss_full_content_entries WHERE source_id=?")
             .bind(source)
             .fetch_one(&pool)
             .await?;
@@ -233,7 +232,7 @@ async fn poorer_observation_preserves_candidate_without_refreshing_purge_permiss
         "poorer feed erased retained acquisition content"
     );
     let after: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT observed_at FROM rss_full_content_entries WHERE source_id=$1")
+        sqlx::query_scalar("SELECT observed_at FROM rss_full_content_entries WHERE source_id=?")
             .bind(source)
             .fetch_one(&pool)
             .await?;
@@ -269,23 +268,23 @@ async fn poorer_observation_preserves_candidate_without_refreshing_purge_permiss
     Ok(())
 }
 
-async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
+async fn seed_source(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
     let org_id = Uuid::now_v7();
     let workspace_id = Uuid::now_v7();
     let kb_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org_id)
         .bind(format!("rss-full-content-test-{org_id}"))
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(workspace_id)
         .bind(org_id)
         .bind("rss-full-content-test")
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb_id)
         .bind(workspace_id)
         .bind("rss-full-content-test")
@@ -293,7 +292,7 @@ async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> 
         .await?;
     sqlx::query(
         "INSERT INTO sources (id, kb_id, kind, name, config)
-         VALUES ($1, $2, 'rss', $3, '{\"feed_url\":\"https://example.com/feed\",\"content_mode\":\"full_new_items\"}'::jsonb)",
+         VALUES (?, ?, 'rss', ?, CAST('{\"feed_url\":\"https://example.com/feed\",\"content_mode\":\"full_new_items\"}' AS JSON))",
     )
     .bind(source_id)
     .bind(kb_id)
@@ -304,7 +303,7 @@ async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> 
 }
 
 async fn insert_source(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind: &str,
     name: &str,
@@ -313,7 +312,7 @@ async fn insert_source(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO sources (id, kb_id, kind, name, config)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -325,11 +324,11 @@ async fn insert_source(
     Ok(id)
 }
 
-async fn job_id_for(pool: &PgPool, source_id: Uuid, external_key: &str) -> anyhow::Result<i64> {
+async fn job_id_for(pool: &MySqlPool, source_id: Uuid, external_key: &str) -> anyhow::Result<i64> {
     let job_id: Option<i64> = sqlx::query_scalar(
         "SELECT e.current_job_id
          FROM rss_full_content_entries e
-         WHERE e.source_id = $1 AND e.external_key = $2",
+         WHERE e.source_id = ? AND e.external_key = ?",
     )
     .bind(source_id)
     .bind(external_key)
@@ -343,7 +342,7 @@ async fn source_list_exposes_scoped_rss_summary() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, kb_id, source_id, _) = seed_source(&pool).await?;
     let folder_id =
         insert_source(&pool, kb_id, "folder", "folder-test", serde_json::json!({})).await?;
@@ -358,15 +357,13 @@ async fn source_list_exposes_scoped_rss_summary() -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE sources
          SET created_at = CASE id
-             WHEN $1 THEN '2020-01-01T00:00:00Z'::timestamptz
-             WHEN $2 THEN '2020-01-02T00:00:00Z'::timestamptz
-             WHEN $3 THEN '2020-01-03T00:00:00Z'::timestamptz
+             WHEN ? THEN CAST('2020-01-01T00:00:00Z' AS DATETIME)
+             WHEN ? THEN CAST('2020-01-02T00:00:00Z' AS DATETIME)
+             WHEN ? THEN CAST('2020-01-03T00:00:00Z' AS DATETIME)
          END
-         WHERE id IN ($1, $2, $3)",
+         WHERE id IN (?, ?, ?)",
     )
-    .bind(source_id)
-    .bind(folder_id)
-    .bind(url_id)
+    .bind((source_id).clone()).bind((folder_id).clone()).bind((url_id).clone()).bind((source_id).clone()).bind((folder_id).clone()).bind((url_id).clone())
     .execute(&pool)
     .await?;
 
@@ -433,17 +430,17 @@ async fn source_list_exposes_scoped_rss_summary() -> anyhow::Result<()> {
     );
     utopia_store::rss_full_content::discover(&pool, source_id, 1, &[entry("pending")]).await?;
     let hydrating_job = job_id_for(&pool, source_id, "hydrating").await?;
-    sqlx::query("UPDATE jobs SET status = 'running' WHERE id = $1")
+    sqlx::query("UPDATE jobs SET status = 'running' WHERE id = ?")
         .bind(hydrating_job)
         .execute(&pool)
         .await?;
     let retrying_job = job_id_for(&pool, source_id, "retrying").await?;
-    sqlx::query("UPDATE jobs SET status = 'queued', attempts = 1 WHERE id = $1")
+    sqlx::query("UPDATE jobs SET status = 'queued', attempts = 1 WHERE id = ?")
         .bind(retrying_job)
         .execute(&pool)
         .await?;
     let superseded_job = job_id_for(&pool, source_id, "superseded").await?;
-    sqlx::query("UPDATE jobs SET status = 'done' WHERE id = $1")
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE id = ?")
         .bind(superseded_job)
         .execute(&pool)
         .await?;
@@ -514,8 +511,8 @@ async fn source_list_exposes_scoped_rss_summary() -> anyhow::Result<()> {
 
     sqlx::query(
         "UPDATE sources
-         SET config = jsonb_set(config, '{content_mode}', '\"feed\"')
-         WHERE id = $1",
+         SET config = JSON_SET(config, '$.content_mode', '\"feed\"')
+         WHERE id = ?",
     )
     .bind(source_id)
     .execute(&pool)
@@ -547,7 +544,7 @@ async fn source_list_counts_only_the_listed_source() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, kb_id, first_id, workspace_id) = seed_source(&pool).await?;
     let rss_config = serde_json::json!({
         "feed_url": "https://example.com/feed",
@@ -555,7 +552,7 @@ async fn source_list_counts_only_the_listed_source() -> anyhow::Result<()> {
     });
     let second_id = insert_source(&pool, kb_id, "rss", "rss-second", rss_config.clone()).await?;
     let other_kb_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(other_kb_id)
         .bind(workspace_id)
         .bind("rss-full-content-other-base")
@@ -634,7 +631,7 @@ async fn pre_purge_observation_without_a_job_cannot_publish_after_purge() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, kb_id, source_id, _) = seed_source(&pool).await?;
     let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let original = utopia_store::documents::create_with_version_and_processing(
@@ -663,7 +660,7 @@ async fn pre_purge_observation_without_a_job_cannot_publish_after_purge() -> any
     utopia_store::documents::delete(&pool, kb_id, original.id, None).await?;
     utopia_store::documents::purge(&pool, kb_id, original.id).await?;
     let released: bool = sqlx::query_scalar(
-        "SELECT external_key IS NULL AND purged_at IS NOT NULL FROM documents WHERE id = $1",
+        "SELECT external_key IS NULL AND purged_at IS NOT NULL FROM documents WHERE id = ?",
     )
     .bind(original.id)
     .fetch_one(&pool)
@@ -678,7 +675,7 @@ async fn pre_purge_observation_without_a_job_cannot_publish_after_purge() -> any
         .find(|e| e.external_key == "preexisting-key")
         .unwrap();
     let replacement = if let Some(job_id) = observation.hydration_job_id {
-        sqlx::query("UPDATE jobs SET status = 'running', attempts = 1 WHERE id = $1 AND status IN ('queued', 'running')")
+        sqlx::query("UPDATE jobs SET status = 'running', attempts = 1 WHERE id = ? AND status IN ('queued', 'running')")
             .bind(job_id)
             .execute(&pool)
             .await?;
@@ -704,7 +701,7 @@ async fn pre_purge_observation_without_a_job_cannot_publish_after_purge() -> any
         None
     };
     let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM documents WHERE source_id = $1 AND deleted_at IS NULL",
+        "SELECT count(*) FROM documents WHERE source_id = ? AND deleted_at IS NULL",
     )
     .bind(source_id)
     .fetch_one(&pool)
@@ -719,13 +716,13 @@ async fn pre_purge_observation_without_a_job_cannot_publish_after_purge() -> any
 }
 
 async fn finish_entry(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     source: Uuid,
     entry_id: Uuid,
     job: i64,
 ) -> anyhow::Result<Option<Uuid>> {
-    sqlx::query("UPDATE jobs SET status = 'running', attempts = 1 WHERE id = $1 AND status IN ('queued', 'running')")
+    sqlx::query("UPDATE jobs SET status = 'running', attempts = 1 WHERE id = ? AND status IN ('queued', 'running')")
         .bind(job)
         .execute(pool)
         .await?;
@@ -755,7 +752,7 @@ async fn late_worker_and_null_observation_require_fresh_post_purge_evidence() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // Both absent-at-observation and existing-at-observation identities, with and
     // without a pre-purge job. Include restore/delete and observation-before-purge.
     for (created_later, admitted, restore, observe_before_purge) in [
@@ -841,7 +838,7 @@ async fn late_worker_and_null_observation_require_fresh_post_purge_evidence() ->
             );
         }
         let live: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id = $1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id = ? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -885,7 +882,7 @@ async fn later_observation_restores_soft_deleted_identity() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, source, _) = seed_source(&pool).await?;
     let mut tx = pool.begin().await?;
     utopia_store::rss_full_content::initialize_source(&mut tx, source).await?;
@@ -924,7 +921,7 @@ async fn concurrent_deletion_and_publication_leave_no_live_document() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     for _ in 0..8 {
         let (org, kb, source, _) = seed_source(&pool).await?;
         let mut tx = pool.begin().await?;
@@ -962,7 +959,7 @@ async fn concurrent_deletion_and_publication_leave_no_live_document() -> anyhow:
         }
         deletion?;
         let live: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id = $1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id = ? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -970,7 +967,7 @@ async fn concurrent_deletion_and_publication_leave_no_live_document() -> anyhow:
         assert_eq!(live, 0);
         utopia_store::documents::purge(&pool, kb, original.id).await?;
         // Simulate restart plus a generic failed-job requeue. Neither is feed evidence.
-        sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = $1")
+        sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = ?")
             .bind(job)
             .execute(&pool)
             .await?;
@@ -996,8 +993,8 @@ async fn concurrent_deletion_and_publication_leave_no_live_document() -> anyhow:
     Ok(())
 }
 
-async fn cleanup(pool: &PgPool, org_id: Uuid) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, org_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org_id)
         .execute(pool)
         .await?;
@@ -1009,9 +1006,9 @@ async fn baseline_activation_creates_no_documents_or_hydration_jobs() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, _kb_id, source_id, _workspace_id) = seed_source(&pool).await?;
-    sqlx::query("UPDATE sources SET rss_generation=1, rss_baselined_at=NULL WHERE id=$1")
+    sqlx::query("UPDATE sources SET rss_generation=1, rss_baselined_at=NULL WHERE id=?")
         .bind(source_id)
         .execute(&pool)
         .await?;
@@ -1027,12 +1024,12 @@ async fn baseline_activation_creates_no_documents_or_hydration_jobs() -> anyhow:
     assert_eq!(activation.activation_state, "active");
     assert_eq!(activation.baseline_count, 2);
     let (documents,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM documents WHERE source_id = $1")
+        sqlx::query_as("SELECT count(*) FROM documents WHERE source_id = ?")
             .bind(source_id)
             .fetch_one(&pool)
             .await?;
     let (jobs,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM jobs WHERE kind = 'hydrate_rss_entry' AND payload->>'source_id' = $1",
+        "SELECT count(*) FROM jobs WHERE kind = 'hydrate_rss_entry' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(source_id.to_string())
     .fetch_one(&pool)
@@ -1049,9 +1046,9 @@ async fn repeated_discovery_is_idempotent_and_claiming_is_capped_at_twenty_five(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, _kb_id, source_id, _workspace_id) = seed_source(&pool).await?;
-    sqlx::query("UPDATE sources SET rss_generation=1, rss_baselined_at=now() WHERE id=$1")
+    sqlx::query("UPDATE sources SET rss_generation=1, rss_baselined_at=now(6) WHERE id=?")
         .bind(source_id)
         .execute(&pool)
         .await?;
@@ -1081,7 +1078,7 @@ async fn repeated_discovery_is_idempotent_and_claiming_is_capped_at_twenty_five(
     let queued_rows = counts.queued_count;
     let (jobs,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM jobs
-         WHERE kind = 'hydrate_rss_entry' AND payload->>'source_id' = $1",
+         WHERE kind = 'hydrate_rss_entry' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.source_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(source_id.to_string())
     .fetch_one(&pool)
@@ -1099,7 +1096,7 @@ async fn content_replacement_preserves_document_identity_and_queues_processing_a
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org_id, kb_id, source_id, _workspace_id) = seed_source(&pool).await?;
     let document_id = Uuid::now_v7();
     let old_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1108,7 +1105,7 @@ async fn content_replacement_preserves_document_identity_and_queues_processing_a
     sqlx::query(
         "INSERT INTO documents
             (id, kb_id, source_id, filename, mime, size_bytes, sha256, external_key)
-         VALUES ($1, $2, $3, 'entry.md', 'text/markdown', 3, $4, 'rss-key')",
+         VALUES (?, ?, ?, 'entry.md', 'text/markdown', 3, ?, 'rss-key')",
     )
     .bind(document_id)
     .bind(kb_id)
@@ -1129,7 +1126,7 @@ async fn content_replacement_preserves_document_identity_and_queues_processing_a
     .await?;
 
     let (actual_id, actual_sha): (Uuid, String) =
-        sqlx::query_as("SELECT id, sha256 FROM documents WHERE id = $1")
+        sqlx::query_as("SELECT id, sha256 FROM documents WHERE id = ?")
             .bind(document_id)
             .fetch_one(&pool)
             .await?;
@@ -1137,7 +1134,7 @@ async fn content_replacement_preserves_document_identity_and_queues_processing_a
     assert_eq!(actual_sha, new_sha);
 
     let (versions,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM document_versions WHERE document_id = $1 AND sha256 = $2",
+        "SELECT count(*) FROM document_versions WHERE document_id = ? AND sha256 = ?",
     )
     .bind(document_id)
     .bind(new_sha)
@@ -1148,7 +1145,7 @@ async fn content_replacement_preserves_document_identity_and_queues_processing_a
     let (jobs,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM jobs
          WHERE kind = 'process_document'
-           AND payload->>'document_id' = $1",
+           AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(document_id.to_string())
     .fetch_one(&pool)

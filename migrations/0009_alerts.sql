@@ -15,26 +15,28 @@
 -- 更根本的是**那不是告警中心该回答的问题**：现在还坏不坏，来源页面上写着，
 -- 文档状态里写着。告警的职责是让人去看一眼，不是当实时看板。
 CREATE TABLE alerts (
-    id           UUID PRIMARY KEY,
+    id BINARY(16) PRIMARY KEY,
     -- NULL = 系统级（端点不可达、连接池打满），仅 is_admin 可见
-    kb_id        UUID REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    severity     TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'error')),
+    kb_id BINARY(16),
+    severity VARCHAR(255) NOT NULL CONSTRAINT alerts_severity_check CHECK (severity IN ('info', 'warning', 'error')),
     -- 'source.sync_failed' / 'llm.unreachable' / ...
-    kind         TEXT NOT NULL,
+    kind VARCHAR(255) NOT NULL,
     -- 存在行上而不是按 kind 硬编码：同一类告警在不同场景下该找的人不同。
     -- 配置类（端点、配额）找 admin；内容类（解析、抽取、同步）要给到 editor——
     -- 传那 12 份扫描件的人比管理员更需要知道"你传的东西没进去"
-    min_role     TEXT NOT NULL CHECK (min_role IN ('viewer', 'editor', 'admin', 'owner')),
+    min_role VARCHAR(255) NOT NULL CONSTRAINT alerts_min_role_check CHECK (min_role IN ('viewer', 'editor', 'admin', 'owner')),
     -- 出问题的那个对象：document / source / system。系统级的两列都为空
-    subject_type TEXT,
-    subject_id   UUID,
+    subject_type VARCHAR(255),
+    subject_id BINARY(16),
     -- 给人看的那份：名字、报错原文
-    detail       JSONB NOT NULL DEFAULT '{}',
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+    detail JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT alerts_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 列表按时间倒序，这是唯一的排序方式
-CREATE INDEX alerts_recent_idx ON alerts (created_at DESC);
+CREATE INDEX alerts_recent_idx ON alerts (created_at);
+
 CREATE INDEX alerts_kb_idx ON alerts (kb_id);
 
 -- 已读是各人的。
@@ -46,8 +48,10 @@ CREATE INDEX alerts_kb_idx ON alerts (kb_id);
 --
 -- 告警行写完不再变，所以已读也是一次性的：读过就是读过。
 CREATE TABLE alert_reads (
-    alert_id UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
-    user_id  UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    read_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (alert_id, user_id)
-);
+    alert_id BINARY(16) NOT NULL,
+    user_id BINARY(16) NOT NULL,
+    read_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT alert_reads_pkey PRIMARY KEY (alert_id, user_id),
+    CONSTRAINT alert_reads_alert_id_fkey FOREIGN KEY (alert_id) REFERENCES alerts (id) ON DELETE CASCADE,
+    CONSTRAINT alert_reads_user_id_fkey FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

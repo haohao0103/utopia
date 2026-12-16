@@ -18,7 +18,7 @@
 //! 少这一步——否则一个函数型属性的两个值各开着一段，后一次观察关不上前一次。重算
 //! 提交之后再对账：对账按时间线各自开事务、拿自己的锁，不在物化的事务里做
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::AppResult;
 use uuid::Uuid;
 
@@ -28,10 +28,10 @@ use serde_json::Value;
 /// 陈述与绑定对得上的条件：短语归一后相等，两端的类相同（空也相同），宾语是不是字面值相同。
 /// `s` 是开放陈述（facts），`se`/`oe` 是它两端的实体，`b` 是 phrase_bindings
 const MATCH: &str = "b.kb_id = s.kb_id
-       AND b.phrase = lower(btrim(regexp_replace(s.phrase, '\\s+', ' ', 'g')))
-       AND b.subject_type_id IS NOT DISTINCT FROM se.type_id
+       AND b.phrase = lower(TRIM(REGEXP_REPLACE(s.phrase, '\\\\s+', ' ')))
+       AND (b.subject_type_id <=> se.type_id)
        AND b.object_is_value = (s.object_id IS NULL)
-       AND (s.object_id IS NULL OR b.object_type_id IS NOT DISTINCT FROM oe.type_id)";
+       AND (s.object_id IS NULL OR (b.object_type_id <=> oe.type_id))";
 
 /// 一条只说了一刻的陈述（起止同值）绑在一条状态属性上怎么读，见 [`span_of`]：绑定说
 /// `start` 从那一刻起，说 `end` 到那一刻为止，说 `none` 或没说按那个日期命名的时段读
@@ -92,15 +92,12 @@ struct Due {
 ///
 /// Worker 走这一条：等多久都行，因为它没人在屏幕前面等。人的判定不走这条：
 /// 见 `materialize_human`，那是另一条带预算的入口
-pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
+pub async fn materialize(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Outcome> {
     // A worker and a human review can recompute the same base concurrently.
     // Serialize before reading due statements, and use this connection for the
     // whole recompute so waiting runs cannot exhaust the pool with lock holders.
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+    crate::locks::xact_lock(&mut tx, "typed_materialize", &kb_id.to_string()).await?;
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
     reconcile_written(pool, kb_id, outcome, &written).await
@@ -109,7 +106,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
 /// 这一轮写下（新建或并入）的类型化行沿各自的唯一性时间线对账（#899）。只有 state 且
 /// 声明了唯一性的谓词有时间线，`timelines_of` 自己筛；其余的行这里是空转
 async fn reconcile_written(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     mut outcome: Outcome,
     written: &[Uuid],
@@ -130,14 +127,10 @@ async fn reconcile_written(
 /// 人工入口那样给等待设 2 秒预算：job 没人在屏幕前面等，超时只是把同一次重算推到
 /// 下一次重试，不如一开始就不等。人的那一次点击只提交决定和这个 job（同一事务，
 /// `phrase_bindings::decide_with_delivery`），屏幕上等的是事件，不是锁。
-pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+pub async fn try_materialize(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
     let mut tx = pool.begin().await?;
-    let acquired: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
-    )
-    .bind(kb_id.to_string())
-    .fetch_one(&mut *tx)
-    .await?;
+    let acquired =
+        crate::locks::try_xact_lock(&mut tx, "typed_materialize", &kb_id.to_string()).await?;
     if !acquired {
         tx.rollback().await?;
         return Ok(None);
@@ -150,7 +143,7 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
 }
 
 async fn materialize_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     kb_id: Uuid,
 ) -> AppResult<(Outcome, Vec<Uuid>)> {
     // The statements that scan the whole base (steps 0 to 3, the implication scans and the
@@ -170,8 +163,8 @@ async fn materialize_in_tx(
     //    implied，与第 2 步同一条守卫）：人手写的行并进一条陈述之后也有来源链接，它不是算的
     let emptied = sqlx::query(
         "UPDATE facts t
-            SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            SET invalidated_at = now(6)
+          WHERE t.kb_id = ? AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND t.valid_from IS NOT NULL AND t.valid_to = t.valid_from
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND EXISTS (SELECT 1 FROM relation_types r
@@ -193,15 +186,18 @@ async fn materialize_in_tx(
     sqlx::query(&source_cleanup_sql())
         .persistent(false)
         .bind(kb_id)
+        .bind(kb_id)
+        .bind(kb_id)
         .execute(&mut **tx)
         .await?;
 
     // 1b. 隐含行的来源：规则不再批准、触发它的陈述死了或换了签名、实体没了或换了类别词，
     //     来源就删；与 1 同一条规矩，只是来源表是另一张（implied_fact_sources）
+    // OB 没有 DELETE ... USING：多表 DELETE 写法
     sqlx::query(&format!(
-        "DELETE FROM implied_fact_sources i
-          USING implication_rules r
-          WHERE i.rule_id = r.id AND r.kb_id = $1
+        "DELETE i FROM implied_fact_sources i
+           JOIN implication_rules r ON i.rule_id = r.id
+          WHERE r.kb_id = ?
             AND (r.status <> 'approved'
                  OR (i.statement_id IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM facts s
@@ -224,8 +220,8 @@ async fn materialize_in_tx(
     // 2. 作废来源全空的类型化行：只动算出来的行（带 from_statement_id 的、或规则算的），人写的不碰
     let retired = sqlx::query(
         "UPDATE facts t
-            SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            SET invalidated_at = now(6)
+          WHERE t.kb_id = ? AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
@@ -251,7 +247,7 @@ async fn materialize_in_tx(
       LEFT JOIN entities oe ON oe.id = s.object_id
            JOIN phrase_bindings b ON {MATCH}
            JOIN relation_types rt ON rt.id = b.relation_type_id
-          WHERE s.kb_id = $1 AND s.layer = 'open' AND s.invalidated_at IS NULL
+          WHERE s.kb_id = ? AND s.layer = 'open' AND s.invalidated_at IS NULL
             AND b.status = 'bound'
             AND (b.direction = 'forward' OR s.object_id IS NOT NULL)
             AND {NO_MOOD}
@@ -354,27 +350,27 @@ async fn materialize_in_tx(
         written.push(fact);
         if new {
             added += 1;
-            sqlx::query("UPDATE facts SET from_statement_id = $2 WHERE id = $1 AND from_statement_id IS NULL")
-                .bind(fact)
-                .bind(d.statement)
+            sqlx::query("UPDATE facts SET from_statement_id = ? WHERE id = ? AND from_statement_id IS NULL")
+                .bind(d.statement).bind(fact)
                 .execute(&mut **tx)
                 .await?;
             // 新行取代了一条裸行（时间精化，supersedes 链上）：被取代那行的来源跟着搬过来，
             // 这一轮就收敛，不等下一轮把旧来源当「不成立」删掉再补
             sqlx::query(
-                "INSERT INTO typed_fact_sources (fact_id, statement_id)
-                 SELECT $1, src.statement_id
+                "INSERT IGNORE INTO typed_fact_sources (fact_id, statement_id)
+                 SELECT ?, src.statement_id
                    FROM facts n JOIN typed_fact_sources src ON src.fact_id = n.supersedes
-                  WHERE n.id = $1
-                 ON CONFLICT DO NOTHING",
+                  WHERE n.id = ?
+                 ",
             )
-            .bind(fact)
+            .bind((fact).clone()).bind((fact).clone())
             .execute(&mut **tx)
             .await?;
+            // OB 没有 DELETE ... USING：多表 DELETE 写法
             sqlx::query(
-                "DELETE FROM typed_fact_sources src
-                  USING facts n
-                  WHERE n.id = $1 AND src.fact_id = n.supersedes",
+                "DELETE src FROM typed_fact_sources src
+                  JOIN facts n ON src.fact_id = n.supersedes
+                  WHERE n.id = ?",
             )
             .bind(fact)
             .execute(&mut **tx)
@@ -383,8 +379,8 @@ async fn materialize_in_tx(
             merged += 1;
         }
         sqlx::query(
-            "INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO typed_fact_sources (fact_id, statement_id) VALUES (?, ?)
+             ",
         )
         .bind(fact)
         .bind(d.statement)
@@ -392,12 +388,12 @@ async fn materialize_in_tx(
         .await?;
         // 证据每次都抄：证据是同一段原文的同一处引文
         sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
+            "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
                                         proposed_predicate, quote_start, quote_end)
-             SELECT $1, chunk_id, quote, document_id, doc_version, proposed_predicate,
+             SELECT ?, chunk_id, quote, document_id, doc_version, proposed_predicate,
                     quote_start, quote_end
-               FROM fact_evidence WHERE fact_id = $2
-             ON CONFLICT DO NOTHING",
+               FROM fact_evidence WHERE fact_id = ?
+             ",
         )
         .bind(fact)
         .bind(d.statement)
@@ -406,16 +402,15 @@ async fn materialize_in_tx(
         // 角色词只抄行还没有的角色（0070 决定 1 的修订）：并进已有行的陈述若对同一角色
         // 说了别的值，抄过来这一行就同时读到两个值；别的值由决定 4 带过来
         sqlx::query(
-            "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-             SELECT $1, q.role, q.value, q.entity_id, q.chunk_id
+            "INSERT IGNORE INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+             SELECT ?, q.role, q.value, q.entity_id, q.chunk_id
                FROM statement_qualifiers q
-              WHERE q.fact_id = $2
+              WHERE q.fact_id = ?
                 AND NOT EXISTS (SELECT 1 FROM statement_qualifiers n
-                                 WHERE n.fact_id = $1 AND n.role = q.role)
-             ON CONFLICT DO NOTHING",
+                                 WHERE n.fact_id = ? AND n.role = q.role)
+             ",
         )
-        .bind(fact)
-        .bind(d.statement)
+        .bind((fact).clone()).bind(d.statement).bind((fact).clone())
         .execute(&mut **tx)
         .await?;
     }
@@ -456,40 +451,52 @@ async fn materialize_in_tx(
 /// 作废了的来源陈述不作证：物化自己会先把它们从来源里清掉，删文档那条路
 /// （`documents::reattest_tx`）却是在物化之前跑的，陈述刚随文档作废、来源表还没动。
 /// `only`：只动这些行（删文档时只动引用了那篇文档的，它们的时间线已经锁上）；`None` 是整个库
-pub async fn sync_typed_attestation<'e>(
-    ex: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+pub async fn sync_typed_attestation(
+    conn: &mut sqlx::MySqlConnection,
     kb_id: Uuid,
     only: Option<&[Uuid]>,
 ) -> AppResult<Vec<Uuid>> {
-    let moved = sqlx::query_scalar(
-        "UPDATE facts t
-            SET attested_from = src.at, attested_by = src.by
-           FROM (SELECT u.fact_id,
-                        min(s.attested_from) AS at,
-                        (array_agg(s.attested_by ORDER BY s.attested_from NULLS LAST, s.id))[1] AS by
-                   FROM (SELECT ts.fact_id, ts.statement_id
-                           FROM typed_fact_sources ts
-                           JOIN facts k ON k.id = ts.statement_id AND k.kb_id = $1
-                         UNION ALL
-                         -- 规则的来源按规则的库筛：类别词规则的来源是实体，没有陈述
-                         SELECT i.fact_id, i.statement_id
-                           FROM implied_fact_sources i
-                           JOIN implication_rules r ON r.id = i.rule_id AND r.kb_id = $1) u
-              LEFT JOIN facts s ON s.id = u.statement_id AND s.invalidated_at IS NULL
-                  GROUP BY u.fact_id) src
-          WHERE t.id = src.fact_id AND t.kb_id = $1 AND t.layer = 'typed'
-            AND t.invalidated_at IS NULL
-            AND ($2::uuid[] IS NULL OR t.id = ANY($2))
+    // OB 没有 UPDATE ... FROM / RETURNING，`array_agg(...)[1]` 也取不了下标：`at_` 用窗口
+    // MIN 复现 min()，`by_` 用 ROW_NUMBER 取排第一的那行（先排掉 NULL，对应 array_agg 跳过 NULL）
+    const SRC: &str = "JOIN (SELECT fact_id, MIN(at_) OVER (PARTITION BY fact_id) AS at_, by_
+                   FROM (SELECT u.fact_id, s.attested_from AS at_, s.attested_by AS by_,
+                                ROW_NUMBER() OVER (PARTITION BY u.fact_id
+                                                   ORDER BY s.attested_by IS NULL, s.attested_from IS NULL,
+                                                            s.attested_from, s.id) AS rn
+                           FROM (SELECT ts.fact_id, ts.statement_id
+                                   FROM typed_fact_sources ts
+                                   JOIN facts k ON k.id = ts.statement_id AND k.kb_id = ?
+                                 UNION ALL
+                                 -- 规则的来源按规则的库筛：类别词规则的来源是实体，没有陈述
+                                 SELECT i.fact_id, i.statement_id
+                                   FROM implied_fact_sources i
+                                   JOIN implication_rules r ON r.id = i.rule_id AND r.kb_id = ?) u
+                          LEFT JOIN facts s ON s.id = u.statement_id AND s.invalidated_at IS NULL) x
+                  WHERE x.rn = 1) src
+             ON t.id = src.fact_id AND t.kb_id = ? AND t.layer = 'typed' AND t.invalidated_at IS NULL";
+    const REST: &str = "(? IS NULL OR t.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j))
             AND (t.implied
                  OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = t.id))
-            AND (t.attested_from IS DISTINCT FROM src.at
-                 OR t.attested_by IS DISTINCT FROM src.by)
-          RETURNING t.id",
-    )
+            AND (NOT (t.attested_from <=> src.at_) OR NOT (t.attested_by <=> src.by_))";
+    let moved = sqlx::query_scalar(&format!("SELECT t.id FROM facts t {SRC} WHERE {REST}"))
+        .persistent(false)
+        .bind(kb_id)
+        .bind(kb_id)
+        .bind(kb_id)
+        .bind(only.map(crate::json_array))
+        .bind(only.map(crate::json_array))
+        .fetch_all(&mut *conn)
+        .await?;
+    sqlx::query(&format!(
+        "UPDATE facts t {SRC} SET t.attested_from = src.at_, t.attested_by = src.by_ WHERE {REST}"
+    ))
     .persistent(false)
     .bind(kb_id)
-    .bind(only)
-    .fetch_all(ex)
+    .bind(kb_id)
+    .bind(kb_id)
+    .bind(only.map(crate::json_array))
+    .bind(only.map(crate::json_array))
+    .execute(&mut *conn)
     .await?;
     Ok(moved)
 }
@@ -519,7 +526,7 @@ struct Implied {
 }
 
 async fn imply_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     kb_id: Uuid,
     written: &mut Vec<Uuid>,
     unreadable: &mut Vec<(Uuid, Uuid, String)>,
@@ -527,7 +534,7 @@ async fn imply_in_tx(
     // 短语规则：签名下活着的、没 mood 的陈述；宾语是读数的答案（缓存里的实体或值），
     // 没有读数时就是陈述的宾语。已经有活着的隐含行以这条陈述为来源的不再算
     let by_statement: Vec<Implied> = sqlx::query_as(&format!(
-        "SELECT r.id AS rule, s.id AS statement, NULL::uuid AS entity,
+        "SELECT r.id AS rule, s.id AS statement, CAST(NULL AS BINARY(16)) AS entity,
                 s.subject_id, r.conclude_property_id AS property,
                 CASE WHEN r.reading IS NULL THEN s.object_id ELSE pr.entity_id END AS object_id,
                 CASE WHEN r.reading IS NULL THEN s.object_value ELSE pr.value END AS object_value,
@@ -540,7 +547,7 @@ async fn imply_in_tx(
       LEFT JOIN entities oe ON oe.id = s.object_id
       LEFT JOIN phrase_readings pr ON r.reading IS NOT NULL AND pr.kb_id = r.kb_id
                                    AND pr.reading = r.reading AND pr.phrase = {TEXT}
-          WHERE r.kb_id = $1 AND r.status = 'approved' AND r.trigger = 'phrase'
+          WHERE r.kb_id = ? AND r.status = 'approved' AND r.trigger = 'phrase'
             AND {RULE_MATCH}
             AND {NO_MOOD}
             AND (r.reading IS NULL OR pr.entity_id IS NOT NULL OR pr.value IS NOT NULL)
@@ -560,17 +567,17 @@ async fn imply_in_tx(
     .await?;
     // 类别词规则：带这个类别词的活着的实体；宾语必须来自读数（类别词自己没有宾语）
     let by_entity: Vec<Implied> = sqlx::query_as(&format!(
-        "SELECT r.id AS rule, NULL::uuid AS statement, e.id AS entity,
+        "SELECT r.id AS rule, CAST(NULL AS BINARY(16)) AS statement, e.id AS entity,
                 e.id AS subject_id, r.conclude_property_id AS property,
                 pr.entity_id AS object_id, pr.value AS object_value,
-                NULL::timestamptz AS valid_from, NULL::text AS valid_from_precision, NULL::text AS valid_from_grade,
-                NULL::timestamptz AS valid_to, NULL::text AS valid_to_precision,
-                NULL::timestamptz AS attested_from, 0.9::real AS confidence, rt.temporal, rt.kind, {SHAPE}
+                CAST(NULL AS DATETIME(6)) AS valid_from, CAST(NULL AS CHAR) AS valid_from_precision, CAST(NULL AS CHAR) AS valid_from_grade,
+                CAST(NULL AS DATETIME(6)) AS valid_to, CAST(NULL AS CHAR) AS valid_to_precision,
+                CAST(NULL AS DATETIME(6)) AS attested_from, CAST(0.9 AS FLOAT) AS confidence, rt.temporal, rt.kind, {SHAPE}
            FROM implication_rules r
            JOIN relation_types rt ON rt.id = r.conclude_property_id
            JOIN entities e ON e.kb_id = r.kb_id AND e.merged_into IS NULL AND {KIND} = r.phrase
            JOIN phrase_readings pr ON pr.kb_id = r.kb_id AND pr.reading = r.reading AND pr.phrase = r.phrase
-          WHERE r.kb_id = $1 AND r.status = 'approved' AND r.trigger = 'kind_word' AND r.reading IS NOT NULL
+          WHERE r.kb_id = ? AND r.status = 'approved' AND r.trigger = 'kind_word' AND r.reading IS NOT NULL
             AND (pr.entity_id IS NOT NULL OR pr.value IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i JOIN facts t ON t.id = i.fact_id
                              WHERE i.rule_id = r.id AND i.entity_id = e.id AND t.invalidated_at IS NULL)
@@ -634,14 +641,14 @@ async fn imply_in_tx(
         written.push(fact);
         if new {
             implied += 1;
-            sqlx::query("UPDATE facts SET implied = TRUE WHERE id = $1")
+            sqlx::query("UPDATE facts SET implied = 1 WHERE id = ?")
                 .bind(fact)
                 .execute(&mut **tx)
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
+             VALUES (?, ?, ?, ?) ",
         )
         .bind(fact)
         .bind(d.rule)
@@ -652,12 +659,12 @@ async fn imply_in_tx(
         // 证据：短语规则抄触发它的那条陈述的引文——读的人从这句得出的结论，证据就是这句
         if let Some(statement) = d.statement {
             sqlx::query(
-                "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
+                "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
                                             proposed_predicate, quote_start, quote_end)
-                 SELECT $1, chunk_id, quote, document_id, doc_version, proposed_predicate,
+                 SELECT ?, chunk_id, quote, document_id, doc_version, proposed_predicate,
                         quote_start, quote_end
-                   FROM fact_evidence WHERE fact_id = $2
-                 ON CONFLICT DO NOTHING",
+                   FROM fact_evidence WHERE fact_id = ?
+                 ",
             )
             .bind(fact)
             .bind(statement)
@@ -750,31 +757,38 @@ fn raw_text(raw: &Value) -> String {
 /// 物化每轮重算，上一轮读不出、这一轮属性改成文本读出来了的，行跟着退掉。文档从陈述的
 /// 证据取；没有证据的陈述（人写的）没有文档可挂，不记
 async fn record_unreadable(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     kb_id: Uuid,
     unreadable: &[(Uuid, Uuid, String)],
 ) -> AppResult<()> {
-    let statements: Vec<Uuid> = unreadable.iter().map(|u| u.0).collect();
-    let properties: Vec<Uuid> = unreadable.iter().map(|u| u.1).collect();
-    let raws: Vec<String> = unreadable.iter().map(|u| u.2.clone()).collect();
+    // OB 无数组类型：PG 的 `unnest(a, b, c) AS x(...)` 改成一行一个 JSON 对象，
+    // 三列从 JSON_TABLE 里取出来；`raw` 用 TEXT，VARCHAR 会在超长时静默截断
+    let triples: Vec<serde_json::Value> = unreadable
+        .iter()
+        .map(|(statement, property, raw)| {
+            serde_json::json!({ "statement": statement, "property": property, "raw": raw })
+        })
+        .collect();
     let rows: Vec<crate::extraction_drops::Unreadable> =
         sqlx::query_as::<_, (Uuid, String, String)>(
-            "SELECT fe.document_id, rt.key, se.canonical_name || ' → ' || x.raw
-           FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS x(statement, property, raw)
+            "SELECT fe.document_id, rt.key, CONCAT(se.canonical_name, ' → ', x.raw)
+           FROM (SELECT UUID_TO_BIN(_j.statement) AS statement, UUID_TO_BIN(_j.property) AS property, _j.raw
+                   FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (
+                            statement VARCHAR(36) PATH '$.statement',
+                            property VARCHAR(36) PATH '$.property',
+                            raw TEXT PATH '$.raw')) _j) x
            JOIN relation_types rt ON rt.id = x.property
            JOIN facts s ON s.id = x.statement
            JOIN entities se ON se.id = s.subject_id
            JOIN LATERAL (SELECT fe.document_id FROM fact_evidence fe
                           WHERE fe.fact_id = x.statement AND fe.document_id IS NOT NULL
-                          ORDER BY fe.quote_start NULLS LAST LIMIT 1) fe ON true
-          WHERE rt.kb_id = $1
+                          ORDER BY fe.quote_start IS NULL, fe.quote_start LIMIT 1) fe ON true
+          WHERE rt.kb_id = ?
           ORDER BY x.statement",
         )
         .persistent(false)
+        .bind(crate::json_array(&triples))
         .bind(kb_id)
-        .bind(&statements)
-        .bind(&properties)
-        .bind(&raws)
         .fetch_all(&mut **tx)
         .await?
         .into_iter()
@@ -826,14 +840,17 @@ fn no_mood_spoken() -> String {
 
 /// 类别词的归一（同 type_bindings）：这里要在 SQL 里对上实体的 specific_type
 fn kind_word_sql(col: &str) -> String {
-    format!("lower(btrim(regexp_replace({col}, '\\s+', ' ', 'g')))")
+    // OB 的 REGEXP_REPLACE 默认全局替换，没有 'g' 旗；btrim 换 TRIM；
+    // 返回 LONGTEXT（binary），CAST 回 CHAR 才能解码成 String。
+    // CAST 出来的 CHAR 带连接排序规则，跟 utf8mb4_0900_as_cs 的列比会报 1267，显式指定
+    format!("CAST(lower(TRIM(REGEXP_REPLACE({col}, '\\\\s+', ' '))) AS CHAR(1024)) COLLATE utf8mb4_0900_as_cs")
 }
 
 /// 库里活着的、从陈述算出来的类型化行数。
-pub async fn count(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
+pub async fn count(pool: &MySqlPool, kb_id: Uuid) -> AppResult<i64> {
     Ok(sqlx::query_scalar(
         "SELECT count(*) FROM facts
-          WHERE kb_id = $1 AND layer = 'typed' AND from_statement_id IS NOT NULL
+          WHERE kb_id = ? AND layer = 'typed' AND from_statement_id IS NOT NULL
             AND invalidated_at IS NULL",
     )
     .bind(kb_id)
@@ -846,11 +863,11 @@ pub async fn count(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// 69 万个来源的库上跑了十二小时，这样写两分钟。条件和删掉的行都没变。
 fn source_cleanup_sql() -> String {
     format!(
-        "WITH holding AS MATERIALIZED (
+        "WITH holding AS (
              SELECT src.fact_id, src.statement_id
                FROM typed_fact_sources src
-               JOIN facts t ON t.id = src.fact_id AND t.kb_id = $1 AND t.invalidated_at IS NULL
-               JOIN facts s ON s.id = src.statement_id AND s.kb_id = $1
+               JOIN facts t ON t.id = src.fact_id AND t.kb_id = ? AND t.invalidated_at IS NULL
+               JOIN facts s ON s.id = src.statement_id AND s.kb_id = ?
                            AND s.invalidated_at IS NULL
                JOIN entities se ON se.id = s.subject_id
           LEFT JOIN entities oe ON oe.id = s.object_id
@@ -860,9 +877,9 @@ fn source_cleanup_sql() -> String {
                 AND ((b.direction = 'forward' AND t.subject_id = s.subject_id)
                   OR (b.direction = 'reverse' AND t.subject_id = s.object_id))
                 AND {NO_MOOD})
-         DELETE FROM typed_fact_sources src
-          USING facts t
-          WHERE src.fact_id = t.id AND t.kb_id = $1
+         DELETE src FROM typed_fact_sources src
+          JOIN facts t ON src.fact_id = t.id
+          WHERE t.kb_id = ?
             AND NOT EXISTS (SELECT 1 FROM holding h
                              WHERE h.fact_id = src.fact_id
                                AND h.statement_id = src.statement_id)",

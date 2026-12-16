@@ -31,49 +31,55 @@
 -- 缺省开：抽取只写开放图谱（0044 决定 2），升级后所有库都走这条路——没有已发布的版本，
 -- 不留遗留层。关掉 = 走带本体的那条老路，它按 0044 决定 3 作为已批准本体下的可选第二路
 -- 保留到对齐追平为止
-ALTER TABLE knowledge_bases
-    ADD COLUMN open_extraction BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE knowledge_bases ADD COLUMN open_extraction TINYINT(1) NOT NULL DEFAULT 1;
 
-ALTER TABLE facts
-    ADD COLUMN layer TEXT NOT NULL DEFAULT 'typed' CHECK (layer IN ('typed', 'open')),
-    ADD COLUMN phrase TEXT,
-    ADD CONSTRAINT facts_open_statement_shape
+ALTER TABLE facts ADD COLUMN layer VARCHAR(255) NOT NULL DEFAULT 'typed';
+
+ALTER TABLE facts ADD COLUMN phrase VARCHAR(255) ;
+
+ALTER TABLE facts ADD CONSTRAINT facts_open_statement_shape
         CHECK (layer <> 'open' OR (phrase IS NOT NULL AND predicate_id IS NULL));
 
+ALTER TABLE facts ADD CONSTRAINT facts_layer_check CHECK (layer IN ('typed', 'open'));
+
 -- 开放陈述按 (库, 主语, 短语) 去重，只在活着的行里找
-CREATE INDEX facts_open_by_subject ON facts (kb_id, subject_id, phrase)
-    WHERE layer = 'open' AND invalidated_at IS NULL;
+CREATE INDEX facts_open_by_subject ON facts (layer, kb_id, subject_id, phrase, invalidated_at);
 
 -- 引文在 chunks.text 里的字符偏移（不是字节）；NULL = 没定位到
-ALTER TABLE fact_evidence
-    ADD COLUMN quote_start INT,
-    ADD COLUMN quote_end   INT;
+ALTER TABLE fact_evidence ADD COLUMN quote_start INT ;
+
+ALTER TABLE fact_evidence ADD COLUMN quote_end INT;
 
 -- 一个被描述、没有名字的东西
 ALTER TABLE entities ADD COLUMN description TEXT;
 
 CREATE TABLE statement_qualifiers (
-    fact_id   UUID NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    fact_id BINARY(16) NOT NULL,
     -- 文档自己的角色词
-    role      TEXT NOT NULL,
-    value     JSONB,
-    entity_id UUID REFERENCES entities(id) ON DELETE CASCADE,
-    PRIMARY KEY (fact_id, role),
-    CHECK ((value IS NOT NULL) <> (entity_id IS NOT NULL))
-);
+    role VARCHAR(64) NOT NULL,
+    value JSON,
+    entity_id BINARY(16),
+    CONSTRAINT statement_qualifiers_pkey PRIMARY KEY (fact_id, role),
+    CONSTRAINT statement_qualifiers_check CHECK ((value IS NOT NULL) <> (entity_id IS NOT NULL)),
+    CONSTRAINT statement_qualifiers_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT statement_qualifiers_entity_id_fkey FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE time_mentions (
-    id          UUID PRIMARY KEY,
-    kb_id       UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    fact_id     UUID NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
-    chunk_id    UUID NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
+    fact_id BINARY(16) NOT NULL,
+    chunk_id BINARY(16) NOT NULL,
     -- 照抄的字，永远不是算出来的日期
-    text        TEXT NOT NULL,
+    text TEXT NOT NULL,
     -- 在 chunks.text 里的字符偏移
-    char_start  INT  NOT NULL,
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (fact_id, chunk_id, char_start)
-);
+    char_start INT NOT NULL,
+    recorded_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT time_mentions_fact_id_chunk_id_char_start_key UNIQUE (fact_id, chunk_id, char_start),
+    CONSTRAINT time_mentions_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT time_mentions_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT time_mentions_chunk_id_fkey FOREIGN KEY (chunk_id) REFERENCES chunks (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 读陈述时把它的时间词一起带出来，按事实取
 CREATE INDEX time_mentions_fact_idx ON time_mentions (fact_id);

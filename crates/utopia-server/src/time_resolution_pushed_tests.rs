@@ -47,7 +47,7 @@ type MentionRow = (String, String, Option<String>, Option<String>);
 /// 一个 `statements` 来源、一篇推送来的文档（块就是载荷）、随需一个脚本化的对话端点。
 /// `replies` 为 None 时不配模型——这正是这条路的测试点
 struct Rig {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -62,8 +62,8 @@ impl Rig {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, source, doc, chunk) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -75,15 +75,17 @@ impl Rig {
         // 存的文档是 `push_statements` 自己重排出来的那份：身份、日期（有的话），
         // 再是契约的三个数组，键序固定
         let text = serde_json::to_string_pretty(&payload)?;
+        // OB 没有 PG 的 $$ 美元引用：按 MySQL 字面量转义（反斜杠与单引号）
+        let text_lit = text.replace('\\', "\\\\").replace('\'', "''");
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','pushed-time');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','pushed-time');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','pushed-time');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','statements','robot-1');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'pushed-time');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'pushed-time');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'pushed-time');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES (UUID_TO_BIN('{source}'),UUID_TO_BIN('{kb}'),'statements','robot-1', CAST('{{}}' AS JSON));
              INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES
-                 ('{doc}','{kb}','obs-1.json','x{doc}','{source}');
+                 (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'obs-1.json','x{doc}',UUID_TO_BIN('{source}'));
              INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-                 ('{chunk}','{kb}','{doc}',0,$${text}$$);"
+                 (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'{text_lit}');"
         ))
         .execute(&pool)
         .await?;
@@ -146,7 +148,7 @@ impl Rig {
             "SELECT o.canonical_name, f.valid_from, f.valid_from_precision,
                     f.valid_to, f.valid_to_precision, f.valid_from_grade
                FROM facts f JOIN entities o ON o.id = f.object_id
-              WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
+              WHERE f.kb_id = ? AND f.layer = 'open' AND f.invalidated_at IS NULL
               ORDER BY o.canonical_name",
         )
         .bind(self.kb)
@@ -158,7 +160,7 @@ impl Rig {
     async fn mention_rows(&self) -> anyhow::Result<Vec<MentionRow>> {
         Ok(sqlx::query_as(
             "SELECT text, role, grade, shape FROM time_mentions
-              WHERE kb_id = $1 ORDER BY role, text",
+              WHERE kb_id = ? ORDER BY role, text",
         )
         .bind(self.kb)
         .fetch_all(&self.pool)
@@ -176,12 +178,12 @@ impl Rig {
         if let Some(server) = self.server {
             server.abort();
         }
-        sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.doc.to_string())
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -420,8 +422,8 @@ async fn a_document_mention_that_looks_machine_readable_stays_on_the_model_path(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb, doc, chunk) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -430,13 +432,14 @@ async fn a_document_mention_that_looks_machine_readable_stays_on_the_model_path(
         Uuid::now_v7(),
     );
     let text = "The cup was on the kitchen table at 2026-09-23T08:14:03Z.";
+    let text_lit = text.replace('\\', "\\\\").replace('\'', "''");
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','document-path');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','document-path');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','document-path');
-         INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','note.md','x{doc}');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'document-path');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'document-path');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'document-path');
+         INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'note.md','x{doc}');
          INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-             ('{chunk}','{kb}','{doc}',0,$${text}$$);"
+             (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'{text_lit}');"
     ))
     .execute(&pool)
     .await?;
@@ -501,19 +504,19 @@ async fn a_document_mention_that_looks_machine_readable_stays_on_the_model_path(
     let row: (Option<DateTime<Utc>>, Option<String>) = sqlx::query_as(
         "SELECT f.valid_from, f.valid_from_grade FROM facts f
            JOIN entities o ON o.id = f.object_id
-          WHERE f.kb_id = $1 AND f.layer = 'open' AND o.canonical_name = 'the kitchen table'",
+          WHERE f.kb_id = ? AND f.layer = 'open' AND o.canonical_name = 'the kitchen table'",
     )
     .bind(kb)
     .fetch_one(&pool)
     .await?;
     assert_eq!(row, (at(2026, 9, 23, 8, 14, 3), Some("A".to_string())));
     server.abort();
-    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id'=$1 OR payload->>'kb_id'=$2")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(doc.to_string())
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

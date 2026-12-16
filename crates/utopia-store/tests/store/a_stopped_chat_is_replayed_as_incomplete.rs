@@ -1,6 +1,6 @@
 //! 停止标记随原文回放，模型上下文另外说明回答未完成（#934）。
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::conversations::{self, TurnRecord};
 use uuid::Uuid;
 
@@ -9,29 +9,29 @@ async fn a_stopped_chat_is_replayed_as_incomplete() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'stopped-chat-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'stopped-chat-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     let result = async {
-        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'stopped-chat-test')")
+        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'stopped-chat-test')")
             .bind(ws)
             .bind(org)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'stopped-chat-test')")
+        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'stopped-chat-test')")
             .bind(kb)
             .bind(ws)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO users (id, org_id, email, password_hash, display_name) VALUES ($1, $2, $3, '', 'Stopped Chat')")
+        sqlx::query("INSERT INTO users (id, org_id, email, password_hash, display_name) VALUES (?, ?, ?, '', 'Stopped Chat')")
             .bind(user)
             .bind(org)
             .bind(format!("{user}@stopped-chat.test"))
@@ -81,7 +81,7 @@ async fn a_stopped_chat_is_replayed_as_incomplete() -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     }.await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -13,7 +13,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::documents;
 use uuid::Uuid;
 
@@ -26,7 +26,7 @@ struct Fx {
     rel: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -34,44 +34,43 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
     );
     let (src, etype, rel) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'purge-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'purge-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'purge-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'purge-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@purge.test', 'p', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@purge.test'), 'p', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'purge-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'purge-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'f')")
+    sqlx::query("INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, 'folder', 'f', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'knows', 'knows')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'knows', 'knows')",
     )
     .bind(rel)
     .bind(kb)
@@ -88,7 +87,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
 }
 
 async fn document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fx,
     name: &str,
     sha: &str,
@@ -97,7 +96,7 @@ async fn document(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status, external_key)
-         VALUES ($1, $2, $3, $4, $5, 'ready', $6)",
+         VALUES (?, ?, ?, ?, ?, 'ready', ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -110,10 +109,10 @@ async fn document(
     Ok(id)
 }
 
-async fn chunk(pool: &PgPool, f: &Fx, doc: Uuid) -> anyhow::Result<Uuid> {
+async fn chunk(pool: &MySqlPool, f: &Fx, doc: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'gone soon')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'gone soon')",
     )
     .bind(id)
     .bind(f.kb)
@@ -123,9 +122,9 @@ async fn chunk(pool: &PgPool, f: &Fx, doc: Uuid) -> anyhow::Result<Uuid> {
     Ok(id)
 }
 
-async fn version(pool: &PgPool, doc: Uuid, sha: &str) -> anyhow::Result<()> {
+async fn version(pool: &MySqlPool, doc: Uuid, sha: &str) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO document_versions (id, document_id, version, sha256) VALUES ($1, $2, 1, $3)",
+        "INSERT INTO document_versions (id, document_id, version, sha256) VALUES (?, ?, 1, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(doc)
@@ -135,10 +134,10 @@ async fn version(pool: &PgPool, doc: Uuid, sha: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
     )
     .bind(id)
     .bind(f.kb)
@@ -149,11 +148,11 @@ async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
     Ok(id)
 }
 
-async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, chunk: Uuid) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, f: &Fx, s: Uuid, o: Uuid, chunk: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -162,7 +161,7 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, chunk: Uuid) -> anyhow::R
     .bind(o)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, quote) VALUES ($1, $2, 'q')")
+    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, quote) VALUES (?, ?, 'q')")
         .bind(id)
         .bind(chunk)
         .execute(pool)
@@ -170,15 +169,15 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, chunk: Uuid) -> anyhow::R
     Ok(id)
 }
 
-async fn count(pool: &PgPool, sql: &str, id: Uuid) -> anyhow::Result<i64> {
+async fn count(pool: &MySqlPool, sql: &str, id: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(sql).bind(id).fetch_one(pool).await?)
 }
 
 /// (deleted_at 有, purged_at 有, external_key)
-async fn tombstone(pool: &PgPool, id: Uuid) -> anyhow::Result<(bool, bool, Option<String>)> {
+async fn tombstone(pool: &MySqlPool, id: Uuid) -> anyhow::Result<(bool, bool, Option<String>)> {
     Ok(sqlx::query_as(
         "SELECT deleted_at IS NOT NULL, purged_at IS NOT NULL, external_key
-           FROM documents WHERE id = $1",
+           FROM documents WHERE id = ?",
     )
     .bind(id)
     .fetch_one(pool)
@@ -190,7 +189,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     // 原文按内容寻址、跨库共用：指纹带上本次运行的随机后缀，别和库里残留的撞上
@@ -228,7 +227,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
         assert_eq!(
             count(
                 &pool,
-                "SELECT count(*) FROM chunks WHERE document_id = $1",
+                "SELECT count(*) FROM chunks WHERE document_id = ?",
                 a
             )
             .await?,
@@ -237,7 +236,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
         assert_eq!(
             count(
                 &pool,
-                "SELECT count(*) FROM fact_evidence WHERE fact_id = $1",
+                "SELECT count(*) FROM fact_evidence WHERE fact_id = ?",
                 only_a
             )
             .await?,
@@ -247,7 +246,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
         assert_eq!(
             count(
                 &pool,
-                "SELECT count(*) FROM document_versions WHERE document_id = $1",
+                "SELECT count(*) FROM document_versions WHERE document_id = ?",
                 a
             )
             .await?,
@@ -255,7 +254,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
         );
         assert_eq!(tombstone(&pool, a).await?, (true, true, None));
         let retired: bool =
-            sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $1")
+            sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?")
                 .bind(only_a)
                 .fetch_one(&pool)
                 .await?;
@@ -263,7 +262,7 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
         assert_eq!(
             count(
                 &pool,
-                "SELECT count(*) FROM document_deletions WHERE document_id = $1",
+                "SELECT count(*) FROM document_deletions WHERE document_id = ?",
                 a
             )
             .await?,
@@ -303,11 +302,11 @@ async fn a_purge_is_final() -> anyhow::Result<()> {
     .await;
 
     // 组织删除不级联到库：库自己删，别在共用的测试库里留墓碑
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

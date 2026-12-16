@@ -17,13 +17,17 @@
 //! 不收（[`decide_and_apply_if_current`]）。
 
 use chrono::{DateTime, Utc};
-use sqlx::{Executor, PgPool, Postgres, Transaction};
+use sqlx::{Executor, MySqlPool, MySql, Transaction};
 use std::collections::HashMap;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
 /// SQL 侧的归一：与 [`normalize`] 一致。`$col` 由调用处替换成列名。
-const KIND_WORD_SQL: &str = "lower(btrim(regexp_replace($col, '\\s+', ' ', 'g')))";
+/// OB 的 REGEXP_REPLACE 默认全局替换，没有 'g' 旗；btrim 换 TRIM；
+/// 返回 LONGTEXT（binary），CAST 回 CHAR 才能解码成 String。
+/// CAST 出来的 CHAR 带连接排序规则，跟 utf8mb4_0900_as_cs 的列比会报 1267，显式指定
+const KIND_WORD_SQL: &str =
+    "CAST(lower(TRIM(REGEXP_REPLACE($col, '\\\\s+', ' '))) AS CHAR(1024)) COLLATE utf8mb4_0900_as_cs";
 
 fn kind_word_sql(col: &str) -> String {
     KIND_WORD_SQL.replace("$col", col)
@@ -44,35 +48,44 @@ pub struct KindWordSignature {
     /// 归一过的词
     pub kind_word: String,
     /// 文档里见过的写法（最多 3 个，按出现次数）
+    #[sqlx(json)]
     pub words: Vec<String>,
     /// 这个词下活着的实体数
     pub count: i64,
     /// 例名（最多 3 个，有名字的在前，再按创建先后）
+    #[sqlx(json)]
     pub examples: Vec<String>,
     /// 以这些实体为主语的开放陈述里最常见的关系短语（最多 3 个）
+    #[sqlx(json)]
     pub phrases: Vec<String>,
 }
 
 /// 库里每个 distinct 的类别词：活着的（`merged_into` 空）、带类别词的实体。
 pub async fn signatures<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<KindWordSignature>> {
     let sql = format!(
         "WITH live AS (
              SELECT e.id, e.canonical_name, e.description, e.created_at,
-                    btrim(regexp_replace(e.specific_type, '\\s+', ' ', 'g')) AS spelling,
+                    CAST(TRIM(REGEXP_REPLACE(e.specific_type, '\\\\s+', ' ')) AS CHAR(1024)) AS spelling,
                     {kind} AS kind_word
              FROM entities e
-             WHERE e.kb_id = $1 AND e.merged_into IS NULL
-               AND e.specific_type IS NOT NULL AND btrim(e.specific_type) <> ''
+             WHERE e.kb_id = ? AND e.merged_into IS NULL
+               AND e.specific_type IS NOT NULL AND TRIM(e.specific_type) <> ''
          ),
          -- 写法、例名、关系短语的前 3 个各在一趟里聚出来。从前每个词各跑三个关联子查询，
          -- 每个都把全部实体（短语那个还连着陈述）重扫一遍，耗时随库的大小平方增长（#1096）
+         example_ranked AS (
+             SELECT kind_word, canonical_name,
+                    row_number() OVER (PARTITION BY kind_word
+                        ORDER BY (description IS NOT NULL) DESC, created_at, id) AS rn
+             FROM live
+         ),
          grouped AS (
              SELECT kind_word, count(*) AS count,
-                    (array_agg(canonical_name ORDER BY (description IS NOT NULL), created_at, id))[1:3] AS examples
-             FROM live GROUP BY kind_word
+                    JSON_ARRAYAGG(CASE WHEN rn <= 3 THEN JSON_OBJECT('rn', rn, 'v', canonical_name) END) AS examples
+             FROM example_ranked GROUP BY kind_word
          ),
          spellings AS (
              SELECT kind_word, spelling,
@@ -80,33 +93,68 @@ pub async fn signatures<'e>(
              FROM live GROUP BY kind_word, spelling
          ),
          words AS (
-             SELECT kind_word, array_agg(spelling ORDER BY rn) AS words
+             SELECT kind_word, JSON_ARRAYAGG(JSON_OBJECT('rn', rn, 'v', spelling)) AS words
              FROM spellings WHERE rn <= 3 GROUP BY kind_word
          ),
          phrase_counts AS (
              SELECT l.kind_word, f.phrase,
                     row_number() OVER (PARTITION BY l.kind_word ORDER BY count(*) DESC, f.phrase) AS rn
              FROM facts f JOIN live l ON l.id = f.subject_id
-             WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
+             WHERE f.kb_id = ? AND f.layer = 'open' AND f.invalidated_at IS NULL
                AND f.phrase IS NOT NULL
              GROUP BY l.kind_word, f.phrase
          ),
          phrases AS (
-             SELECT kind_word, array_agg(phrase ORDER BY rn) AS phrases
+             SELECT kind_word, JSON_ARRAYAGG(JSON_OBJECT('rn', rn, 'v', phrase)) AS phrases
              FROM phrase_counts WHERE rn <= 3 GROUP BY kind_word
          )
          SELECT g.kind_word,
                 g.count,
-                coalesce(w.words, '{{}}') AS words,
+                coalesce(w.words, CAST('[]' AS JSON)) AS words,
                 g.examples,
-                coalesce(p.phrases, '{{}}') AS phrases
+                coalesce(p.phrases, CAST('[]' AS JSON)) AS phrases
          FROM grouped g
          LEFT JOIN words w ON w.kind_word = g.kind_word
          LEFT JOIN phrases p ON p.kind_word = g.kind_word
          ORDER BY g.count DESC, g.kind_word",
         kind = kind_word_sql("e.specific_type")
     );
-    Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
+    let rows: Vec<SignatureRow> = sqlx::query_as(&sql)
+        .bind(kb_id)
+        .bind(kb_id)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter().map(SignatureRow::into_signature).collect()
+}
+
+/// `signatures` 的原始行：三个数组是带 rn 的对象数组（OB 聚合不保序），顺序在这里还原。
+#[derive(sqlx::FromRow)]
+struct SignatureRow {
+    kind_word: String,
+    count: i64,
+    words: sqlx::types::Json<Vec<serde_json::Value>>,
+    examples: sqlx::types::Json<Vec<Option<serde_json::Value>>>,
+    phrases: sqlx::types::Json<Vec<serde_json::Value>>,
+}
+
+impl SignatureRow {
+    fn into_signature(self) -> AppResult<KindWordSignature> {
+        fn ordered(items: Vec<Option<serde_json::Value>>) -> Vec<String> {
+            let mut items: Vec<serde_json::Value> = items.into_iter().flatten().collect();
+            items.sort_by_key(|o| o["rn"].as_i64().unwrap_or(0));
+            items
+                .into_iter()
+                .filter_map(|o| o["v"].as_str().map(str::to_string))
+                .collect()
+        }
+        Ok(KindWordSignature {
+            kind_word: self.kind_word,
+            words: ordered(self.words.0.into_iter().map(Some).collect()),
+            count: self.count,
+            examples: ordered(self.examples.0),
+            phrases: ordered(self.phrases.0.into_iter().map(Some).collect()),
+        })
+    }
 }
 
 /// 一个类别词判成了什么。
@@ -127,12 +175,12 @@ pub struct Binding {
 
 /// 库里全部绑定，按词序。
 pub async fn bindings<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
 ) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT kind_word, type_id, status, decided_at, decided_by, basis
-         FROM type_bindings WHERE kb_id = $1 ORDER BY kind_word",
+         FROM type_bindings WHERE kb_id = ? ORDER BY kind_word",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -150,13 +198,14 @@ pub struct ClassSnapshot {
 
 /// 读一个库的 [`ClassSnapshot`]。
 pub async fn class_snapshot<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
 ) -> AppResult<ClassSnapshot> {
-    let rows: Vec<(Uuid, DateTime<Utc>, Vec<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, DateTime<Utc>, sqlx::types::Json<Vec<Uuid>>)> = sqlx::query_as(
         "SELECT t.id, t.updated_at,
-                ARRAY(SELECT p.parent_id FROM entity_type_parents p WHERE p.child_id = t.id)
-         FROM entity_types t WHERE t.kb_id = $1",
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(p.parent_id))
+                            FROM entity_type_parents p WHERE p.child_id = t.id), JSON_ARRAY())
+         FROM entity_types t WHERE t.kb_id = ?",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -164,7 +213,7 @@ pub async fn class_snapshot<'e>(
     let mut snapshot = ClassSnapshot::default();
     for (id, at, parents) in rows {
         snapshot.versions.insert(id, at);
-        snapshot.parents.insert(id, parents);
+        snapshot.parents.insert(id, parents.0);
     }
     Ok(snapshot)
 }
@@ -225,19 +274,19 @@ fn fingerprint(text: &str) -> String {
 ///
 /// 对齐的 worker 已不读它：时间戳看不见模型答题期间的编辑（#795），过期改按指纹判
 /// （[`ClassSnapshot::basis`]）。留着给只要粗信号的调用方。
-pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<String>> {
+pub async fn stale(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT b.kind_word
          FROM type_bindings b
          LEFT JOIN entity_types t ON t.id = b.type_id
-         WHERE b.kb_id = $1
+         WHERE b.kb_id = ?
            AND ((b.status = 'bound' AND t.updated_at > b.decided_at)
                 OR (b.status IN ('none', 'undecided')
                     AND b.decided_at < (SELECT max(updated_at) FROM entity_types
-                                        WHERE kb_id = $1)))
+                                        WHERE kb_id = ?)))
          ORDER BY b.kind_word",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_all(pool)
     .await?)
 }
@@ -248,8 +297,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<String>> {
 /// 反过来人可以改代理的。`words` 传空时保留已有的写法——人在界面上拍板时手里
 /// 未必有签名。这里写下的判定不带指纹：代理的判定走 [`decide_and_apply_if_current`]。
 #[allow(clippy::too_many_arguments)]
-pub async fn decide<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+pub async fn decide(
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind_word: &str,
     words: &[String],
@@ -258,15 +307,19 @@ pub async fn decide<'e>(
     votes: &serde_json::Value,
     decided_by: &str,
 ) -> AppResult<bool> {
-    decide_with_basis(
-        pool, kb_id, kind_word, words, type_id, status, votes, decided_by, None,
+    // 判定与读回它的结果放同一事务：读回要在同一把锁里看，见 decide_with_basis
+    let mut tx = pool.begin().await?;
+    let written = decide_with_basis(
+        &mut tx, kb_id, kind_word, words, type_id, status, votes, decided_by, None,
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(written)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decide_with_basis<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+async fn decide_with_basis(
+    connection: &mut sqlx::MySqlConnection,
     kb_id: Uuid,
     kind_word: &str,
     words: &[String],
@@ -297,33 +350,52 @@ async fn decide_with_basis<'e>(
             "an empty kind word binds nothing".into(),
         ));
     }
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO type_bindings
              (id, kb_id, kind_word, words, type_id, status, votes, decided_at, decided_by, basis)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9)
-         ON CONFLICT (kb_id, kind_word) DO UPDATE
-            SET words = CASE WHEN cardinality(EXCLUDED.words) = 0
-                             THEN type_bindings.words ELSE EXCLUDED.words END,
-                type_id = EXCLUDED.type_id,
-                status = EXCLUDED.status,
-                votes = EXCLUDED.votes,
-                decided_at = now(),
-                decided_by = EXCLUDED.decided_by,
-                basis = EXCLUDED.basis
-          WHERE NOT (type_bindings.decided_by = 'person' AND EXCLUDED.decided_by = 'agent')",
+         VALUES (?, ?, ?, ?, ?, ?, ?, now(6), ?, ?)
+         ON DUPLICATE KEY UPDATE
+            words = CASE WHEN JSON_LENGTH(VALUES(words)) = 0
+                         THEN type_bindings.words
+                         WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                         THEN type_bindings.words
+                         ELSE VALUES(words) END,
+            type_id = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                           THEN type_bindings.type_id ELSE VALUES(type_id) END,
+            status = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                          THEN type_bindings.status ELSE VALUES(status) END,
+            votes = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                         THEN type_bindings.votes ELSE VALUES(votes) END,
+            decided_at = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                              THEN type_bindings.decided_at ELSE now(6) END,
+            decided_by = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                              THEN type_bindings.decided_by ELSE VALUES(decided_by) END,
+            basis = CASE WHEN type_bindings.decided_by = 'person' AND VALUES(decided_by) = 'agent'
+                         THEN type_bindings.basis ELSE VALUES(basis) END",
     )
     .bind(Uuid::now_v7())
     .bind(kb_id)
     .bind(&kind_word)
-    .bind(words)
+    .bind(crate::json_array(words))
     .bind(type_id)
     .bind(status)
     .bind(votes)
     .bind(decided_by)
     .bind(basis)
-    .execute(pool)
+    .execute(&mut *connection)
     .await?;
-    Ok(res.rows_affected() > 0)
+    // 这条 upsert 写没写进去，不能看 rows_affected：OB 走二进制协议时，一行被
+    // ON DUPLICATE KEY UPDATE 命中、每个 CASE 又都把旧值原样留下（代理撞上人的判定），
+    // 它照样报「影响了一行」。读回这一行的判定者才说得清：写进去的必然是这次判的人。
+    // 行此刻被这条语句锁着，读回看到的就是它自己写的。
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT decided_by FROM type_bindings WHERE kb_id = ? AND kind_word = ?",
+    )
+    .bind(kb_id)
+    .bind(&kind_word)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(stored.as_deref() == Some(decided_by))
 }
 
 /// Store a decision and its entity projection in one transaction.
@@ -332,7 +404,7 @@ async fn decide_with_basis<'e>(
 /// A rejected agent decision changes neither the binding nor the entities.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_and_apply(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind_word: &str,
     words: &[String],
@@ -376,7 +448,7 @@ pub enum Acceptance {
 /// the decision stale and asks again.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_and_apply_if_current(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind_word: &str,
     words: &[String],
@@ -388,10 +460,9 @@ pub async fn decide_and_apply_if_current(
 ) -> AppResult<Acceptance> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "SELECT id FROM entity_types WHERE kb_id = $1 AND id = ANY($2) ORDER BY id FOR SHARE",
+        "SELECT id FROM entity_types WHERE kb_id = ? AND id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j) ORDER BY id LOCK IN SHARE MODE",
     )
-    .bind(kb_id)
-    .bind(candidates)
+    .bind(kb_id).bind(crate::json_array(&candidates))
     .fetch_all(&mut *tx)
     .await?;
     if class_snapshot(&mut *tx, kb_id).await?.basis(candidates) != basis {
@@ -427,7 +498,7 @@ pub async fn decide_and_apply_if_current(
 /// under this kind word, and a job queued after the commit could be lost with
 /// the process in between.
 pub async fn decide_and_apply_human(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind_word: &str,
     type_id: Option<Uuid>,
@@ -435,19 +506,24 @@ pub async fn decide_and_apply_human(
 ) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let result = async {
-        sqlx::query("SET LOCAL lock_timeout = '2s'")
-            .execute(&mut *tx)
-            .await?;
-        let written = decide_and_apply_human_tx(&mut tx, kb_id, kind_word, type_id, votes).await?;
-        if written {
-            crate::jobs::enqueue_unless_queued_tx(
-                &mut tx,
-                "align_phrases",
-                serde_json::json!({ "kb_id": kb_id }),
-            )
-            .await?;
+        // OB 没有 SET LOCAL lock_timeout：会话级变量，用完恢复（见 locks）
+        let old = crate::locks::set_lock_timeout(&mut *tx, 2_000_000).await?;
+        let written = async {
+            let written =
+                decide_and_apply_human_tx(&mut tx, kb_id, kind_word, type_id, votes).await?;
+            if written {
+                crate::jobs::enqueue_unless_queued_tx(
+                    &mut tx,
+                    "align_phrases",
+                    serde_json::json!({ "kb_id": kb_id }),
+                )
+                .await?;
+            }
+            Ok::<bool, AppError>(written)
         }
-        Ok::<bool, AppError>(written)
+        .await;
+        crate::locks::restore_lock_timeout(&mut *tx, old).await;
+        written
     }
     .await;
     match result {
@@ -474,7 +550,7 @@ pub async fn decide_and_apply_human(
 /// need in the same transaction, and sets its own lock timeout and maps it with
 /// [`busy_on_lock_timeout`].
 pub async fn decide_and_apply_human_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     kind_word: &str,
     type_id: Option<Uuid>,
@@ -494,12 +570,11 @@ pub async fn decide_and_apply_human_tx(
     .await
 }
 
-/// A lock wait that ran out (55P03 under `lock_timeout`) means another operation
-/// is updating the kind word: answer the retryable 409 the review page knows.
+/// A lock wait that ran out (OB 1205 under `ob_trx_lock_timeout`) or a deadlock
+/// (OB 1213) means another operation is updating the kind word: answer the
+/// retryable 409 the review page knows.
 pub fn busy_on_lock_timeout(error: AppError) -> AppError {
-    if matches!(&error, AppError::Db(sqlx::Error::Database(e))
-        if e.code().as_deref() == Some("55P03"))
-    {
+    if crate::locks::is_lock_timeout(&error) || crate::locks::is_deadlock(&error) {
         return AppError::CodedConflict {
             code: "alignment_busy",
             message:
@@ -512,7 +587,7 @@ pub fn busy_on_lock_timeout(error: AppError) -> AppError {
 
 #[allow(clippy::too_many_arguments)]
 async fn write_decision_and_projection(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut sqlx::MySqlConnection,
     kb_id: Uuid,
     kind_word: &str,
     words: &[String],
@@ -553,20 +628,22 @@ async fn write_decision_and_projection(
 /// 「建议加类」就不再是建议，`proposed_type` 一并清掉——否则本体页会继续为一个
 /// 已经有类的词喊着要建类。
 pub async fn apply<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
     kind_word: &str,
     type_id: Uuid,
 ) -> AppResult<u64> {
     let sql = format!(
         "UPDATE entities
-            SET type_id = $3, type_source = 'aligned', proposed_type = NULL, updated_at = now()
-          WHERE kb_id = $1 AND merged_into IS NULL AND type_source <> 'human'
-            AND specific_type IS NOT NULL AND {kind} = $2
-            AND type_id IS DISTINCT FROM $3",
+            SET type_id = ?, type_source = 'aligned', proposed_type = NULL, updated_at = now(6)
+          WHERE kb_id = ? AND merged_into IS NULL AND type_source <> 'human'
+            AND specific_type IS NOT NULL AND {kind} = ?
+            AND NOT (type_id <=> ?)",
         kind = kind_word_sql("specific_type")
     );
+    // type_id 出现两次，绑两次
     let res = sqlx::query(&sql)
+        .bind(type_id)
         .bind(kb_id)
         .bind(normalize(kind_word))
         .bind(type_id)
@@ -578,15 +655,15 @@ pub async fn apply<'e>(
 /// 绑定变成 none 或失效时：按它对齐上去的实体失去那个类。只动 `aligned` 的行——
 /// 抽取判的、引擎猜的、人拍的都不是这条绑定给的。返回改动数。
 pub async fn unapply<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
     kind_word: &str,
 ) -> AppResult<u64> {
     let sql = format!(
         "UPDATE entities
-            SET type_id = NULL, type_source = 'extracted', updated_at = now()
-          WHERE kb_id = $1 AND merged_into IS NULL AND type_source = 'aligned'
-            AND specific_type IS NOT NULL AND {kind} = $2",
+            SET type_id = NULL, type_source = 'extracted', updated_at = now(6)
+          WHERE kb_id = ? AND merged_into IS NULL AND type_source = 'aligned'
+            AND specific_type IS NOT NULL AND {kind} = ?",
         kind = kind_word_sql("specific_type")
     );
     let res = sqlx::query(&sql)
@@ -608,18 +685,18 @@ pub async fn unapply<'e>(
 /// 每篇抽完、每轮类别词对齐开跑前各补一次。幂等：已在那个类上的不算改动。与 [`apply`]
 /// 同一条规矩：人定过类的不动（`type_source = 'human'`），`proposed_type` 一并清掉
 pub async fn apply_bound<'e>(
-    pool: impl Executor<'e, Database = Postgres>,
+    pool: impl Executor<'e, Database = MySql>,
     kb_id: Uuid,
 ) -> AppResult<u64> {
+    // PG 的 `UPDATE … FROM` 在 OB 换成多表 UPDATE：先连后设，条件都在 WHERE 里
     let sql = format!(
         "UPDATE entities e
-            SET type_id = b.type_id, type_source = 'aligned', proposed_type = NULL, updated_at = now()
-           FROM type_bindings b
-          WHERE e.kb_id = $1 AND b.kb_id = e.kb_id
-            AND b.status = 'bound' AND b.type_id IS NOT NULL
+            JOIN type_bindings b ON b.kb_id = e.kb_id AND {kind} = b.kind_word
+            SET e.type_id = b.type_id, e.type_source = 'aligned', e.proposed_type = NULL, e.updated_at = now(6)
+          WHERE e.kb_id = ? AND b.status = 'bound' AND b.type_id IS NOT NULL
             AND e.merged_into IS NULL AND e.type_source <> 'human'
-            AND e.specific_type IS NOT NULL AND {kind} = b.kind_word
-            AND e.type_id IS DISTINCT FROM b.type_id",
+            AND e.specific_type IS NOT NULL
+            AND NOT (e.type_id <=> b.type_id)",
         kind = kind_word_sql("e.specific_type")
     );
     let res = sqlx::query(&sql).bind(kb_id).execute(pool).await?;
@@ -627,10 +704,10 @@ pub async fn apply_bound<'e>(
 }
 
 /// 抽取时用的绑定表：归一过的类别词 → 类 id，只有绑上的。
-pub async fn bound_map(pool: &PgPool, kb_id: Uuid) -> AppResult<HashMap<String, Uuid>> {
+pub async fn bound_map(pool: &MySqlPool, kb_id: Uuid) -> AppResult<HashMap<String, Uuid>> {
     let rows: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT kind_word, type_id FROM type_bindings
-         WHERE kb_id = $1 AND status = 'bound' AND type_id IS NOT NULL",
+         WHERE kb_id = ? AND status = 'bound' AND type_id IS NOT NULL",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -644,7 +721,7 @@ pub async fn bound_map(pool: &PgPool, kb_id: Uuid) -> AppResult<HashMap<String, 
 /// 定过的实体——采纳时人定过的不会被认领，数进「将重新归类 N 个」里就是虚的。
 /// 返回写上的行数。
 pub async fn propose(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind_word: &str,
     spelling: &str,
@@ -656,16 +733,16 @@ pub async fn propose(
         ));
     }
     let sql = format!(
-        "UPDATE entities SET proposed_type = left($3, 60)
-          WHERE kb_id = $1 AND merged_into IS NULL AND type_id IS NULL
+        "UPDATE entities SET proposed_type = left(?, 60)
+          WHERE kb_id = ? AND merged_into IS NULL AND type_id IS NULL
             AND type_source <> 'human' AND proposed_type IS NULL
-            AND specific_type IS NOT NULL AND {kind} = $2",
+            AND specific_type IS NOT NULL AND {kind} = ?",
         kind = kind_word_sql("specific_type")
     );
     let res = sqlx::query(&sql)
+        .bind(spelling)
         .bind(kb_id)
         .bind(normalize(kind_word))
-        .bind(spelling)
         .execute(pool)
         .await?;
     Ok(res.rows_affected())

@@ -1,6 +1,6 @@
 //! 签名与类别词的扫描一趟聚完（#1096）：多于三条的组只取最早的三条例句，引文跟着自己的
 //! 例句走；计数与短语都相同、两端的类不同的签名按类的 id 定序，每次一样。
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject};
 use utopia_store::{phrase_bindings, type_bindings};
 use uuid::Uuid;
@@ -13,17 +13,17 @@ async fn tied_signatures_come_in_a_fixed_order() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     // v7 按生成先后递增：a 类的 id 小于 b 类
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','tied-signatures');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','tied-signatures');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','tied-signatures');
-         INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-             ('{a}','{kb}','a','A','#000','circle'), ('{b}','{kb}','b','B','#000','circle');"
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'tied-signatures');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'tied-signatures');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'tied-signatures');
+         INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+             (UUID_TO_BIN('{a}'),UUID_TO_BIN('{kb}'),'a','A','#000','circle'), (UUID_TO_BIN('{b}'),UUID_TO_BIN('{kb}'),'b','B','#000','circle');"
     ))
     .execute(&pool)
     .await?;
@@ -48,15 +48,13 @@ async fn tied_signatures_come_in_a_fixed_order() -> anyhow::Result<()> {
             supplies.push(say(&pool, kb, *s, "supplies", FactObject::Entity(target)).await?);
         }
         let doc = Uuid::now_v7();
-        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES($1,$2,$3,$3)")
-            .bind(doc)
-            .bind(kb)
-            .bind(doc.to_string())
+        sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES(?,?,?,?)")
+            .bind(doc).bind(kb).bind((doc.to_string()).clone()).bind((doc.to_string()).clone())
             .execute(&pool)
             .await?;
         for (seq, fact) in supplies.iter().enumerate().skip(1) {
             let (chunk, text) = (Uuid::now_v7(), format!("q{seq}"));
-            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,$4,$5)")
+            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,?,?)")
                 .bind(chunk)
                 .bind(kb)
                 .bind(doc)
@@ -163,7 +161,7 @@ async fn tied_signatures_come_in_a_fixed_order() -> anyhow::Result<()> {
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -172,7 +170,7 @@ async fn tied_signatures_come_in_a_fixed_order() -> anyhow::Result<()> {
 }
 
 async fn entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     name: &str,
     type_id: Uuid,
@@ -181,7 +179,7 @@ async fn entity(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO entities (id, kb_id, canonical_name, type_id, specific_type)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -194,7 +192,7 @@ async fn entity(
 }
 
 async fn say(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     subject: Uuid,
     phrase: &str,

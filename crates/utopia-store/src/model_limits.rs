@@ -6,7 +6,7 @@
 //!
 //! 没配过的模型走 `deployment_settings.default_model_concurrency`（缺省 10）。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::ModelLimit;
 use utopia_core::AppResult;
 
@@ -15,9 +15,9 @@ use utopia_core::AppResult;
 /// 每次 LLM 调用前查一次——相对于一次动辄二十几秒的调用，这个查询的成本可以
 /// 忽略。闸门手里也存着一份：管理员改限额时 `ModelGates::refresh` 再查一遍、当场
 /// 调闸门（#1302），等在闸门上的任务不必等下一次调用来读。
-pub async fn limit_for(pool: &PgPool, base_url: &str, model: &str) -> AppResult<usize> {
+pub async fn limit_for(pool: &MySqlPool, base_url: &str, model: &str) -> AppResult<usize> {
     let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT max_concurrent FROM model_concurrency WHERE base_url = $1 AND model = $2",
+        "SELECT max_concurrent FROM model_concurrency WHERE base_url = ? AND model = ?",
     )
     .bind(base_url)
     .bind(model)
@@ -35,7 +35,7 @@ pub async fn limit_for(pool: &PgPool, base_url: &str, model: &str) -> AppResult<
 }
 
 /// 已配置的模型 + 部署缺省（管理页一次取回）。
-pub async fn list(pool: &PgPool) -> AppResult<(Vec<ModelLimit>, i32)> {
+pub async fn list(pool: &MySqlPool) -> AppResult<(Vec<ModelLimit>, i32)> {
     let rows: Vec<ModelLimit> = sqlx::query_as(
         "SELECT base_url, model, max_concurrent FROM model_concurrency ORDER BY base_url, model",
     )
@@ -51,7 +51,7 @@ pub async fn list(pool: &PgPool) -> AppResult<(Vec<ModelLimit>, i32)> {
 
 /// 设一个模型的并发。`max_concurrent` 为 None 表示删掉专属配置、回落到缺省。
 pub async fn set(
-    pool: &PgPool,
+    pool: &MySqlPool,
     base_url: &str,
     model: &str,
     max_concurrent: Option<i32>,
@@ -66,9 +66,8 @@ pub async fn set(
             }
             sqlx::query(
                 "INSERT INTO model_concurrency (base_url, model, max_concurrent)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (base_url, model)
-                 DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, updated_at = now()",
+                 VALUES (?, ?, ?)
+                 ON DUPLICATE KEY UPDATE max_concurrent = VALUES(max_concurrent), updated_at = now(6)",
             )
             .bind(base_url)
             .bind(model)
@@ -77,7 +76,7 @@ pub async fn set(
             .await?;
         }
         None => {
-            sqlx::query("DELETE FROM model_concurrency WHERE base_url = $1 AND model = $2")
+            sqlx::query("DELETE FROM model_concurrency WHERE base_url = ? AND model = ?")
                 .bind(base_url)
                 .bind(model)
                 .execute(pool)
@@ -88,14 +87,14 @@ pub async fn set(
 }
 
 /// 部署缺省并发（未单独配置的模型都走它）。
-pub async fn set_default(pool: &PgPool, value: i32) -> AppResult<()> {
+pub async fn set_default(pool: &MySqlPool, value: i32) -> AppResult<()> {
     if !(1..=256).contains(&value) {
         return Err(utopia_core::AppError::invalid(
             "concurrency_range",
             "default_model_concurrency must be between 1 and 256",
         ));
     }
-    sqlx::query("UPDATE deployment_settings SET default_model_concurrency = $1")
+    sqlx::query("UPDATE deployment_settings SET default_model_concurrency = ?")
         .bind(value)
         .execute(pool)
         .await?;
@@ -103,7 +102,7 @@ pub async fn set_default(pool: &PgPool, value: i32) -> AppResult<()> {
 }
 
 /// 部署里实际在用的模型（各工作区设置里出现过的），供管理页列出可配置项。
-pub async fn models_in_use(pool: &PgPool) -> AppResult<Vec<(String, String, String)>> {
+pub async fn models_in_use(pool: &MySqlPool) -> AppResult<Vec<(String, String, String)>> {
     Ok(sqlx::query_as(
         "SELECT DISTINCT chat_base_url, chat_model, 'chat' FROM llm_settings
           WHERE chat_base_url IS NOT NULL AND chat_model IS NOT NULL

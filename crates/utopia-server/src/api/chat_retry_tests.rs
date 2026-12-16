@@ -48,7 +48,7 @@ async fn post(f: &Fx, body: serde_json::Value) -> anyhow::Result<Outcome> {
 async fn stored(f: &Fx, conversation_id: Uuid) -> anyhow::Result<Vec<(Uuid, String, String)>> {
     Ok(sqlx::query_as(
         "SELECT id, role, content FROM conversation_messages
-          WHERE conversation_id = $1 ORDER BY created_at, id",
+          WHERE conversation_id = ? ORDER BY created_at, id",
     )
     .bind(conversation_id)
     .fetch_all(&f.pool)
@@ -57,7 +57,7 @@ async fn stored(f: &Fx, conversation_id: Uuid) -> anyhow::Result<Vec<(Uuid, Stri
 
 async fn only_conversation(f: &Fx) -> anyhow::Result<Uuid> {
     Ok(
-        sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = $1")
+        sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id = ?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?,
@@ -291,31 +291,48 @@ async fn a_rejected_retry_does_not_publish_a_stream_to_another_tab() -> anyhow::
     let Some(f) = fixture(Scripted::new(vec![])).await? else {
         return Ok(());
     };
-    let application_name = format!("retry-preparation-{}", f.kb.simple());
-    let retry_pool = sqlx::postgres::PgPoolOptions::new()
+    let id = utopia_store::conversations::create(&f.pool, f.kb, f.user.id, QUESTION).await?;
+    let question = append(&f, id, "user", QUESTION).await?;
+    append(&f, id, "assistant", "Already answered.").await?;
+    let before = stored(&f, id).await?;
+
+    // OB 的普通 SELECT 是快照读，锁不住读：`LOCK TABLES ... WRITE`、行锁、SERIALIZABLE
+    // 实测都拦不住资格查询。所以这个窗口改由连接池造——占位（live.begin）建立之后的
+    // 第一次取连接就是资格查询，拦住它；它之前的权限检查照常放行。
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let retry_pool = utopia_store::test_db::options()
         .max_connections(1)
-        .connect_with(
-            (*f.pool.connect_options())
-                .clone()
-                .application_name(&application_name),
-        )
+        .before_acquire({
+            let live = f.state.live.clone();
+            let gate = gate.clone();
+            let opened = opened.clone();
+            let blocked = blocked.clone();
+            move |_conn, _meta| {
+                let live = live.clone();
+                let gate = gate.clone();
+                let opened = opened.clone();
+                let blocked = blocked.clone();
+                Box::pin(async move {
+                    // 占位在跑 = 这个会话已被这次重试占住，下一次取连接就是它的资格查询
+                    let generating =
+                        tokio::time::timeout(std::time::Duration::ZERO, live.attach(id))
+                            .await
+                            .is_err();
+                    if generating && !opened.load(std::sync::atomic::Ordering::SeqCst) {
+                        blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        gate.notified().await;
+                    }
+                    Ok(true)
+                })
+            }
+        })
+        .connect_with((*f.pool.connect_options()).clone())
         .await?;
     let mut retry_state = f.state.clone();
     retry_state.pool = retry_pool.clone();
     let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let id = utopia_store::conversations::create(&f.pool, f.kb, f.user.id, QUESTION).await?;
-        let question = append(&f, id, "user", QUESTION).await?;
-        append(&f, id, "assistant", "Already answered.").await?;
-        let before = stored(&f, id).await?;
-
-        // 只在资格查询上制造等待；它之前的权限检查读其他表，begin 已经占位。
-        let mut lock = f.pool.begin().await?;
-        sqlx::query("LOCK TABLE conversation_messages IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *lock)
-            .await?;
-        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *lock)
-            .await?;
         let pending = chat(
             State(retry_state),
             AuthUser(f.user.clone()),
@@ -328,15 +345,12 @@ async fn a_rejected_retry_does_not_publish_a_stream_to_another_tab() -> anyhow::
         );
         tokio::pin!(pending);
         let waiting = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-                  WHERE application_name = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(&application_name)
-            .bind(blocker)
-            .fetch_one(&f.pool)
-            .await?
-            {}
+            loop {
+                if blocked.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
@@ -348,7 +362,8 @@ async fn a_rejected_retry_does_not_publish_a_stream_to_another_tab() -> anyhow::
         tokio::pin!(other_tab);
         anyhow::ensure!(futures_util::poll!(&mut other_tab).is_pending());
 
-        lock.rollback().await?;
+        opened.store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.notify_one();
         let refusal = pending
             .await
             .err()

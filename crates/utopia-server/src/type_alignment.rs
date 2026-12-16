@@ -21,6 +21,7 @@ use crate::extraction::chat_retrying_rate_limits_at;
 use crate::llm_util;
 use crate::ontology_index::{self, Target};
 use crate::state::AppState;
+use sqlx::Acquire;
 use std::collections::{HashMap, HashSet};
 use utopia_core::models::EntityType;
 use utopia_extract::align::{
@@ -142,23 +143,23 @@ pub async fn align_types_reasking(state: &AppState, kb_id: Uuid, reask: u32) -> 
     // 一个库同时只跑一份：抽完每篇、建每个类都会排一次，排队去重只挡「排队中」的，
     // 后一个开跑时前一个还在跑就并行了——实测种 14 个类跑出 14 份并行任务，把模型端点
     // 打出 502。拿不到锁的直接退出，正在跑的那份会看到同一批词；本轮没判到的下一轮再来
-    let mut guard = pool.acquire().await?;
-    let locked: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('align_types'), hashtext($1))")
-            .bind(kb_id.to_string())
-            .fetch_one(&mut *guard)
-            .await?;
-    if !locked {
-        // 正在跑的那份结束时会自己看一眼有没有新东西（见 align_types_locked 末尾）；这里不排
-        tracing::info!(%kb_id, "类别词对齐已有一份在跑，这次跳过");
-        return Ok(());
+    // （租约锁，见 utopia_store::locks；后台续租，跑完放锁）
+    let ran = utopia_store::locks::with_lease(
+        pool,
+        "align_types",
+        &kb_id.to_string(),
+        10,
+        align_types_locked(state, kb_id, reask, &settings, &client),
+    )
+    .await?;
+    match ran {
+        Some(result) => result,
+        None => {
+            // 正在跑的那份结束时会自己看一眼有没有新东西（见 align_types_locked 末尾）；这里不排
+            tracing::info!(%kb_id, "类别词对齐已有一份在跑，这次跳过");
+            Ok(())
+        }
     }
-    let result = align_types_locked(state, kb_id, reask, &settings, &client).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('align_types'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *guard)
-        .await;
-    result
 }
 
 async fn align_types_locked(
@@ -179,10 +180,14 @@ async fn align_types_locked(
     // 调模型之前在一个快照里读齐输入（#795）：类的定义、类的版本与父边、类别词、已有的
     // 判定。分几次读的话，两次读之间提交的编辑会让提示词里的定义和指纹里的版本对不上
     let (classes, snapshot, sigs, existing) = {
-        let mut tx = pool.begin().await?;
+        // OB/MySQL 不许在事务开始后改事务特性（1568 Transaction characteristics can't be
+        // changed while a transaction is in progress）：PG 的 `BEGIN; SET TRANSACTION …` 写法
+        // 必须换成「先拿连接、设好下一条事务的特性，再开事务」。
+        let mut conn = pool.acquire().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
+        let mut tx = conn.begin().await?;
         let classes = utopia_store::graph::entity_types(&mut *tx, kb_id).await?;
         let snapshot = type_bindings::class_snapshot(&mut *tx, kb_id).await?;
         let sigs = type_bindings::signatures(&mut *tx, kb_id).await?;

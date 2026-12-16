@@ -3,5 +3,6 @@
 -- 照原文写的 JSON。OpenAI 兼容口的 `reasoning_effort` 能把它关小（minimal 时思考归零，
 -- 答案不变）；空 = 不带这个字段，端点按自己的默认来。按工作区存，和模型放一起：
 -- 它是「这个模型怎么用」的一部分，不是某个任务的参数。
-ALTER TABLE llm_settings ADD COLUMN chat_reasoning_effort TEXT
-    CHECK (chat_reasoning_effort IN ('minimal', 'low', 'medium', 'high'));
+ALTER TABLE llm_settings ADD COLUMN chat_reasoning_effort VARCHAR(255);
+
+ALTER TABLE llm_settings ADD CONSTRAINT llm_settings_chat_reasoning_effort_check CHECK (chat_reasoning_effort IN ('minimal', 'low', 'medium', 'high'));

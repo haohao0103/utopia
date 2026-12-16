@@ -3,22 +3,22 @@
 //! 探索每跑一次重写描述；人写的约定探索不碰。混在一个字段里，下一次探索就把
 //! 人的答案盖了。这条测试守的就是「各写各的、互不覆盖」。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn base(pool: &PgPool) -> anyhow::Result<Uuid> {
+async fn base(pool: &MySqlPool) -> anyhow::Result<Uuid> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'describe-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'describe-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'describe-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'describe-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'describe-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'describe-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -32,7 +32,7 @@ async fn the_description_and_the_conventions_do_not_overwrite_each_other() -> an
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let kb = base(&pool).await?;
 
     let run = async {
@@ -71,7 +71,7 @@ async fn the_description_and_the_conventions_do_not_overwrite_each_other() -> an
             Some("dw.dwd_ord_dtl: one row per order line.")
         );
         assert_eq!(
-            got.data_questions,
+            got.data_questions.0,
             serde_json::json!(["Which ord_st values count?"])
         );
 
@@ -79,7 +79,7 @@ async fn the_description_and_the_conventions_do_not_overwrite_each_other() -> an
         utopia_store::kbs::set_data_description(&pool, kb, "second run", &[]).await?;
         let got = utopia_store::kbs::get(&pool, kb).await?;
         assert_eq!(got.data_description.as_deref(), Some("second run"));
-        assert_eq!(got.data_questions, serde_json::json!([]));
+        assert_eq!(got.data_questions.0, serde_json::json!([]));
         assert!(
             got.data_conventions
                 .as_deref()
@@ -133,7 +133,7 @@ async fn the_description_and_the_conventions_do_not_overwrite_each_other() -> an
     .await;
 
     // 只删知识库，不删 org——用户是软删除的，测试也不该造一个产品里不存在的动作
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

@@ -12,18 +12,18 @@
 --
 -- 不把文档日期填进 valid_from / valid_to（0003 的拒绝仍然成立）：那两列写的是原文
 -- 说了什么，读它们的人不该先查精度才敢信。
-ALTER TABLE facts ADD COLUMN attested_at TIMESTAMPTZ;
+ALTER TABLE facts ADD COLUMN attested_at DATETIME(6);
 
 -- 回填：证据里最早的文档日期；没有证据的行（人手录的）按记下的时刻。
-UPDATE facts f
-   SET attested_at = COALESCE(
-       (SELECT min(COALESCE(d.doc_time, d.created_at))
-          FROM fact_evidence fe JOIN documents d ON d.id = fe.document_id
-         WHERE fe.fact_id = f.id),
-       f.recorded_at);
+-- [OB-TODO] UPDATE facts f
+-- [OB-TODO]    SET attested_at = COALESCE(
+-- [OB-TODO]        (SELECT min(COALESCE(d.doc_time, d.created_at))
+-- [OB-TODO]           FROM fact_evidence fe JOIN documents d ON d.id = fe.document_id
+-- [OB-TODO]          WHERE fe.fact_id = f.id),
+-- [OB-TODO]        f.recorded_at)
 
 -- 默认 now()：人此刻写下的事实，人就是证据。写入路径都显式给值（抽取给文档日期，
 -- 修正行从被替代的行继承），默认值兜住的是测试里直接 INSERT 的行。
-ALTER TABLE facts
-    ALTER COLUMN attested_at SET NOT NULL,
-    ALTER COLUMN attested_at SET DEFAULT now();
+ALTER TABLE facts MODIFY COLUMN attested_at DATETIME(6) NOT NULL;
+
+ALTER TABLE facts MODIFY COLUMN attested_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6);

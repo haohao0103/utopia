@@ -138,7 +138,7 @@ async fn read_retained(
 ) -> ApiResult<Option<Retained>> {
     let mut tx = state.pool.begin().await?;
     let document: Document =
-        sqlx::query_as("SELECT * FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+        sqlx::query_as("SELECT * FROM documents WHERE id = ? FOR UPDATE")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -148,7 +148,7 @@ async fn read_retained(
     let version: utopia_store::documents::DocumentVersion = match requested {
         Some(requested) => sqlx::query_as(
             "SELECT version, sha256, size_bytes, ingested_at
-               FROM document_versions WHERE document_id = $1 AND version = $2",
+               FROM document_versions WHERE document_id = ? AND version = ?",
         )
         .bind(id)
         .bind(requested)
@@ -157,7 +157,7 @@ async fn read_retained(
         .ok_or(AppError::NotFound)?,
         None => sqlx::query_as(
             "SELECT version, sha256, size_bytes, ingested_at
-               FROM document_versions WHERE document_id = $1 AND sha256 = $2
+               FROM document_versions WHERE document_id = ? AND sha256 = ?
                ORDER BY version DESC LIMIT 1",
         )
         .bind(id)

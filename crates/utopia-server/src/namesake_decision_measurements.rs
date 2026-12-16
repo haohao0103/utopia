@@ -64,24 +64,24 @@ impl Fx {
         for i in order {
             holders[i] = self.seed(i, Check::Adjudicator { literal: true }).await?;
             sqlx::query(
-                "UPDATE facts SET object_value=$1 WHERE subject_id=$2 AND phrase='employee number'",
+                "UPDATE facts SET object_value=? WHERE subject_id=? AND phrase='employee number'",
             )
             .bind(json!({"value":numbers[i]}))
             .bind(holders[i])
             .execute(&self.pool)
             .await?;
-            sqlx::query("UPDATE chunks SET text=$1 WHERE id=$2")
+            sqlx::query("UPDATE chunks SET text=? WHERE id=?")
                 .bind(&quotes[i])
                 .bind(self.chunks[i])
                 .execute(&self.pool)
                 .await?;
-            sqlx::query("UPDATE fact_evidence SET quote=$1 WHERE chunk_id=$2")
+            sqlx::query("UPDATE fact_evidence SET quote=? WHERE chunk_id=?")
                 .bind(&quotes[i])
                 .bind(self.chunks[i])
                 .execute(&self.pool)
                 .await?;
         }
-        sqlx::query("UPDATE knowledge_bases SET governance=$1 WHERE id=$2")
+        sqlx::query("UPDATE knowledge_bases SET governance=? WHERE id=?")
             .bind(governance)
             .bind(self.kb)
             .execute(&self.pool)
@@ -240,7 +240,7 @@ impl Fx {
         let l = utopia_store::resolution::survivor(&self.pool, self.kb, holders[0]).await?;
         let r = utopia_store::resolution::survivor(&self.pool, self.kb, holders[1]).await?;
         let review: (String, String, Option<String>) =
-            sqlx::query_as("SELECT status,stage,reason FROM resolution_reviews WHERE kb_id=$1")
+            sqlx::query_as("SELECT status,stage,reason FROM resolution_reviews WHERE kb_id=?")
                 .bind(self.kb)
                 .fetch_one(&self.pool)
                 .await?;
@@ -249,12 +249,12 @@ impl Fx {
             "graph and review disagree"
         );
         let decisions: Vec<(i32, Value)> = sqlx::query_as(
-            "SELECT calls,trace FROM agent_decisions WHERE kb_id=$1 ORDER BY created_at,id",
+            "SELECT calls,trace FROM agent_decisions WHERE kb_id=? ORDER BY created_at,id",
         )
         .bind(self.kb)
         .fetch_all(&self.pool)
         .await?;
-        let human: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=$1 AND stage='human' AND status='pending'")
+        let human: i64 = sqlx::query_scalar("SELECT count(*) FROM resolution_reviews WHERE kb_id=? AND stage='human' AND status='pending'")
             .bind(self.kb).fetch_one(&self.pool).await?;
         // 终态再执行一次不能悄悄新增调查和模型调用。
         if governance {
@@ -288,7 +288,7 @@ async fn namesake_decision_measurements_have_only_the_named_gold_errors() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let mut rows = Vec::new();
     let mut seen = Vec::new();
     let mut mismatches = Vec::new();
@@ -311,7 +311,7 @@ async fn namesake_decision_measurements_have_only_the_named_gold_errors() -> any
                     let f = match Fx::new(&pool, &case, org).await {
                         Ok(f) => f,
                         Err(error) => {
-                            sqlx::query("DELETE FROM organizations WHERE id=$1")
+                            sqlx::query("DELETE FROM organizations WHERE id=?")
                                 .bind(org)
                                 .execute(&pool)
                                 .await?;

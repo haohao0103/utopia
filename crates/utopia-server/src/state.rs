@@ -1,4 +1,4 @@
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -19,7 +19,7 @@ pub struct AppEvent {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: PgPool,
+    pub pool: MySqlPool,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
     /// Charter（内置文档）内存索引：chat 的 search_docs 工具用
@@ -52,7 +52,7 @@ impl AppState {
     /// `jwt_secret` 由入口解析：环境变量给了就是它，否则是库里那条（首启时生成）。
     /// 不从 cfg 里取，是因为到这一步它必须已经是确定的一个值，而不是 Option。
     pub fn new(
-        pool: PgPool,
+        pool: MySqlPool,
         cfg: &AppConfig,
         search: Arc<SearchIndex>,
         jwt_secret: String,

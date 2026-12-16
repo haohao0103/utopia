@@ -26,14 +26,11 @@
 -- 只改没被人动过的那些（值还等于旧缺省 32），谁手工调过就尊重他的选择——
 -- 与当初 4 → 32 那次同一个口径。
 
-ALTER TABLE deployment_settings
-    DROP CONSTRAINT IF EXISTS deployment_settings_worker_concurrency_check;
+ALTER TABLE deployment_settings DROP CHECK deployment_settings_worker_concurrency_check;
 
-ALTER TABLE deployment_settings
-    ADD CONSTRAINT deployment_settings_worker_concurrency_check
+ALTER TABLE deployment_settings ADD CONSTRAINT deployment_settings_worker_concurrency_check
     CHECK (worker_concurrency BETWEEN 1 AND 256);
 
-ALTER TABLE deployment_settings
-    ALTER COLUMN worker_concurrency SET DEFAULT 64;
+ALTER TABLE deployment_settings ALTER COLUMN worker_concurrency SET DEFAULT 64;
 
 UPDATE deployment_settings SET worker_concurrency = 64 WHERE worker_concurrency = 32;

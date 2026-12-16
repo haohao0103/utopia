@@ -260,7 +260,7 @@ fn accept_linked_markdown(
 }
 
 async fn handle_hydration_failure(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     entry_id: uuid::Uuid,
     hydration_job_id: i64,
     attempt: i32,

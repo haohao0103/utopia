@@ -4,7 +4,7 @@
 //! 它的属性陈述就进不了任何声明了定义域的属性的候选。没有 `UTOPIA_DATABASE_URL` 时跳过。
 
 use super::apply_bound;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -16,7 +16,7 @@ struct Fx {
     other: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, class, late, human, other) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -26,28 +26,28 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'catch-up')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'catch-up')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'catch-up')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'catch-up')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'catch-up')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'catch-up')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES($1,$2,'company','企业')")
+    sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES(?,?,'company','企业')")
         .bind(class)
         .bind(kb)
         .execute(pool)
         .await?;
     // 「公司」已经绑到企业类；判定时还没有下面这些实体
     sqlx::query(
-        "INSERT INTO type_bindings(id,kb_id,kind_word,type_id,status) VALUES($1,$2,'公司',$3,'bound')",
+        "INSERT INTO type_bindings(id,kb_id,kind_word,type_id,status, words) VALUES(?,?,'公司',?,'bound', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(kb)
@@ -56,7 +56,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     // 判定之后抽出来的公司：类别词写法带空白，归一后是同一个词
     sqlx::query(
-        "INSERT INTO entities(id,kb_id,canonical_name,specific_type) VALUES($1,$2,'蓝海物流有限公司',' 公司 ')",
+        "INSERT INTO entities(id,kb_id,canonical_name,specific_type, attrs) VALUES(?,?,'蓝海物流有限公司',' 公司 ', CAST('{}' AS JSON))",
     )
     .bind(late)
     .bind(kb)
@@ -64,7 +64,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     // 人说了它没有类：绑定不盖人的决定
     sqlx::query(
-        "INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_source) VALUES($1,$2,'某公司','公司','human')",
+        "INSERT INTO entities(id,kb_id,canonical_name,specific_type,type_source, attrs) VALUES(?,?,'某公司','公司','human', CAST('{}' AS JSON))",
     )
     .bind(human)
     .bind(kb)
@@ -72,7 +72,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     // 别的类别词：没有绑定，不动
     sqlx::query(
-        "INSERT INTO entities(id,kb_id,canonical_name,specific_type,proposed_type) VALUES($1,$2,'王海','董事长','chairman')",
+        "INSERT INTO entities(id,kb_id,canonical_name,specific_type,proposed_type, attrs) VALUES(?,?,'王海','董事长','chairman', CAST('{}' AS JSON))",
     )
     .bind(other)
     .bind(kb)
@@ -89,11 +89,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
 }
 
 async fn class_of(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
 ) -> anyhow::Result<(Option<Uuid>, String, Option<String>)> {
     Ok(
-        sqlx::query_as("SELECT type_id, type_source, proposed_type FROM entities WHERE id=$1")
+        sqlx::query_as("SELECT type_id, type_source, proposed_type FROM entities WHERE id=?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -105,8 +105,8 @@ async fn an_entity_built_after_the_decision_still_gets_its_class() -> anyhow::Re
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         assert_eq!(apply_bound(&pool, f.kb).await?, 1);
@@ -127,7 +127,7 @@ async fn an_entity_built_after_the_decision_still_gets_its_class() -> anyhow::Re
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(&pool)
         .await?;

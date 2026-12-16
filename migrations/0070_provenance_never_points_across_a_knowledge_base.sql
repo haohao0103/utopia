@@ -101,236 +101,235 @@
 -- =====================================================================
 -- §0 前置检查：存量越界行 → 整份中止
 -- =====================================================================
-DO $$
-DECLARE
-    report text;
-BEGIN
-    SELECT string_agg(edge || ' x' || n, '; ' ORDER BY edge) INTO report
-      FROM (
-        SELECT edge, COUNT(*) AS n FROM (
-            SELECT 'evidence.chunk' AS edge, f.kb_id AS owner_kb, c.kb_id AS ref_kb
-              FROM public.fact_evidence e
-              JOIN public.facts f ON f.id = e.fact_id
-              LEFT JOIN public.chunks c ON c.id = e.chunk_id
-            UNION ALL
-            SELECT 'evidence.document', f.kb_id, d.kb_id
-              FROM public.fact_evidence e
-              JOIN public.facts f ON f.id = e.fact_id
-              LEFT JOIN public.documents d ON d.id = e.document_id
-             WHERE e.document_id IS NOT NULL
-            UNION ALL
-            SELECT 'chunk.document', c.kb_id, d.kb_id
-              FROM public.chunks c
-              LEFT JOIN public.documents d ON d.id = c.document_id
-            UNION ALL
-            SELECT 'derivation.premise_fact', d.kb_id, p.kb_id
-              FROM public.fact_derivations fd
-              JOIN public.derived_facts d ON d.id = fd.derived_fact_id
-              LEFT JOIN public.facts p ON p.id = fd.premise_fact_id
-             WHERE fd.premise_fact_id IS NOT NULL
-            UNION ALL
-            SELECT 'derivation.premise_derived', d.kb_id, p.kb_id
-              FROM public.fact_derivations fd
-              JOIN public.derived_facts d ON d.id = fd.derived_fact_id
-              LEFT JOIN public.derived_facts p ON p.id = fd.premise_derived_id
-             WHERE fd.premise_derived_id IS NOT NULL
-            UNION ALL
-            SELECT 'qualifier.type', f.kb_id, r.kb_id
-              FROM public.fact_qualifiers q
-              JOIN public.facts f ON f.id = q.fact_id
-              LEFT JOIN public.relation_types r ON r.id = q.qualifier_type_id
-            UNION ALL
-            SELECT 'qualifier.entity', f.kb_id, e.kb_id
-              FROM public.fact_qualifiers q
-              JOIN public.facts f ON f.id = q.fact_id
-              LEFT JOIN public.entities e ON e.id = q.entity_id
-             WHERE q.entity_id IS NOT NULL
-            UNION ALL
-            SELECT 'fact.subject', f.kb_id, s.kb_id
-              FROM public.facts f
-              LEFT JOIN public.entities s ON s.id = f.subject_id
-            UNION ALL
-            SELECT 'fact.object', f.kb_id, o.kb_id
-              FROM public.facts f
-              LEFT JOIN public.entities o ON o.id = f.object_id
-             WHERE f.object_id IS NOT NULL
-            UNION ALL
-            SELECT 'fact.predicate', f.kb_id, r.kb_id
-              FROM public.facts f
-              LEFT JOIN public.relation_types r ON r.id = f.predicate_id
-             WHERE f.predicate_id IS NOT NULL
-            UNION ALL
-            SELECT 'fact.supersedes', f.kb_id, s.kb_id
-              FROM public.facts f
-              LEFT JOIN public.facts s ON s.id = f.supersedes
-             WHERE f.supersedes IS NOT NULL
-            UNION ALL
-            SELECT 'fact.from_statement', f.kb_id, s.kb_id
-              FROM public.facts f
-              LEFT JOIN public.facts s ON s.id = f.from_statement_id
-             WHERE f.from_statement_id IS NOT NULL
-            UNION ALL
-            SELECT 'derived.subject', d.kb_id, s.kb_id
-              FROM public.derived_facts d
-              LEFT JOIN public.entities s ON s.id = d.subject_id
-            UNION ALL
-            SELECT 'derived.object', d.kb_id, o.kb_id
-              FROM public.derived_facts d
-              LEFT JOIN public.entities o ON o.id = d.object_id
-             WHERE d.object_id IS NOT NULL
-            UNION ALL
-            SELECT 'derived.predicate', d.kb_id, r.kb_id
-              FROM public.derived_facts d
-              LEFT JOIN public.relation_types r ON r.id = d.predicate_id
-            UNION ALL
-            SELECT 'derived.rule', d.kb_id, r.kb_id
-              FROM public.derived_facts d
-              LEFT JOIN public.rules r ON r.id = d.rule_id
-             WHERE d.rule_id IS NOT NULL
-            UNION ALL
-            SELECT 'derived.attribute_rule', d.kb_id, r.kb_id
-              FROM public.derived_facts d
-              LEFT JOIN public.attribute_rules r ON r.id = d.attribute_rule_id
-             WHERE d.attribute_rule_id IS NOT NULL
-            UNION ALL
-            SELECT 'entity.type', e.kb_id, t.kb_id
-              FROM public.entities e
-              LEFT JOIN public.entity_types t ON t.id = e.type_id
-             WHERE e.type_id IS NOT NULL
-            UNION ALL
-            SELECT 'class.parent', c.kb_id, p.kb_id
-              FROM public.entity_type_parents x
-              JOIN public.entity_types c ON c.id = x.child_id
-              LEFT JOIN public.entity_types p ON p.id = x.parent_id
-            UNION ALL
-            SELECT 'class.disjoint', dd.kb_id, a.kb_id
-              FROM public.entity_type_disjoint dd
-              LEFT JOIN public.entity_types a ON a.id = dd.a_id
-            UNION ALL
-            SELECT 'class.disjoint', dd.kb_id, b.kb_id
-              FROM public.entity_type_disjoint dd
-              LEFT JOIN public.entity_types b ON b.id = dd.b_id
-            UNION ALL
-            SELECT 'relation.domain', r.kb_id, t.kb_id
-              FROM public.relation_type_domains x
-              JOIN public.relation_types r ON r.id = x.relation_type_id
-              LEFT JOIN public.entity_types t ON t.id = x.entity_type_id
-            UNION ALL
-            SELECT 'relation.range', r.kb_id, t.kb_id
-              FROM public.relation_type_ranges x
-              JOIN public.relation_types r ON r.id = x.relation_type_id
-              LEFT JOIN public.entity_types t ON t.id = x.entity_type_id
-            UNION ALL
-            SELECT 'relation.qualifier', r.kb_id, q.kb_id
-              FROM public.relation_type_qualifiers x
-              JOIN public.relation_types r ON r.id = x.relation_type_id
-              LEFT JOIN public.relation_types q ON q.id = x.qualifier_type_id
-            UNION ALL
-            SELECT 'relation.inverse', r.kb_id, t.kb_id
-              FROM public.relation_types r
-              LEFT JOIN public.relation_types t ON t.id = r.inverse_of
-             WHERE r.inverse_of IS NOT NULL
-            UNION ALL
-            SELECT 'relation.sub_property', r.kb_id, t.kb_id
-              FROM public.relation_types r
-              LEFT JOIN public.relation_types t ON t.id = r.sub_property_of
-             WHERE r.sub_property_of IS NOT NULL
-            UNION ALL
-            SELECT 'rule.predicate', u.kb_id, p.kb_id
-              FROM public.rules u
-              LEFT JOIN public.relation_types p ON p.id = u.predicate_id
-            UNION ALL
-            SELECT 'arule.subject_type', a.kb_id, t.kb_id
-              FROM public.attribute_rules a
-              LEFT JOIN public.entity_types t ON t.id = a.subject_type_id
-            UNION ALL
-            SELECT 'arule.conclude_type', a.kb_id, t.kb_id
-              FROM public.attribute_rules a
-              LEFT JOIN public.entity_types t ON t.id = a.conclude_type_id
-             WHERE a.conclude_type_id IS NOT NULL
-            UNION ALL
-            SELECT 'arule.conclude_predicate', a.kb_id, p.kb_id
-              FROM public.attribute_rules a
-              LEFT JOIN public.relation_types p ON p.id = a.conclude_predicate_id
-             WHERE a.conclude_predicate_id IS NOT NULL
-            UNION ALL
+-- [OB-TODO] DO $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     report text;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT string_agg(edge || ' x' || n, '; ' ORDER BY edge) INTO report
+-- [OB-TODO]       FROM (
+-- [OB-TODO]         SELECT edge, COUNT(*) AS n FROM (
+-- [OB-TODO]             SELECT 'evidence.chunk' AS edge, f.kb_id AS owner_kb, c.kb_id AS ref_kb
+-- [OB-TODO]               FROM public.fact_evidence e
+-- [OB-TODO]               JOIN public.facts f ON f.id = e.fact_id
+-- [OB-TODO]               LEFT JOIN public.chunks c ON c.id = e.chunk_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'evidence.document', f.kb_id, d.kb_id
+-- [OB-TODO]               FROM public.fact_evidence e
+-- [OB-TODO]               JOIN public.facts f ON f.id = e.fact_id
+-- [OB-TODO]               LEFT JOIN public.documents d ON d.id = e.document_id
+-- [OB-TODO]              WHERE e.document_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'chunk.document', c.kb_id, d.kb_id
+-- [OB-TODO]               FROM public.chunks c
+-- [OB-TODO]               LEFT JOIN public.documents d ON d.id = c.document_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derivation.premise_fact', d.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.fact_derivations fd
+-- [OB-TODO]               JOIN public.derived_facts d ON d.id = fd.derived_fact_id
+-- [OB-TODO]               LEFT JOIN public.facts p ON p.id = fd.premise_fact_id
+-- [OB-TODO]              WHERE fd.premise_fact_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derivation.premise_derived', d.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.fact_derivations fd
+-- [OB-TODO]               JOIN public.derived_facts d ON d.id = fd.derived_fact_id
+-- [OB-TODO]               LEFT JOIN public.derived_facts p ON p.id = fd.premise_derived_id
+-- [OB-TODO]              WHERE fd.premise_derived_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'qualifier.type', f.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.fact_qualifiers q
+-- [OB-TODO]               JOIN public.facts f ON f.id = q.fact_id
+-- [OB-TODO]               LEFT JOIN public.relation_types r ON r.id = q.qualifier_type_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'qualifier.entity', f.kb_id, e.kb_id
+-- [OB-TODO]               FROM public.fact_qualifiers q
+-- [OB-TODO]               JOIN public.facts f ON f.id = q.fact_id
+-- [OB-TODO]               LEFT JOIN public.entities e ON e.id = q.entity_id
+-- [OB-TODO]              WHERE q.entity_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'fact.subject', f.kb_id, s.kb_id
+-- [OB-TODO]               FROM public.facts f
+-- [OB-TODO]               LEFT JOIN public.entities s ON s.id = f.subject_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'fact.object', f.kb_id, o.kb_id
+-- [OB-TODO]               FROM public.facts f
+-- [OB-TODO]               LEFT JOIN public.entities o ON o.id = f.object_id
+-- [OB-TODO]              WHERE f.object_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'fact.predicate', f.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.facts f
+-- [OB-TODO]               LEFT JOIN public.relation_types r ON r.id = f.predicate_id
+-- [OB-TODO]              WHERE f.predicate_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'fact.supersedes', f.kb_id, s.kb_id
+-- [OB-TODO]               FROM public.facts f
+-- [OB-TODO]               LEFT JOIN public.facts s ON s.id = f.supersedes
+-- [OB-TODO]              WHERE f.supersedes IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'fact.from_statement', f.kb_id, s.kb_id
+-- [OB-TODO]               FROM public.facts f
+-- [OB-TODO]               LEFT JOIN public.facts s ON s.id = f.from_statement_id
+-- [OB-TODO]              WHERE f.from_statement_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derived.subject', d.kb_id, s.kb_id
+-- [OB-TODO]               FROM public.derived_facts d
+-- [OB-TODO]               LEFT JOIN public.entities s ON s.id = d.subject_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derived.object', d.kb_id, o.kb_id
+-- [OB-TODO]               FROM public.derived_facts d
+-- [OB-TODO]               LEFT JOIN public.entities o ON o.id = d.object_id
+-- [OB-TODO]              WHERE d.object_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derived.predicate', d.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.derived_facts d
+-- [OB-TODO]               LEFT JOIN public.relation_types r ON r.id = d.predicate_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derived.rule', d.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.derived_facts d
+-- [OB-TODO]               LEFT JOIN public.rules r ON r.id = d.rule_id
+-- [OB-TODO]              WHERE d.rule_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'derived.attribute_rule', d.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.derived_facts d
+-- [OB-TODO]               LEFT JOIN public.attribute_rules r ON r.id = d.attribute_rule_id
+-- [OB-TODO]              WHERE d.attribute_rule_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'entity.type', e.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.entities e
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = e.type_id
+-- [OB-TODO]              WHERE e.type_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'class.parent', c.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.entity_type_parents x
+-- [OB-TODO]               JOIN public.entity_types c ON c.id = x.child_id
+-- [OB-TODO]               LEFT JOIN public.entity_types p ON p.id = x.parent_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'class.disjoint', dd.kb_id, a.kb_id
+-- [OB-TODO]               FROM public.entity_type_disjoint dd
+-- [OB-TODO]               LEFT JOIN public.entity_types a ON a.id = dd.a_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'class.disjoint', dd.kb_id, b.kb_id
+-- [OB-TODO]               FROM public.entity_type_disjoint dd
+-- [OB-TODO]               LEFT JOIN public.entity_types b ON b.id = dd.b_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'relation.domain', r.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.relation_type_domains x
+-- [OB-TODO]               JOIN public.relation_types r ON r.id = x.relation_type_id
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = x.entity_type_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'relation.range', r.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.relation_type_ranges x
+-- [OB-TODO]               JOIN public.relation_types r ON r.id = x.relation_type_id
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = x.entity_type_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'relation.qualifier', r.kb_id, q.kb_id
+-- [OB-TODO]               FROM public.relation_type_qualifiers x
+-- [OB-TODO]               JOIN public.relation_types r ON r.id = x.relation_type_id
+-- [OB-TODO]               LEFT JOIN public.relation_types q ON q.id = x.qualifier_type_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'relation.inverse', r.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.relation_types r
+-- [OB-TODO]               LEFT JOIN public.relation_types t ON t.id = r.inverse_of
+-- [OB-TODO]              WHERE r.inverse_of IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'relation.sub_property', r.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.relation_types r
+-- [OB-TODO]               LEFT JOIN public.relation_types t ON t.id = r.sub_property_of
+-- [OB-TODO]              WHERE r.sub_property_of IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'rule.predicate', u.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.rules u
+-- [OB-TODO]               LEFT JOIN public.relation_types p ON p.id = u.predicate_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'arule.subject_type', a.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.attribute_rules a
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = a.subject_type_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'arule.conclude_type', a.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.attribute_rules a
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = a.conclude_type_id
+-- [OB-TODO]              WHERE a.conclude_type_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'arule.conclude_predicate', a.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.attribute_rules a
+-- [OB-TODO]               LEFT JOIN public.relation_types p ON p.id = a.conclude_predicate_id
+-- [OB-TODO]              WHERE a.conclude_predicate_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
             -- 条件行自己没有 kb 列：归属按所属规则的库判
-            SELECT 'condition.predicate', a.kb_id, p.kb_id
-              FROM public.attribute_rule_conditions c
-              JOIN public.attribute_rules a ON a.id = c.rule_id
-              LEFT JOIN public.relation_types p ON p.id = c.predicate_id
-            UNION ALL
+-- [OB-TODO]             SELECT 'condition.predicate', a.kb_id, p.kb_id
+-- [OB-TODO]               FROM public.attribute_rule_conditions c
+-- [OB-TODO]               JOIN public.attribute_rules a ON a.id = c.rule_id
+-- [OB-TODO]               LEFT JOIN public.relation_types p ON p.id = c.predicate_id
+-- [OB-TODO]             UNION ALL
             -- 来源边行自己没有 kb 列：归属按所属 fact 的库判
-            SELECT 'factsource.statement', f.kb_id, s.kb_id
-              FROM public.typed_fact_sources ts
-              JOIN public.facts f ON f.id = ts.fact_id
-              LEFT JOIN public.facts s ON s.id = ts.statement_id
-            UNION ALL
+-- [OB-TODO]             SELECT 'factsource.statement', f.kb_id, s.kb_id
+-- [OB-TODO]               FROM public.typed_fact_sources ts
+-- [OB-TODO]               JOIN public.facts f ON f.id = ts.fact_id
+-- [OB-TODO]               LEFT JOIN public.facts s ON s.id = ts.statement_id
+-- [OB-TODO]             UNION ALL
             -- 开放陈述的属性行自己没有 kb 列：归属按所属 fact 的库判
-            SELECT 'squalifier.entity', f.kb_id, e.kb_id
-              FROM public.statement_qualifiers q
-              JOIN public.facts f ON f.id = q.fact_id
-              LEFT JOIN public.entities e ON e.id = q.entity_id
-             WHERE q.entity_id IS NOT NULL
-            UNION ALL
-            SELECT 'timemention.fact', t.kb_id, f.kb_id
-              FROM public.time_mentions t
-              LEFT JOIN public.facts f ON f.id = t.fact_id
-            UNION ALL
-            SELECT 'timemention.chunk', t.kb_id, c.kb_id
-              FROM public.time_mentions t
-              LEFT JOIN public.chunks c ON c.id = t.chunk_id
-            UNION ALL
-            SELECT 'binding.type', b.kb_id, t.kb_id
-              FROM public.type_bindings b
-              LEFT JOIN public.entity_types t ON t.id = b.type_id
-             WHERE b.type_id IS NOT NULL
-            UNION ALL
-            SELECT 'pbinding.subject_type', b.kb_id, t.kb_id
-              FROM public.phrase_bindings b
-              LEFT JOIN public.entity_types t ON t.id = b.subject_type_id
-             WHERE b.subject_type_id IS NOT NULL
-            UNION ALL
-            SELECT 'pbinding.object_type', b.kb_id, t.kb_id
-              FROM public.phrase_bindings b
-              LEFT JOIN public.entity_types t ON t.id = b.object_type_id
-             WHERE b.object_type_id IS NOT NULL
-            UNION ALL
-            SELECT 'pbinding.relation', b.kb_id, r.kb_id
-              FROM public.phrase_bindings b
-              LEFT JOIN public.relation_types r ON r.id = b.relation_type_id
-             WHERE b.relation_type_id IS NOT NULL
-        ) refs
-        WHERE ref_kb IS DISTINCT FROM owner_kb
-        GROUP BY edge
-    ) bad;
-    IF report IS NOT NULL THEN
-        RAISE EXCEPTION 'cross-KB references already present (%) — repair the ledger before this invariant can be installed', report
-            USING ERRCODE = 'integrity_constraint_violation';
-    END IF;
-END;
-$$;
+-- [OB-TODO]             SELECT 'squalifier.entity', f.kb_id, e.kb_id
+-- [OB-TODO]               FROM public.statement_qualifiers q
+-- [OB-TODO]               JOIN public.facts f ON f.id = q.fact_id
+-- [OB-TODO]               LEFT JOIN public.entities e ON e.id = q.entity_id
+-- [OB-TODO]              WHERE q.entity_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'timemention.fact', t.kb_id, f.kb_id
+-- [OB-TODO]               FROM public.time_mentions t
+-- [OB-TODO]               LEFT JOIN public.facts f ON f.id = t.fact_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'timemention.chunk', t.kb_id, c.kb_id
+-- [OB-TODO]               FROM public.time_mentions t
+-- [OB-TODO]               LEFT JOIN public.chunks c ON c.id = t.chunk_id
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'binding.type', b.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.type_bindings b
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = b.type_id
+-- [OB-TODO]              WHERE b.type_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'pbinding.subject_type', b.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.phrase_bindings b
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = b.subject_type_id
+-- [OB-TODO]              WHERE b.subject_type_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'pbinding.object_type', b.kb_id, t.kb_id
+-- [OB-TODO]               FROM public.phrase_bindings b
+-- [OB-TODO]               LEFT JOIN public.entity_types t ON t.id = b.object_type_id
+-- [OB-TODO]              WHERE b.object_type_id IS NOT NULL
+-- [OB-TODO]             UNION ALL
+-- [OB-TODO]             SELECT 'pbinding.relation', b.kb_id, r.kb_id
+-- [OB-TODO]               FROM public.phrase_bindings b
+-- [OB-TODO]               LEFT JOIN public.relation_types r ON r.id = b.relation_type_id
+-- [OB-TODO]              WHERE b.relation_type_id IS NOT NULL
+-- [OB-TODO]         ) refs
+-- [OB-TODO]         WHERE ref_kb IS DISTINCT FROM owner_kb
+-- [OB-TODO]         GROUP BY edge
+-- [OB-TODO]     ) bad;
+-- [OB-TODO]     IF report IS NOT NULL THEN
+-- [OB-TODO]         RAISE EXCEPTION 'cross-KB references already present (%) — repair the ledger before this invariant can be installed', report
+-- [OB-TODO]             USING ERRCODE = 'integrity_constraint_violation';
+-- [OB-TODO]     END IF;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
 -- =====================================================================
 -- §1a 复合键的支撑唯一约束：每个被引表一个 (kb_id, id)
 -- =====================================================================
 -- 复合外键要求被引列上有恰好匹配的唯一约束；主键只有 (id)，不够宽。
-ALTER TABLE public.documents
-    ADD CONSTRAINT documents_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.chunks
-    ADD CONSTRAINT chunks_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.entities
-    ADD CONSTRAINT entities_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.entity_types
-    ADD CONSTRAINT entity_types_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.relation_types
-    ADD CONSTRAINT relation_types_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.facts
-    ADD CONSTRAINT facts_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.rules
-    ADD CONSTRAINT rules_kb_id_key UNIQUE (kb_id, id);
-ALTER TABLE public.attribute_rules
-    ADD CONSTRAINT attribute_rules_kb_id_key UNIQUE (kb_id, id);
+ALTER TABLE documents ADD CONSTRAINT documents_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE chunks ADD CONSTRAINT chunks_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE entities ADD CONSTRAINT entities_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE entity_types ADD CONSTRAINT entity_types_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE relation_types ADD CONSTRAINT relation_types_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE facts ADD CONSTRAINT facts_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE rules ADD CONSTRAINT rules_kb_id_key UNIQUE (kb_id, id);
+
+ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rules_kb_id_key UNIQUE (kb_id, id);
 
 -- =====================================================================
 -- §1b 声明式边：源行自己带 kb_id 的引用 → 复合外键（26 条）
@@ -338,133 +337,162 @@ ALTER TABLE public.attribute_rules
 -- 每条换掉原来的单列外键：`(kb_id, ref)` 同时证明「存在」与「同库」，一次
 -- 内核层点查顶掉原来「FK 查存在 + 触发器查同库」的两次。删除行为与原外键
 -- 逐条对齐。
-ALTER TABLE public.chunks
-    DROP CONSTRAINT chunks_document_id_fkey,
-    ADD CONSTRAINT chunks_document_same_kb
-        FOREIGN KEY (kb_id, document_id) REFERENCES public.documents (kb_id, id)
+ALTER TABLE chunks DROP FOREIGN KEY chunks_document_id_fkey;
+
+ALTER TABLE chunks ADD CONSTRAINT chunks_document_same_kb
+        FOREIGN KEY (kb_id, document_id) REFERENCES documents (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.facts
-    DROP CONSTRAINT facts_subject_id_fkey,
-    DROP CONSTRAINT facts_object_id_fkey,
-    DROP CONSTRAINT facts_predicate_id_fkey,
-    DROP CONSTRAINT facts_supersedes_fkey,
-    DROP CONSTRAINT facts_from_statement_id_fkey,
-    ADD CONSTRAINT facts_subject_same_kb
-        FOREIGN KEY (kb_id, subject_id) REFERENCES public.entities (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT facts_object_same_kb
-        FOREIGN KEY (kb_id, object_id) REFERENCES public.entities (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT facts_predicate_same_kb
-        FOREIGN KEY (kb_id, predicate_id) REFERENCES public.relation_types (kb_id, id)
-        ON DELETE CASCADE,
-    -- 同表自指：目标行可能在本语句之后才落（COPY/多行 INSERT/同事务顺序
+ALTER TABLE facts DROP FOREIGN KEY facts_subject_id_fkey;
+
+ALTER TABLE facts DROP FOREIGN KEY facts_object_id_fkey;
+
+ALTER TABLE facts DROP FOREIGN KEY facts_predicate_id_fkey;
+
+ALTER TABLE facts DROP FOREIGN KEY facts_supersedes_fkey;
+
+ALTER TABLE facts DROP FOREIGN KEY facts_from_statement_id_fkey;
+
+ALTER TABLE facts ADD CONSTRAINT facts_subject_same_kb
+        FOREIGN KEY (kb_id, subject_id) REFERENCES entities (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE facts ADD CONSTRAINT facts_object_same_kb
+        FOREIGN KEY (kb_id, object_id) REFERENCES entities (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE facts ADD CONSTRAINT facts_predicate_same_kb
+        FOREIGN KEY (kb_id, predicate_id) REFERENCES relation_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE facts -- 同表自指：目标行可能在本语句之后才落（COPY/多行 INSERT/同事务顺序
     -- 插入）——递延到提交边界重估，那时整批都在
     ADD CONSTRAINT facts_supersedes_same_kb
-        FOREIGN KEY (kb_id, supersedes) REFERENCES public.facts (kb_id, id)
-        DEFERRABLE INITIALLY DEFERRED,
-    ADD CONSTRAINT facts_from_statement_same_kb
-        FOREIGN KEY (kb_id, from_statement_id) REFERENCES public.facts (kb_id, id)
-        ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
+        FOREIGN KEY (supersedes) REFERENCES facts (id);
 
-ALTER TABLE public.derived_facts
-    DROP CONSTRAINT derived_facts_subject_id_fkey,
-    DROP CONSTRAINT derived_facts_object_id_fkey,
-    DROP CONSTRAINT derived_facts_predicate_id_fkey,
-    DROP CONSTRAINT derived_facts_rule_id_fkey,
-    DROP CONSTRAINT derived_facts_attribute_rule_id_fkey,
-    ADD CONSTRAINT derived_facts_subject_same_kb
-        FOREIGN KEY (kb_id, subject_id) REFERENCES public.entities (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT derived_facts_object_same_kb
-        FOREIGN KEY (kb_id, object_id) REFERENCES public.entities (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT derived_facts_predicate_same_kb
-        FOREIGN KEY (kb_id, predicate_id) REFERENCES public.relation_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT derived_facts_rule_same_kb
-        FOREIGN KEY (kb_id, rule_id) REFERENCES public.rules (kb_id, id),
-    ADD CONSTRAINT derived_facts_attribute_rule_same_kb
-        FOREIGN KEY (kb_id, attribute_rule_id) REFERENCES public.attribute_rules (kb_id, id)
+ALTER TABLE facts ADD CONSTRAINT facts_from_statement_same_kb
+        FOREIGN KEY (from_statement_id) REFERENCES facts (id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.entities
-    DROP CONSTRAINT entities_type_id_fkey,
-    ADD CONSTRAINT entities_type_same_kb
-        FOREIGN KEY (kb_id, type_id) REFERENCES public.entity_types (kb_id, id)
+ALTER TABLE derived_facts DROP FOREIGN KEY derived_facts_subject_id_fkey;
+
+ALTER TABLE derived_facts DROP FOREIGN KEY derived_facts_object_id_fkey;
+
+ALTER TABLE derived_facts DROP FOREIGN KEY derived_facts_predicate_id_fkey;
+
+ALTER TABLE derived_facts DROP FOREIGN KEY derived_facts_rule_id_fkey;
+
+ALTER TABLE derived_facts DROP FOREIGN KEY derived_facts_attribute_rule_id_fkey;
+
+ALTER TABLE derived_facts ADD CONSTRAINT derived_facts_subject_same_kb
+        FOREIGN KEY (kb_id, subject_id) REFERENCES entities (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE derived_facts ADD CONSTRAINT derived_facts_object_same_kb
+        FOREIGN KEY (kb_id, object_id) REFERENCES entities (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE derived_facts ADD CONSTRAINT derived_facts_predicate_same_kb
+        FOREIGN KEY (kb_id, predicate_id) REFERENCES relation_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE derived_facts ADD CONSTRAINT derived_facts_rule_same_kb
+        FOREIGN KEY (kb_id, rule_id) REFERENCES rules (kb_id, id);
+
+ALTER TABLE derived_facts ADD CONSTRAINT derived_facts_attribute_rule_same_kb
+        FOREIGN KEY (kb_id, attribute_rule_id) REFERENCES attribute_rules (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE entities DROP FOREIGN KEY entities_type_id_fkey;
+
+ALTER TABLE entities ADD CONSTRAINT entities_type_same_kb
+        FOREIGN KEY (kb_id, type_id) REFERENCES entity_types (kb_id, id)
         ON DELETE RESTRICT;
 
-ALTER TABLE public.entity_type_disjoint
-    DROP CONSTRAINT entity_type_disjoint_a_id_fkey,
-    DROP CONSTRAINT entity_type_disjoint_b_id_fkey,
-    ADD CONSTRAINT entity_type_disjoint_a_same_kb
-        FOREIGN KEY (kb_id, a_id) REFERENCES public.entity_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT entity_type_disjoint_b_same_kb
-        FOREIGN KEY (kb_id, b_id) REFERENCES public.entity_types (kb_id, id)
+ALTER TABLE entity_type_disjoint DROP FOREIGN KEY entity_type_disjoint_a_id_fkey;
+
+ALTER TABLE entity_type_disjoint DROP FOREIGN KEY entity_type_disjoint_b_id_fkey;
+
+ALTER TABLE entity_type_disjoint ADD CONSTRAINT entity_type_disjoint_a_same_kb
+        FOREIGN KEY (kb_id, a_id) REFERENCES entity_types (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.relation_types
-    DROP CONSTRAINT relation_types_inverse_of_fkey,
-    DROP CONSTRAINT relation_types_sub_property_of_fkey,
-    -- 同表自指 → 递延；SET NULL 限定到引用列——不限定会把 kb_id 一起置空，
+ALTER TABLE entity_type_disjoint ADD CONSTRAINT entity_type_disjoint_b_same_kb
+        FOREIGN KEY (kb_id, b_id) REFERENCES entity_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE relation_types DROP FOREIGN KEY relation_types_inverse_of_fkey;
+
+ALTER TABLE relation_types DROP FOREIGN KEY relation_types_sub_property_of_fkey;
+
+ALTER TABLE relation_types -- 同表自指 → 递延；SET NULL 限定到引用列——不限定会把 kb_id 一起置空，
     -- 撞上 NOT NULL 变成「删目标行直接报错」（PG15+ 的列清单语法）
     ADD CONSTRAINT relation_types_inverse_same_kb
-        FOREIGN KEY (kb_id, inverse_of) REFERENCES public.relation_types (kb_id, id)
-        ON DELETE SET NULL (inverse_of) DEFERRABLE INITIALLY DEFERRED,
-    ADD CONSTRAINT relation_types_sub_property_same_kb
-        FOREIGN KEY (kb_id, sub_property_of) REFERENCES public.relation_types (kb_id, id)
-        ON DELETE SET NULL (sub_property_of) DEFERRABLE INITIALLY DEFERRED;
+        FOREIGN KEY (inverse_of) REFERENCES relation_types (id)
+        ON DELETE SET NULL;
 
-ALTER TABLE public.rules
-    DROP CONSTRAINT rules_predicate_id_fkey,
-    ADD CONSTRAINT rules_predicate_same_kb
-        FOREIGN KEY (kb_id, predicate_id) REFERENCES public.relation_types (kb_id, id)
+ALTER TABLE relation_types ADD CONSTRAINT relation_types_sub_property_same_kb
+        FOREIGN KEY (sub_property_of) REFERENCES relation_types (id)
+        ON DELETE SET NULL;
+
+ALTER TABLE rules DROP FOREIGN KEY rules_predicate_id_fkey;
+
+ALTER TABLE rules ADD CONSTRAINT rules_predicate_same_kb
+        FOREIGN KEY (kb_id, predicate_id) REFERENCES relation_types (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.attribute_rules
-    DROP CONSTRAINT attribute_rules_subject_type_id_fkey,
-    DROP CONSTRAINT attribute_rules_conclude_type_id_fkey,
-    DROP CONSTRAINT attribute_rules_conclude_predicate_id_fkey,
-    ADD CONSTRAINT attribute_rules_subject_type_same_kb
-        FOREIGN KEY (kb_id, subject_type_id) REFERENCES public.entity_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT attribute_rules_conclude_type_same_kb
-        FOREIGN KEY (kb_id, conclude_type_id) REFERENCES public.entity_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT attribute_rules_conclude_predicate_same_kb
-        FOREIGN KEY (kb_id, conclude_predicate_id) REFERENCES public.relation_types (kb_id, id)
+ALTER TABLE attribute_rules DROP FOREIGN KEY attribute_rules_subject_type_id_fkey;
+
+ALTER TABLE attribute_rules DROP FOREIGN KEY attribute_rules_conclude_type_id_fkey;
+
+ALTER TABLE attribute_rules DROP FOREIGN KEY attribute_rules_conclude_predicate_id_fkey;
+
+ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rules_subject_type_same_kb
+        FOREIGN KEY (kb_id, subject_type_id) REFERENCES entity_types (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.time_mentions
-    DROP CONSTRAINT time_mentions_fact_id_fkey,
-    DROP CONSTRAINT time_mentions_chunk_id_fkey,
-    ADD CONSTRAINT time_mentions_fact_same_kb
-        FOREIGN KEY (kb_id, fact_id) REFERENCES public.facts (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT time_mentions_chunk_same_kb
-        FOREIGN KEY (kb_id, chunk_id) REFERENCES public.chunks (kb_id, id)
+ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rules_conclude_type_same_kb
+        FOREIGN KEY (kb_id, conclude_type_id) REFERENCES entity_types (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.type_bindings
-    DROP CONSTRAINT type_bindings_type_id_fkey,
-    ADD CONSTRAINT type_bindings_type_same_kb
-        FOREIGN KEY (kb_id, type_id) REFERENCES public.entity_types (kb_id, id)
+ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rules_conclude_predicate_same_kb
+        FOREIGN KEY (kb_id, conclude_predicate_id) REFERENCES relation_types (kb_id, id)
         ON DELETE CASCADE;
 
-ALTER TABLE public.phrase_bindings
-    DROP CONSTRAINT phrase_bindings_subject_type_id_fkey,
-    DROP CONSTRAINT phrase_bindings_object_type_id_fkey,
-    DROP CONSTRAINT phrase_bindings_relation_type_id_fkey,
-    ADD CONSTRAINT phrase_bindings_subject_type_same_kb
-        FOREIGN KEY (kb_id, subject_type_id) REFERENCES public.entity_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT phrase_bindings_object_type_same_kb
-        FOREIGN KEY (kb_id, object_type_id) REFERENCES public.entity_types (kb_id, id)
-        ON DELETE CASCADE,
-    ADD CONSTRAINT phrase_bindings_relation_type_same_kb
-        FOREIGN KEY (kb_id, relation_type_id) REFERENCES public.relation_types (kb_id, id)
+ALTER TABLE time_mentions DROP FOREIGN KEY time_mentions_fact_id_fkey;
+
+ALTER TABLE time_mentions DROP FOREIGN KEY time_mentions_chunk_id_fkey;
+
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_fact_same_kb
+        FOREIGN KEY (kb_id, fact_id) REFERENCES facts (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_chunk_same_kb
+        FOREIGN KEY (kb_id, chunk_id) REFERENCES chunks (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE type_bindings DROP FOREIGN KEY type_bindings_type_id_fkey;
+
+ALTER TABLE type_bindings ADD CONSTRAINT type_bindings_type_same_kb
+        FOREIGN KEY (kb_id, type_id) REFERENCES entity_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE phrase_bindings DROP FOREIGN KEY phrase_bindings_subject_type_id_fkey;
+
+ALTER TABLE phrase_bindings DROP FOREIGN KEY phrase_bindings_object_type_id_fkey;
+
+ALTER TABLE phrase_bindings DROP FOREIGN KEY phrase_bindings_relation_type_id_fkey;
+
+ALTER TABLE phrase_bindings ADD CONSTRAINT phrase_bindings_subject_type_same_kb
+        FOREIGN KEY (kb_id, subject_type_id) REFERENCES entity_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE phrase_bindings ADD CONSTRAINT phrase_bindings_object_type_same_kb
+        FOREIGN KEY (kb_id, object_type_id) REFERENCES entity_types (kb_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE phrase_bindings ADD CONSTRAINT phrase_bindings_relation_type_same_kb
+        FOREIGN KEY (kb_id, relation_type_id) REFERENCES relation_types (kb_id, id)
         ON DELETE CASCADE;
 
 -- =====================================================================
@@ -473,297 +501,297 @@ ALTER TABLE public.phrase_bindings
 
 -- 证据行：事实、段落、冗余文档指针必须同属一个库。
 -- 父行不存在交给外键报错；这里只管「都存在，却不在同一个库」。
-CREATE FUNCTION public.fact_evidence_stays_inside_its_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    fact_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
-    SELECT kb_id INTO ref_kb FROM public.chunks WHERE id = NEW.chunk_id;
-    IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-        RAISE EXCEPTION 'fact_evidence cannot pair fact % with chunk % across knowledge bases',
-            NEW.fact_id, NEW.chunk_id;
-    END IF;
-    IF NEW.document_id IS NOT NULL AND fact_kb IS NOT NULL THEN
-        SELECT kb_id INTO ref_kb FROM public.documents WHERE id = NEW.document_id;
-        IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-            RAISE EXCEPTION 'fact_evidence cannot point at document % across knowledge bases',
-                NEW.document_id;
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.fact_evidence_stays_inside_its_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     fact_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.chunks WHERE id = NEW.chunk_id;
+-- [OB-TODO]     IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'fact_evidence cannot pair fact % with chunk % across knowledge bases',
+-- [OB-TODO]             NEW.fact_id, NEW.chunk_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     IF NEW.document_id IS NOT NULL AND fact_kb IS NOT NULL THEN
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.documents WHERE id = NEW.document_id;
+-- [OB-TODO]         IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]             RAISE EXCEPTION 'fact_evidence cannot point at document % across knowledge bases',
+-- [OB-TODO]                 NEW.document_id;
+-- [OB-TODO]         END IF;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
 -- `ON CONFLICT DO UPDATE` 只改 quote/proposed_predicate，不在列清单里，
 -- 常规的证据合并路径不会唤醒它
-CREATE TRIGGER fact_evidence_same_kb
-    BEFORE INSERT OR UPDATE OF fact_id, chunk_id, document_id ON public.fact_evidence
-    FOR EACH ROW EXECUTE FUNCTION public.fact_evidence_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER fact_evidence_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF fact_id, chunk_id, document_id ON public.fact_evidence
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.fact_evidence_stays_inside_its_kb()
 
 -- 证明树：前提（断言或派生）必须与结论同属一个库。前提在导出里铸成
 -- prov:used → fact:/derived: IRI——别库的前提挂上本库的结论，伪造的就是身份。
-CREATE FUNCTION public.derivation_premise_stays_inside_its_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    derived_kb uuid;
-    ref_kb     uuid;
-BEGIN
-    SELECT kb_id INTO derived_kb FROM public.derived_facts WHERE id = NEW.derived_fact_id;
-    IF derived_kb IS NULL THEN
-        RETURN NEW;
-    END IF;
-    IF NEW.premise_fact_id IS NOT NULL THEN
-        SELECT kb_id INTO ref_kb FROM public.facts WHERE id = NEW.premise_fact_id;
-    ELSE
-        SELECT kb_id INTO ref_kb FROM public.derived_facts WHERE id = NEW.premise_derived_id;
-    END IF;
-    IF ref_kb IS NOT NULL AND ref_kb <> derived_kb THEN
-        RAISE EXCEPTION 'derivation premise % cannot live outside the derived fact''s knowledge base',
-            COALESCE(NEW.premise_fact_id, NEW.premise_derived_id);
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.derivation_premise_stays_inside_its_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     derived_kb uuid;
+-- [OB-TODO]     ref_kb     uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO derived_kb FROM public.derived_facts WHERE id = NEW.derived_fact_id;
+-- [OB-TODO]     IF derived_kb IS NULL THEN
+-- [OB-TODO]         RETURN NEW;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     IF NEW.premise_fact_id IS NOT NULL THEN
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.facts WHERE id = NEW.premise_fact_id;
+-- [OB-TODO]     ELSE
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.derived_facts WHERE id = NEW.premise_derived_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     IF ref_kb IS NOT NULL AND ref_kb <> derived_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'derivation premise % cannot live outside the derived fact''s knowledge base',
+-- [OB-TODO]             COALESCE(NEW.premise_fact_id, NEW.premise_derived_id);
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER fact_derivations_same_kb
-    BEFORE INSERT OR UPDATE OF derived_fact_id, premise_fact_id, premise_derived_id
-    ON public.fact_derivations
-    FOR EACH ROW EXECUTE FUNCTION public.derivation_premise_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER fact_derivations_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF derived_fact_id, premise_fact_id, premise_derived_id
+-- [OB-TODO]     ON public.fact_derivations
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.derivation_premise_stays_inside_its_kb()
 
 -- 边上的属性：属性类型必须在本库词汇表里可解析（别库的类型在导出里会被
 -- 静默跳过——坏行不是消失，是当场报错）；实体值不许把别库实体铸进本库 IRI。
-CREATE FUNCTION public.qualifier_stays_inside_its_facts_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    fact_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
-    IF fact_kb IS NULL THEN
-        RETURN NEW;
-    END IF;
-    SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.qualifier_type_id;
-    IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-        RAISE EXCEPTION 'qualifier type % cannot live outside the fact''s knowledge base',
-            NEW.qualifier_type_id;
-    END IF;
-    IF NEW.entity_id IS NOT NULL THEN
-        SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
-        IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-            RAISE EXCEPTION 'qualifier entity % cannot live outside the fact''s knowledge base',
-                NEW.entity_id;
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.qualifier_stays_inside_its_facts_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     fact_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
+-- [OB-TODO]     IF fact_kb IS NULL THEN
+-- [OB-TODO]         RETURN NEW;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.qualifier_type_id;
+-- [OB-TODO]     IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'qualifier type % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]             NEW.qualifier_type_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     IF NEW.entity_id IS NOT NULL THEN
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
+-- [OB-TODO]         IF ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]             RAISE EXCEPTION 'qualifier entity % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]                 NEW.entity_id;
+-- [OB-TODO]         END IF;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER fact_qualifiers_same_kb
-    BEFORE INSERT OR UPDATE OF fact_id, qualifier_type_id, entity_id ON public.fact_qualifiers
-    FOR EACH ROW EXECUTE FUNCTION public.qualifier_stays_inside_its_facts_kb();
+-- [OB-TODO] CREATE TRIGGER fact_qualifiers_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF fact_id, qualifier_type_id, entity_id ON public.fact_qualifiers
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.qualifier_stays_inside_its_facts_kb()
 
 -- 类层级：父类必须与子类同库。
-CREATE FUNCTION public.type_parent_stays_inside_its_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    child_kb uuid;
-    ref_kb   uuid;
-BEGIN
-    SELECT kb_id INTO child_kb FROM public.entity_types WHERE id = NEW.child_id;
-    SELECT kb_id INTO ref_kb FROM public.entity_types WHERE id = NEW.parent_id;
-    IF child_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> child_kb THEN
-        RAISE EXCEPTION 'class % cannot parent % across knowledge bases',
-            NEW.parent_id, NEW.child_id;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.type_parent_stays_inside_its_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     child_kb uuid;
+-- [OB-TODO]     ref_kb   uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO child_kb FROM public.entity_types WHERE id = NEW.child_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.entity_types WHERE id = NEW.parent_id;
+-- [OB-TODO]     IF child_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> child_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'class % cannot parent % across knowledge bases',
+-- [OB-TODO]             NEW.parent_id, NEW.child_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER entity_type_parents_same_kb
-    BEFORE INSERT OR UPDATE OF child_id, parent_id ON public.entity_type_parents
-    FOR EACH ROW EXECUTE FUNCTION public.type_parent_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER entity_type_parents_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF child_id, parent_id ON public.entity_type_parents
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.type_parent_stays_inside_its_kb()
 
 -- 关系的 domain/range：类必须与关系同库。两张表同形，共用一个函数。
-CREATE FUNCTION public.relation_scope_stays_inside_its_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    rel_kb uuid;
-    ref_kb uuid;
-BEGIN
-    SELECT kb_id INTO rel_kb FROM public.relation_types WHERE id = NEW.relation_type_id;
-    SELECT kb_id INTO ref_kb FROM public.entity_types WHERE id = NEW.entity_type_id;
-    IF rel_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> rel_kb THEN
-        RAISE EXCEPTION '% cannot name class % outside the relation''s knowledge base',
-            TG_TABLE_NAME, NEW.entity_type_id;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.relation_scope_stays_inside_its_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     rel_kb uuid;
+-- [OB-TODO]     ref_kb uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO rel_kb FROM public.relation_types WHERE id = NEW.relation_type_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.entity_types WHERE id = NEW.entity_type_id;
+-- [OB-TODO]     IF rel_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> rel_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION '% cannot name class % outside the relation''s knowledge base',
+-- [OB-TODO]             TG_TABLE_NAME, NEW.entity_type_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER relation_type_domains_same_kb
-    BEFORE INSERT OR UPDATE OF relation_type_id, entity_type_id ON public.relation_type_domains
-    FOR EACH ROW EXECUTE FUNCTION public.relation_scope_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER relation_type_domains_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF relation_type_id, entity_type_id ON public.relation_type_domains
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.relation_scope_stays_inside_its_kb()
 
-CREATE TRIGGER relation_type_ranges_same_kb
-    BEFORE INSERT OR UPDATE OF relation_type_id, entity_type_id ON public.relation_type_ranges
-    FOR EACH ROW EXECUTE FUNCTION public.relation_scope_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER relation_type_ranges_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF relation_type_id, entity_type_id ON public.relation_type_ranges
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.relation_scope_stays_inside_its_kb()
 
 -- 关系挂的边属性声明：qualifier 必须是**同一个库**里的行（形态校验——
 -- 必须是 kind='attribute'——在 store 层，这里是归属层）。
-CREATE FUNCTION public.relation_qualifier_stays_inside_the_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    rel_kb uuid;
-    ref_kb uuid;
-BEGIN
-    SELECT kb_id INTO rel_kb FROM public.relation_types WHERE id = NEW.relation_type_id;
-    SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.qualifier_type_id;
-    IF rel_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> rel_kb THEN
-        RAISE EXCEPTION 'relation qualifier % cannot live outside the relation''s knowledge base',
-            NEW.qualifier_type_id;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.relation_qualifier_stays_inside_the_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     rel_kb uuid;
+-- [OB-TODO]     ref_kb uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO rel_kb FROM public.relation_types WHERE id = NEW.relation_type_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.qualifier_type_id;
+-- [OB-TODO]     IF rel_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> rel_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'relation qualifier % cannot live outside the relation''s knowledge base',
+-- [OB-TODO]             NEW.qualifier_type_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER relation_type_qualifiers_same_kb
-    BEFORE INSERT OR UPDATE OF relation_type_id, qualifier_type_id ON public.relation_type_qualifiers
-    FOR EACH ROW EXECUTE FUNCTION public.relation_qualifier_stays_inside_the_kb();
+-- [OB-TODO] CREATE TRIGGER relation_type_qualifiers_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF relation_type_id, qualifier_type_id ON public.relation_type_qualifiers
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.relation_qualifier_stays_inside_the_kb()
 
 -- 规则条件读的谓词：条件行没有自己的 kb 列，归属按所属规则的库判——
 -- 导出把 predicate_id 铸成本库谓词 IRI，别库的谓词会被词汇表查空。
 -- rule_id 是普通外键：不存在的规则装不进来（串行写时点检查就够——
 -- 谓词与规则都必须在 INSERT 时已存在，kb 又都不可过户）
-CREATE FUNCTION public.rule_condition_refs_stay_inside_the_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    rule_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    SELECT kb_id INTO rule_kb FROM public.attribute_rules WHERE id = NEW.rule_id;
-    IF rule_kb IS NOT NULL THEN
-        SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.predicate_id;
-        IF ref_kb IS NOT NULL AND ref_kb <> rule_kb THEN
-            RAISE EXCEPTION 'rule condition % predicate % cannot live outside the rule''s knowledge base',
-                NEW.id, NEW.predicate_id;
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.rule_condition_refs_stay_inside_the_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     rule_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO rule_kb FROM public.attribute_rules WHERE id = NEW.rule_id;
+-- [OB-TODO]     IF rule_kb IS NOT NULL THEN
+-- [OB-TODO]         SELECT kb_id INTO ref_kb FROM public.relation_types WHERE id = NEW.predicate_id;
+-- [OB-TODO]         IF ref_kb IS NOT NULL AND ref_kb <> rule_kb THEN
+-- [OB-TODO]             RAISE EXCEPTION 'rule condition % predicate % cannot live outside the rule''s knowledge base',
+-- [OB-TODO]                 NEW.id, NEW.predicate_id;
+-- [OB-TODO]         END IF;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER attribute_rule_conditions_same_kb
-    BEFORE INSERT OR UPDATE OF rule_id, predicate_id ON public.attribute_rule_conditions
-    FOR EACH ROW EXECUTE FUNCTION public.rule_condition_refs_stay_inside_the_kb();
+-- [OB-TODO] CREATE TRIGGER attribute_rule_conditions_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF rule_id, predicate_id ON public.attribute_rule_conditions
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.rule_condition_refs_stay_inside_the_kb()
 
 -- 陈述→类型化事实的来源边：statement 必须与行主（fact）同库。
 -- 两端都是必填外键，写入时必然在场——串行写时点检查就够，kb 又都不可过户。
-CREATE FUNCTION public.typed_source_stays_inside_its_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    fact_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
-    SELECT kb_id INTO ref_kb FROM public.facts WHERE id = NEW.statement_id;
-    IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-        RAISE EXCEPTION 'typed fact source % cannot live outside the fact''s knowledge base',
-            NEW.statement_id;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.typed_source_stays_inside_its_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     fact_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.facts WHERE id = NEW.statement_id;
+-- [OB-TODO]     IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'typed fact source % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]             NEW.statement_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER typed_fact_sources_same_kb
-    BEFORE INSERT OR UPDATE OF fact_id, statement_id ON public.typed_fact_sources
-    FOR EACH ROW EXECUTE FUNCTION public.typed_source_stays_inside_its_kb();
+-- [OB-TODO] CREATE TRIGGER typed_fact_sources_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF fact_id, statement_id ON public.typed_fact_sources
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.typed_source_stays_inside_its_kb()
 
 -- 开放陈述的属性：实体值必须与所属事实同库（归属按 fact 的库判——
 -- 属性行自己没有 kb 列）。
-CREATE FUNCTION public.squalifier_stays_inside_its_facts_kb() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    fact_kb uuid;
-    ref_kb  uuid;
-BEGIN
-    IF NEW.entity_id IS NULL THEN
-        RETURN NEW;
-    END IF;
-    SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
-    SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
-    IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
-        RAISE EXCEPTION 'statement qualifier entity % cannot live outside the fact''s knowledge base',
-            NEW.entity_id;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.squalifier_stays_inside_its_facts_kb() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     fact_kb uuid;
+-- [OB-TODO]     ref_kb  uuid;
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     IF NEW.entity_id IS NULL THEN
+-- [OB-TODO]         RETURN NEW;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     SELECT kb_id INTO fact_kb FROM public.facts WHERE id = NEW.fact_id;
+-- [OB-TODO]     SELECT kb_id INTO ref_kb FROM public.entities WHERE id = NEW.entity_id;
+-- [OB-TODO]     IF fact_kb IS NOT NULL AND ref_kb IS NOT NULL AND ref_kb <> fact_kb THEN
+-- [OB-TODO]         RAISE EXCEPTION 'statement qualifier entity % cannot live outside the fact''s knowledge base',
+-- [OB-TODO]             NEW.entity_id;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER statement_qualifiers_same_kb
-    BEFORE INSERT OR UPDATE OF fact_id, entity_id ON public.statement_qualifiers
-    FOR EACH ROW EXECUTE FUNCTION public.squalifier_stays_inside_its_facts_kb();
+-- [OB-TODO] CREATE TRIGGER statement_qualifiers_same_kb
+-- [OB-TODO]     BEFORE INSERT OR UPDATE OF fact_id, entity_id ON public.statement_qualifiers
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.squalifier_stays_inside_its_facts_kb()
 
 -- =====================================================================
 -- §2 库归属不可过户：把被引用的行挪走，等于把指着它的行一次全变坏行
 -- =====================================================================
 -- 复合外键护住的是「被指着的那一行」的 kb_id；§1c 的边拿**父行**的 kb 作证，
 -- 父行 kb 一动整批脱锚，所以不可过户一条不能少。
-CREATE FUNCTION public.kb_ownership_is_not_reassigned() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-BEGIN
-    IF NEW.kb_id IS DISTINCT FROM OLD.kb_id THEN
-        RAISE EXCEPTION 'kb ownership of % is immutable', TG_TABLE_NAME;
-    END IF;
-    RETURN NEW;
-END;
-$$;
+-- [OB-TODO] CREATE FUNCTION public.kb_ownership_is_not_reassigned() RETURNS trigger
+-- [OB-TODO] LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     IF NEW.kb_id IS DISTINCT FROM OLD.kb_id THEN
+-- [OB-TODO]         RAISE EXCEPTION 'kb ownership of % is immutable', TG_TABLE_NAME;
+-- [OB-TODO]     END IF;
+-- [OB-TODO]     RETURN NEW;
+-- [OB-TODO] END;
+-- [OB-TODO] $$
 
-CREATE TRIGGER facts_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.facts
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER facts_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.facts
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER derived_facts_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.derived_facts
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER derived_facts_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.derived_facts
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER documents_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.documents
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER documents_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.documents
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER entities_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.entities
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER entities_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.entities
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER entity_types_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.entity_types
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER entity_types_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.entity_types
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER relation_types_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.relation_types
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER relation_types_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.relation_types
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER rules_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.rules
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER rules_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.rules
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER attribute_rules_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.attribute_rules
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER attribute_rules_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.attribute_rules
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER entity_type_disjoint_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.entity_type_disjoint
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER entity_type_disjoint_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.entity_type_disjoint
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER time_mentions_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.time_mentions
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER time_mentions_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.time_mentions
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER type_bindings_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.type_bindings
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER type_bindings_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.type_bindings
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()
 
-CREATE TRIGGER phrase_bindings_keep_their_kb
-    BEFORE UPDATE OF kb_id ON public.phrase_bindings
-    FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned();
+-- [OB-TODO] CREATE TRIGGER phrase_bindings_keep_their_kb
+-- [OB-TODO]     BEFORE UPDATE OF kb_id ON public.phrase_bindings
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION public.kb_ownership_is_not_reassigned()

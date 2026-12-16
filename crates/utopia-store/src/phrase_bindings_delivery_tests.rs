@@ -7,7 +7,7 @@
 use super::{decide_with_delivery, decide_with_delivery_budget, Decision, MATERIALIZE_KIND};
 use crate::{materialize, phrase_bindings};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -17,7 +17,7 @@ struct Fx {
     sig: phrase_bindings::PhraseSignature,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, subject, object, property, statement) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -27,33 +27,33 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'phrase-delivery')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'phrase-delivery')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'phrase-delivery')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'phrase-delivery')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'phrase-delivery')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'phrase-delivery')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     for (id, name) in [(subject, "Acme"), (object, "London")] {
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)")
             .bind(id)
             .bind(kb)
             .bind(name)
             .execute(pool)
             .await?;
     }
-    sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,'based_in','based in','state')")
+    sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES(?,?,'based_in','based in','state')")
         .bind(property).bind(kb).execute(pool).await?;
-    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES($1,$2,$3,$4,'open','based in')")
+    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(?,?,?,?,'open','based in')")
         .bind(statement).bind(kb).bind(subject).bind(object).execute(pool).await?;
     let sig = phrase_bindings::signatures(pool, kb).await?.remove(0);
     Ok(Fx {
@@ -64,12 +64,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &Fx) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+async fn cleanup(pool: &MySqlPool, f: &Fx) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(f.kb.to_string())
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -102,9 +102,9 @@ fn none() -> Decision<'static> {
     }
 }
 
-async fn jobs_for(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<(i64, String, String)>> {
+async fn jobs_for(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<(i64, String, String)>> {
     Ok(
-        sqlx::query_as("SELECT id, kind, status FROM jobs WHERE payload->>'kb_id'=$1 ORDER BY id")
+        sqlx::query_as("SELECT id, kind, status FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? ORDER BY id")
             .bind(kb.to_string())
             .fetch_all(pool)
             .await?,
@@ -116,8 +116,8 @@ async fn a_decision_and_its_job_commit_together() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let id = decide_with_delivery(&pool, f.kb, &f.sig, bound(f.property))
@@ -132,7 +132,7 @@ async fn a_decision_and_its_job_commit_together() -> anyhow::Result<()> {
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].status, "bound");
         // 载荷只带库：job 读当前绑定，不回放这次判定的属性
-        let payload: serde_json::Value = sqlx::query_scalar("SELECT payload FROM jobs WHERE id=$1")
+        let payload: serde_json::Value = sqlx::query_scalar("SELECT payload FROM jobs WHERE id=?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -149,8 +149,8 @@ async fn an_enqueue_failure_takes_the_decision_with_it() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         // 预算 0 被 enqueue 拒掉：一次发生在判定写入之后的真实失败
@@ -173,20 +173,26 @@ async fn a_busy_projection_is_declined_not_waited_for() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         decide_with_delivery(&pool, f.kb, &f.sig, bound(f.property)).await?;
         // 另一条连接抱着锁：try 版本立刻回 None，不占第二条连接排队
         let mut gate = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
-            .bind(f.kb.to_string())
-            .execute(&mut *gate)
-            .await?;
+        crate::locks::xact_lock(&mut gate, "typed_materialize", &f.kb.to_string()).await?;
         let started = std::time::Instant::now();
         assert!(materialize::try_materialize(&pool, f.kb).await?.is_none());
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // 「让开」在 OB 上不是零往返：SKIP LOCKED 一趟、补建行前设一次等待上限、撞锁等
+        // 200ms 再放弃、恢复上限——每一步都是一趟远程 RTT，最坏还有三段各 800ms 的应用层
+        // 限时兜底。真去等锁是 `locks::WAIT_TIMEOUT_US` 的 10 秒，而 gate 在这条断言之后
+        // 才提交，所以 5 秒照样把「等锁」和「让开」分开（1 秒是本地 PG 时代的数，远程库上
+        // 一整轮跑下来必抖）
+        let declined_in = started.elapsed();
+        assert!(
+            declined_in < std::time::Duration::from_secs(5),
+            "别人握着锁就该立刻让开，却花了 {declined_in:?}"
+        );
         gate.commit().await?;
         let outcome = materialize::try_materialize(&pool, f.kb)
             .await?
@@ -204,8 +210,8 @@ async fn jobs_processed_in_any_order_converge_on_the_last_decision() -> anyhow::
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    crate::db::migrate(&pool).await?;
+    let pool = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let run = async {
         let first = decide_with_delivery(&pool, f.kb, &f.sig, bound(f.property)).await?;

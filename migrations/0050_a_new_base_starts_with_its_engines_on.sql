@@ -18,5 +18,7 @@
 -- 建库的时刻；留成 NULL 的话保险丝（0025 决定 9）只好从整个窗口起算。
 
 ALTER TABLE knowledge_bases ALTER COLUMN materialize_inferences SET DEFAULT TRUE;
-ALTER TABLE knowledge_bases ALTER COLUMN governance             SET DEFAULT TRUE;
-ALTER TABLE knowledge_bases ALTER COLUMN governance_since       SET DEFAULT now();
+
+ALTER TABLE knowledge_bases ALTER COLUMN governance SET DEFAULT TRUE;
+
+ALTER TABLE knowledge_bases MODIFY COLUMN governance_since DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6);

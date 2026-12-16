@@ -13,6 +13,7 @@
 --
 -- 只动 CHECK 约束：表的形状够用——签名违规只涉及一条事实，left 与 right 同一条，
 -- 与自反那类同款。
-ALTER TABLE axiom_violations DROP CONSTRAINT axiom_violations_kind_check;
+ALTER TABLE axiom_violations DROP CHECK axiom_violations_kind_check;
+
 ALTER TABLE axiom_violations ADD CONSTRAINT axiom_violations_kind_check
     CHECK (kind IN ('self_loop', 'asymmetry', 'cycle', 'functional', 'signature'));

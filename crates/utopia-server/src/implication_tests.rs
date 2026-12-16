@@ -22,7 +22,7 @@ async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResp
 }
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -37,8 +37,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, film, coo, loud) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -48,13 +48,13 @@ impl Fx {
             Uuid::now_v7(),
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','implication-server');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','implication-server');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','implication-server');
-             INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES ('{film}','{kb}','film','Film','#000','circle');
-             INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description) VALUES
-                 ('{coo}','{kb}','country_of_origin','country of origin','relation','state','the country a work comes from');
-             INSERT INTO entities(id,kb_id,canonical_name,type_id,specific_type) VALUES ('{loud}','{kb}','Loud Tour','{film}','British film');"
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'implication-server');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'implication-server');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'implication-server');
+             INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES (UUID_TO_BIN('{film}'),UUID_TO_BIN('{kb}'),'film','Film','#000','circle');
+             INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description) VALUES
+                 (UUID_TO_BIN('{coo}'),UUID_TO_BIN('{kb}'),'country_of_origin','country of origin','relation','state','the country a work comes from');
+             INSERT INTO entities(id,kb_id,canonical_name,type_id,specific_type) VALUES (UUID_TO_BIN('{loud}'),UUID_TO_BIN('{kb}'),'Loud Tour',UUID_TO_BIN('{film}'),'British film');"
         ))
         .execute(&pool)
         .await?;
@@ -103,11 +103,11 @@ impl Fx {
     }
     async fn cleanup(self) -> anyhow::Result<()> {
         self.server.abort();
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -186,15 +186,15 @@ async fn read_phrases_fills_the_cache_names_a_thing_and_queues_the_materializati
             votes: &votes, basis: "k1", statement_count: 1, examples: &[],
         }).await?.unwrap();
         implication_rules::decide_with_delivery(&f.pool, f.kb, id, true, &votes).await?;
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1").bind(f.kb.to_string()).execute(&f.pool).await?;
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?").bind(f.kb.to_string()).execute(&f.pool).await?;
         read_phrases(&f.state, f.kb).await?;
         let (entity, value): (Option<Uuid>, Option<Value>) = sqlx::query_as(
-            "SELECT entity_id, value FROM phrase_readings WHERE kb_id=$1 AND reading='country_of_nationality' AND phrase='british film'",
+            "SELECT entity_id, value FROM phrase_readings WHERE kb_id=? AND reading='country_of_nationality' AND phrase='british film'",
         ).bind(f.kb).fetch_one(&f.pool).await?;
         assert!(value.is_none());
-        let name: String = sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id=$1").bind(entity.unwrap()).fetch_one(&f.pool).await?;
+        let name: String = sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id=?").bind(entity.unwrap()).fetch_one(&f.pool).await?;
         assert_eq!(name, "United Kingdom");
-        let kinds: Vec<(String,)> = sqlx::query_as("SELECT kind FROM jobs WHERE payload->>'kb_id'=$1 AND status='queued'").bind(f.kb.to_string()).fetch_all(&f.pool).await?;
+        let kinds: Vec<(String,)> = sqlx::query_as("SELECT kind FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=? AND status='queued'").bind(f.kb.to_string()).fetch_all(&f.pool).await?;
         assert_eq!(kinds, vec![(utopia_store::phrase_bindings::MATERIALIZE_KIND.to_string(),)]);
         // 物化：一条隐含行
         let o = utopia_store::materialize::materialize(&f.pool, f.kb).await?;

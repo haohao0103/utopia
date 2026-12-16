@@ -60,7 +60,7 @@ async fn a_drive_copy_keeps_the_original_files_document_identity() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source_id) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -69,10 +69,10 @@ async fn a_drive_copy_keeps_the_original_files_document_identity() -> anyhow::Re
     );
     let result = async {
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','drive-copy-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','drive-copy-test');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','drive-copy-test');
-             INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source_id}','{kb}','google_drive','Drive');"
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'drive-copy-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'drive-copy-test');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'drive-copy-test');
+             INSERT INTO sources(id,kb_id,kind,name, config) VALUES (UUID_TO_BIN('{source_id}'),UUID_TO_BIN('{kb}'),'google_drive','Drive', CAST('{{}}' AS JSON));"
         ))
         .execute(&pool)
         .await?;
@@ -175,11 +175,11 @@ async fn a_drive_copy_keeps_the_original_files_document_identity() -> anyhow::Re
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

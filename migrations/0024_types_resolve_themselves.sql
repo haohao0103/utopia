@@ -7,7 +7,8 @@
 -- 引擎看过的实体打上 type_resolved_at：自动跑只挑没看过的，否则候选查询按事实数排序，
 -- 每一轮都是同一批六十个，后面的永远轮不到。人点的那条路不看这个标记——人要的是重新
 -- 审一遍。
-ALTER TABLE entities ADD COLUMN type_resolved_at TIMESTAMPTZ;
+ALTER TABLE entities ADD COLUMN type_resolved_at DATETIME(6);
+
 -- 缺省开：在 ai-timeline × schema.org 上量过，自动落地那一档对 Wikidata 答案卷的命中
 -- 39/41（两个"错"里一个是答案卷写窄了）；它只往子树里走一格，每一批都可撤
-ALTER TABLE knowledge_bases ADD COLUMN auto_type_resolution BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE knowledge_bases ADD COLUMN auto_type_resolution TINYINT(1) NOT NULL DEFAULT 1;

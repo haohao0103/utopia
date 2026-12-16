@@ -12,7 +12,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ struct Fx {
     etype: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -32,32 +32,31 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
     );
     let (etype, reports_to) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'retract-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'retract-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'retract-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'retract-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@retract.test', 'r', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@retract.test'), 'r', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'retract-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'retract-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
@@ -65,8 +64,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     // 反对称且非自反：双向断言是矛盾，自环也是
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_asymmetric, is_irreflexive)
-         VALUES ($1, $2, 'reports_to', 'reports to', TRUE, TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_asymmetric, is_irreflexive)
+         VALUES (?, ?, 'reports_to', 'reports to', TRUE, TRUE)",
     )
     .bind(reports_to)
     .bind(kb)
@@ -81,10 +80,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -95,11 +94,11 @@ async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
     Ok(id)
 }
 
-async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, f: &Fx, s: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -113,21 +112,21 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
 
 /// (id, kind, status, resolution, left, right) 按检出时间
 async fn violations(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fx,
 ) -> anyhow::Result<Vec<(Uuid, String, String, Option<String>, Uuid, Uuid)>> {
     Ok(sqlx::query_as(
         "SELECT id, kind, status, resolution, left_fact, right_fact FROM axiom_violations
-          WHERE kb_id = $1 ORDER BY detected_at, id",
+          WHERE kb_id = ? ORDER BY detected_at, id",
     )
     .bind(f.kb)
     .fetch_all(pool)
     .await?)
 }
 
-async fn retracted(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+async fn retracted(pool: &MySqlPool, id: Uuid) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM facts WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -139,7 +138,7 @@ async fn a_retraction_leaves_the_graph() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -231,7 +230,7 @@ async fn a_retraction_leaves_the_graph() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

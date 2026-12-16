@@ -32,17 +32,16 @@ pub(crate) async fn fact_snapshot(
 ) -> Option<serde_json::Value> {
     // 宾语可能是实体或字面值；结构化字面值优先取 summary（与队列卡片同一显示口径）
     let row: Option<(String, Option<String>, Option<String>, f32)> = sqlx::query_as(
-        "SELECT s.canonical_name, COALESCE(r.label, fact_surface_predicate(f.id)),
-                COALESCE(o.canonical_name, f.object_value ->> 'summary',
-                         f.object_value #>> '{}'), f.confidence
+        "SELECT s.canonical_name, COALESCE(r.label, (CONVERT(fact_surface_predicate(f.id) USING utf8mb4) COLLATE utf8mb4_0900_as_cs)),
+                COALESCE(o.canonical_name, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.summary')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')) AS CHAR) COLLATE utf8mb4_0900_as_cs)), f.confidence
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o ON o.id = f.object_id
-         WHERE f.id = $1 AND f.kb_id = $2",
+         WHERE f.id = ? AND f.kb_id = ?",
     )
-    .bind(fact_id)
-    .bind(kb_id)
+    .bind(fact_id).bind(kb_id)
     .fetch_optional(&state.pool)
     .await
     .ok()
@@ -193,7 +192,7 @@ pub async fn close_fact(
     // 归属与状态校验：本 KB 的、未作废、开放区间的事实才可闭合
     let ok: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM facts
-         WHERE id = $1 AND kb_id = $2 AND invalidated_at IS NULL AND valid_to IS NULL",
+         WHERE id = ? AND kb_id = ? AND invalidated_at IS NULL AND valid_to IS NULL",
     )
     .bind(fact_id)
     .bind(kb_id)
@@ -292,7 +291,7 @@ pub async fn decide(
          FROM resolution_reviews rr
          JOIN entities a ON a.id = rr.left_id
          JOIN entities b ON b.id = rr.right_id
-         WHERE rr.id = $1 AND rr.kb_id = $2",
+         WHERE rr.id = ? AND rr.kb_id = ?",
     )
     .bind(review_id)
     .bind(kb_id)
@@ -417,7 +416,7 @@ pub async fn agent_answer(
         }
         ("applied", "merge") if d.action == "keep" => {
             let (left_id, right_id): (Uuid, Uuid) = sqlx::query_as(
-                "SELECT left_id, right_id FROM resolution_reviews WHERE id = $1 AND kb_id = $2",
+                "SELECT left_id, right_id FROM resolution_reviews WHERE id = ? AND kb_id = ?",
             )
             .bind(d.target_id)
             .bind(kb_id)
@@ -503,10 +502,9 @@ pub async fn batch(
          FROM resolution_reviews rr
          JOIN entities a ON a.id = rr.left_id
          JOIN entities b ON b.id = rr.right_id
-         WHERE rr.kb_id = $1 AND rr.id = ANY($2)",
+         WHERE rr.kb_id = ? AND rr.id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
     )
-    .bind(kb_id)
-    .bind(&body.ids)
+    .bind(kb_id).bind(utopia_store::json_array(&&body.ids))
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
@@ -616,7 +614,7 @@ pub async fn revert_merge(
          FROM entity_merges m
          JOIN entities s ON s.id = m.source_id
          JOIN entities t ON t.id = m.target_id
-         WHERE m.id = $1 AND m.kb_id = $2",
+         WHERE m.id = ? AND m.kb_id = ?",
     )
     .bind(merge_id)
     .bind(kb_id)
@@ -661,8 +659,8 @@ pub async fn manual_merge(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     let snap: Option<(String,)> = sqlx::query_as(
-        "SELECT s.canonical_name || ' → ' || t.canonical_name
-         FROM entities s, entities t WHERE s.id = $1 AND t.id = $2",
+        "SELECT CONCAT(s.canonical_name, CONCAT(' → ', t.canonical_name))
+         FROM entities s, entities t WHERE s.id = ? AND t.id = ?",
     )
     .bind(body.source)
     .bind(body.target)
@@ -821,9 +819,9 @@ pub async fn decide_violation(
         )
         .into());
     }
-    let row: Option<(String, Uuid, Uuid, Vec<Uuid>)> = sqlx::query_as(
+    let row: Option<(String, Uuid, Uuid, sqlx::types::Json<Vec<Uuid>>)> = sqlx::query_as(
         "SELECT kind, left_fact, right_fact, path FROM axiom_violations
-          WHERE id = $1 AND kb_id = $2 AND status = 'open'",
+          WHERE id = ? AND kb_id = ? AND status = 'open'",
     )
     .bind(violation_id)
     .bind(kb_id)
@@ -833,6 +831,7 @@ pub async fn decide_violation(
     let Some((kind, left, right, path)) = row else {
         return Err(utopia_core::AppError::NotFound.into());
     };
+    let path = path.0;
     let repaired = kind == "derived_contradiction";
     // 撤事实的那条路自己会把违规标成 resolved；其余出路在下面统一记
     let mut decided = false;
@@ -880,7 +879,7 @@ pub async fn decide_violation(
             };
             let open: Option<(Uuid,)> = sqlx::query_as(
                 "SELECT id FROM facts
-                  WHERE id = $1 AND invalidated_at IS NULL AND valid_to IS NULL",
+                  WHERE id = ? AND invalidated_at IS NULL AND valid_to IS NULL",
             )
             .bind(left)
             .fetch_optional(&state.pool)
@@ -1146,7 +1145,7 @@ pub async fn run_inference(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     let on: bool =
-        sqlx::query_scalar("SELECT materialize_inferences FROM knowledge_bases WHERE id = $1")
+        sqlx::query_scalar("SELECT materialize_inferences FROM knowledge_bases WHERE id = ?")
             .bind(kb_id)
             .fetch_one(&state.pool)
             .await

@@ -13,29 +13,29 @@
 //! 属性不能当别人的逆、子属性不能是自己（库里有 CHECK，但撞上去是 500，
 //! 得在到达 CHECK 之前给出人话）。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::RelationAxioms;
 use uuid::Uuid;
 
 /// 一个 org 底下两个库。**两个是必需的**——这组测试的主角就是跨库那条线。
-async fn two_kbs(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn two_kbs(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, ws, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'link-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'link-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'link-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'link-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for (id, name) in [(a, "link-a"), (b, "link-b")] {
-        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
             .bind(id)
             .bind(ws)
             .bind(name)
@@ -46,7 +46,7 @@ async fn two_kbs(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
 }
 
 /// 建一条最普通的关系，不带任何链。
-async fn plain(pool: &PgPool, kb: Uuid, key: &str) -> anyhow::Result<Uuid> {
+async fn plain(pool: &MySqlPool, kb: Uuid, key: &str) -> anyhow::Result<Uuid> {
     Ok(utopia_store::ontology::create_relation_type(
         pool,
         kb,
@@ -69,7 +69,7 @@ async fn a_relation_points_only_inside_its_own_kb() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb_a, kb_b) = two_kbs(&pool).await?;
 
     let run = async {
@@ -106,7 +106,7 @@ async fn a_relation_points_only_inside_its_own_kb() -> anyhow::Result<()> {
              与「在别的库」，实得 {err:?}"
         );
         let leaked: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM relation_types WHERE kb_id = $1 AND key = $2")
+            sqlx::query_scalar("SELECT count(*) FROM relation_types WHERE kb_id = ? AND `key` = ?")
                 .bind(kb_a)
                 .bind("leaks")
                 .fetch_one(&pool)
@@ -315,7 +315,7 @@ async fn a_relation_points_only_inside_its_own_kb() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -324,7 +324,7 @@ async fn a_relation_points_only_inside_its_own_kb() -> anyhow::Result<()> {
 }
 
 /// 借一个类给属性当 domain——属性没有类就建不出来。
-async fn class(pool: &PgPool, kb: Uuid) -> anyhow::Result<Uuid> {
+async fn class(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Uuid> {
     Ok(utopia_store::ontology::create_entity_type(
         pool,
         kb,

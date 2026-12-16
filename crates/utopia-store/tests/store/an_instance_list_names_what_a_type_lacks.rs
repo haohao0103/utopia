@@ -7,14 +7,14 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::ontology::{entity_instances, link_predicate, Lacking, LinkEnd};
 use uuid::Uuid;
 
 const ORG: &str = "instances-lacking-test";
 
 async fn names_lacking(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     person: Uuid,
     predicate: &str,
@@ -34,8 +34,8 @@ async fn a_member_linked_any_way_is_not_listed_as_lacking() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -45,38 +45,37 @@ async fn a_member_linked_any_way_is_not_listed_as_lacking() -> anyhow::Result<()
     let (ann, bo, cy, dee, eve, fay, acme) = (id(), id(), id(), id(), id(), id(), id());
     sqlx::raw_sql(&format!(
         r#"
-        INSERT INTO organizations (id, name) VALUES ('{org}', '{ORG}');
-        INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', '{ORG}');
-        INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', '{ORG}');
-        INSERT INTO entity_types (id, kb_id, key, label) VALUES
-            ('{person}', '{kb}', 'person', 'Person'),
-            ('{company}', '{kb}', 'company', 'Company');
-        INSERT INTO relation_types (id, kb_id, key, label) VALUES
-            ('{works_for}', '{kb}', 'works_for', 'worksFor');
-        INSERT INTO relation_types (id, kb_id, key, label, inverse_of) VALUES
-            ('{employs}', '{kb}', 'employs', 'employs', '{works_for}');
-        INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-            ('{ann}', '{kb}', '{person}', 'Ann'), ('{bo}', '{kb}', '{person}', 'Bo'),
-            ('{cy}', '{kb}', '{person}', 'Cy'), ('{dee}', '{kb}', '{person}', 'Dee'),
-            ('{eve}', '{kb}', '{person}', 'Eve'), ('{fay}', '{kb}', '{person}', 'Fay'),
-            ('{acme}', '{kb}', '{company}', 'Acme');
+        INSERT INTO organizations (id, name) VALUES (UUID_TO_BIN('{org}'), '{ORG}');
+        INSERT INTO workspaces (id, org_id, name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'), '{ORG}');
+        INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'), '{ORG}');
+        INSERT INTO entity_types (id, kb_id, `key`, label) VALUES
+            (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'), 'person', 'Person'),
+            (UUID_TO_BIN('{company}'),UUID_TO_BIN('{kb}'), 'company', 'Company');
+        INSERT INTO relation_types (id, kb_id, `key`, label) VALUES
+            (UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{kb}'), 'works_for', 'worksFor');
+        INSERT INTO relation_types (id, kb_id, `key`, label, inverse_of) VALUES
+            (UUID_TO_BIN('{employs}'),UUID_TO_BIN('{kb}'), 'employs', 'employs',UUID_TO_BIN('{works_for}'));
+        INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES
+            (UUID_TO_BIN('{ann}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Ann', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{bo}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Bo', CAST('{{}}' AS JSON)),
+            (UUID_TO_BIN('{cy}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Cy', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{dee}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Dee', CAST('{{}}' AS JSON)),
+            (UUID_TO_BIN('{eve}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Eve', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{fay}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Fay', CAST('{{}}' AS JSON)),
+            (UUID_TO_BIN('{acme}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Acme', CAST('{{}}' AS JSON));
         -- 类型化、逆关系从另一头写
         INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id) VALUES
-            ('{f1}', '{kb}', '{ann}', '{works_for}', '{acme}'),
-            ('{f2}', '{kb}', '{acme}', '{employs}', '{cy}');
+            (UUID_TO_BIN('{f1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ann}'),UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{acme}')),
+            (UUID_TO_BIN('{f2}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{employs}'),UUID_TO_BIN('{cy}'));
         -- 开放陈述：照写的短语、绑到属性的短语；Dee 只有一条不相干的
         INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase) VALUES
-            ('{f3}', '{kb}', '{bo}', '{acme}', 'open', ' Works_For'),
-            ('{f4}', '{kb}', '{eve}', '{acme}', 'open', 'is  employed by'),
-            ('{f5}', '{kb}', '{dee}', '{ann}', 'open', 'mentors');
+            (UUID_TO_BIN('{f3}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{bo}'),UUID_TO_BIN('{acme}'), 'open', ' Works_For'),
+            (UUID_TO_BIN('{f4}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{eve}'),UUID_TO_BIN('{acme}'), 'open', 'is  employed by'),
+            (UUID_TO_BIN('{f5}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{dee}'),UUID_TO_BIN('{ann}'), 'open', 'mentors');
         INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, object_type_id,
-                                     relation_type_id, direction, status) VALUES
-            ('{b1}', '{kb}', 'is employed by', '{person}', '{company}',
-             '{works_for}', 'forward', 'bound');
+                                     relation_type_id, direction, status, examples) VALUES
+            (UUID_TO_BIN('{b1}'),UUID_TO_BIN('{kb}'), 'is employed by',UUID_TO_BIN('{person}'),UUID_TO_BIN('{company}'),UUID_TO_BIN('{works_for}'), 'forward', 'bound', CAST('[]' AS JSON));
         INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES
-            ('{rule}', '{kb}', '{works_for}', 'transitive');
+            (UUID_TO_BIN('{rule}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{works_for}'), 'transitive');
         INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id) VALUES
-            ('{d1}', '{kb}', '{fay}', '{works_for}', '{acme}', '{rule}');
+            (UUID_TO_BIN('{d1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{fay}'),UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{rule}'));
         "#,
         f1 = id(),
         f2 = id(),
@@ -108,7 +107,7 @@ async fn a_member_linked_any_way_is_not_listed_as_lacking() -> anyhow::Result<()
         )
     );
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

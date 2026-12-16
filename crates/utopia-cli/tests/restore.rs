@@ -6,7 +6,7 @@ use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgConnectOptions, ConnectOptions, Connection, Executor, PgConnection};
+use sqlx::{mysql::MySqlConnectOptions, ConnectOptions, Connection, Executor, MySqlConnection};
 
 fn pg_restore_stub() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -50,13 +50,18 @@ impl RestoreTest {
                 .replace('.', "")
         )
         .to_lowercase();
-        let options = PgConnectOptions::from_str(&admin_url).unwrap();
-        let mut admin = PgConnection::connect_with(&options).await.unwrap();
+        let options = MySqlConnectOptions::from_str(&admin_url).unwrap();
+        let mut admin = MySqlConnection::connect_with(&options).await.unwrap();
         // 只修改和删除本例新建的数据库，不触碰 guard 提供的数据库。
-        admin
+        // 账号没有建库权限（OB 上常见的业务账号只有既有库的 DML/DDL）时跳过，
+        // 而不是让整组用例一起红——没有空库就没法隔离地测恢复。
+        if let Err(error) = admin
             .execute(format!("CREATE DATABASE {database}").as_str())
             .await
-            .unwrap();
+        {
+            eprintln!("跳过：账号无权建库（{error}）");
+            return None;
+        }
         let mut target_url = options.database(&database).to_url_lossy();
         // SQLx 自动追加的客户端参数不被 libpq 的 pg_dump/pg_restore 接受。
         let parameters: Vec<_> = target_url
@@ -233,8 +238,8 @@ impl RestoreTest {
         );
         assert!(!self.target().join("files/new.bin").exists());
     }
-    async fn connection(&self) -> PgConnection {
-        PgConnection::connect(&self.url).await.unwrap()
+    async fn connection(&self) -> MySqlConnection {
+        MySqlConnection::connect(&self.url).await.unwrap()
     }
 }
 
@@ -244,7 +249,7 @@ impl Drop for RestoreTest {
         let database = self.database.clone();
         let cleanup = std::thread::spawn(move || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let mut admin = PgConnection::connect(&admin_url).await.unwrap();
+                let mut admin = MySqlConnection::connect(&admin_url).await.unwrap();
                 admin
                     .execute(format!("DROP DATABASE {database} WITH (FORCE)").as_str())
                     .await

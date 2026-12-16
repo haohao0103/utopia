@@ -9,31 +9,31 @@
 //!    坑（`ontology_proposals` 那边）：重跑必然再次算出被拒绝过的那条，不挡住就等于每跑一次都把
 //!    人的否决抹掉一次。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn fixture(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn fixture(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, ws, kb, ent) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'map-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'map-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'map-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'map-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'map-test')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'map-test')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, '营收')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, '营收')")
         .bind(ent)
         .bind(kb)
         .execute(pool)
@@ -46,7 +46,7 @@ async fn one_concept_one_source_one_mapping() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (_org, kb, ent) = fixture(&pool).await?;
 
     let run = async {
@@ -105,7 +105,7 @@ async fn one_concept_one_source_one_mapping() -> anyhow::Result<()> {
     // **只删知识库,不删 org/user。** 用户是软删除的,生产代码里没有
     // `DELETE FROM users`——测试也不该造一个产品里不存在的动作,否则
     // 撞上的外键约束是夹具自己的问题,会被误当成产品缺陷（实测发生过）
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
@@ -117,17 +117,16 @@ async fn a_rejected_mapping_does_not_come_back() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, ent) = fixture(&pool).await?;
 
     let run = async {
         let user = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO users (id, org_id, email, display_name, password_hash)
-             VALUES ($1, $2, $1 || '@m.test', 'm', 'x')",
+             VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@m.test'), 'm', 'x')",
         )
-        .bind(user)
-        .bind(org)
+        .bind((user).clone()).bind(org).bind((user).clone())
         .execute(&pool)
         .await?;
 
@@ -181,7 +180,7 @@ async fn a_rejected_mapping_does_not_come_back() -> anyhow::Result<()> {
     // **只删知识库,不删 org/user。** 用户是软删除的,生产代码里没有
     // `DELETE FROM users`——测试也不该造一个产品里不存在的动作,否则
     // 撞上的外键约束是夹具自己的问题,会被误当成产品缺陷（实测发生过）
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

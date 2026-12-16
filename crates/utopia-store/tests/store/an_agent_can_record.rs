@@ -10,7 +10,7 @@
 //!
 //! 自建自拆：一次性 org/workspace/kb，跑完连 org 一起删。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::pending::{Outcome, Proposal};
 use uuid::Uuid;
@@ -24,24 +24,24 @@ struct Fixture {
     by_person: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (user, token) = (Uuid::now_v7(), Uuid::now_v7());
     let (etype, doc, chunk) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (acme, zenith) = (Uuid::now_v7(), Uuid::now_v7());
     let tag = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'agent-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'agent-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'agent-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'agent-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'agent-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'agent-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -50,7 +50,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 邮箱唯一：带一次性后缀，别撞上库里留下的账号
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name)
-         VALUES ($1, $2, $3, 'x', 'Zhang San')",
+         VALUES (?, ?, ?, 'x', 'Zhang San')",
     )
     .bind(user)
     .bind(org)
@@ -60,7 +60,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // token_hash 也唯一
     sqlx::query(
         "INSERT INTO personal_tokens (id, user_id, name, token_hash, token_prefix, scope)
-         VALUES ($1, $2, 'Meeting notes agent', $3, 'utp_pat_test', 'write')",
+         VALUES (?, ?, 'Meeting notes agent', ?, 'utp_pat_test', 'write')",
     )
     .bind(token)
     .bind(user)
@@ -68,7 +68,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'org', 'Organization')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'org', 'Organization')",
     )
     .bind(etype)
     .bind(kb)
@@ -76,7 +76,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(acme, "Acme"), (zenith, "Zenith")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -88,7 +88,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // blob 按 sha 跨库共用，sha 也带一次性后缀
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status)
-         VALUES ($1, $2, 'memory-log.md', $3, 'ready')",
+         VALUES (?, ?, 'memory-log.md', ?, 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -97,7 +97,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-         VALUES ($1, $2, $3, 0, 'Acme partnered with Zenith on 2026-03-01.')",
+         VALUES (?, ?, ?, 0, 'Acme partnered with Zenith on 2026-03-01.')",
     )
     .bind(chunk)
     .bind(kb)
@@ -147,7 +147,7 @@ async fn a_pending_fact_names_the_agent_that_proposed_it() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let queue = utopia_store::pending::list(&pool, f.kb, 50, 0).await?;
@@ -177,11 +177,11 @@ async fn a_pending_fact_names_the_agent_that_proposed_it() -> anyhow::Result<()>
     // **先删库再删 org。** 删 org 级联到 users，而 `pending_facts.proposed_by`
     // 是不带 ON DELETE 的外键（台账该拦住这种删除）；库不跟着 org 级联，
     // 所以顺序反了就会被外键顶回来
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

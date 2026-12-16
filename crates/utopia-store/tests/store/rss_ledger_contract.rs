@@ -1,17 +1,18 @@
 //! Required-DB acceptance for the unreleased RSS discovery contract.
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 
 #[tokio::test]
 async fn rss_has_one_observation_table_and_typed_source_activation() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
+    // 库名不写死：PG 那会儿是 'public'，OB 上 information_schema 按库名分，DATABASE() 才是当前库
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name FROM information_schema.tables
-         WHERE table_schema = 'public' AND table_name LIKE 'rss_full_content_%'
+         WHERE table_schema = DATABASE() AND table_name LIKE 'rss_full_content_%'
          ORDER BY table_name",
     )
     .fetch_all(&pool)
@@ -19,7 +20,7 @@ async fn rss_has_one_observation_table_and_typed_source_activation() -> anyhow::
     assert_eq!(tables, vec!["rss_full_content_entries"]);
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = 'sources'
+         WHERE table_schema = DATABASE() AND table_name = 'sources'
            AND column_name IN ('rss_generation', 'rss_baselined_at')
          ORDER BY column_name",
     )

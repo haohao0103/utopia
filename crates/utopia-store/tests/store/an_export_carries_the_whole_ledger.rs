@@ -8,7 +8,7 @@
 //! 本体没接住的原话在、派生的前提在。合并掉的实体是唯一该消失的东西——
 //! 它的事实早已搬到留下的那个身上，再导一遍就是把同一条事实说两遍。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -23,7 +23,7 @@ struct Fixture {
     derived: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (person, company) = (Uuid::now_v7(), Uuid::now_v7());
     let (works_for, part_of) = (Uuid::now_v7(), Uuid::now_v7());
@@ -38,17 +38,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (rule, derived) = (Uuid::now_v7(), Uuid::now_v7());
     let tag = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'export-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'export-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'export-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'export-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'export-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'export-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -64,7 +64,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (company, "company", "Company", None),
     ] {
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label, iri) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO entity_types (id, kb_id, `key`, label, iri) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -75,16 +75,16 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, iri, functional)
-         VALUES ($1, $2, 'works_for', 'works for', 'https://schema.org/worksFor', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, iri, functional)
+         VALUES (?, ?, 'works_for', 'works for', 'https://schema.org/worksFor', TRUE)",
     )
     .bind(works_for)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_transitive)
-         VALUES ($1, $2, 'part_of', 'part of', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_transitive)
+         VALUES (?, ?, 'part_of', 'part of', TRUE)",
     )
     .bind(part_of)
     .bind(kb)
@@ -97,7 +97,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (group, company, "Acme Group"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -107,17 +107,16 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     // 合并掉的那个：事实早已搬走，导出里不该再出现
-    sqlx::query("UPDATE entities SET merged_into = $2 WHERE id = $1")
-        .bind(swallowed)
-        .bind(kept)
+    sqlx::query("UPDATE entities SET merged_into = ? WHERE id = ?")
+        .bind(kept).bind(swallowed)
         .execute(pool)
         .await?;
 
     for (id, name, deleted) in [(doc, "handbook.md", false), (deleted_doc, "old.md", true)] {
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key, deleted_at)
-             VALUES ($1, $2, $3, $4, 'ready', $5,
-                     CASE WHEN $6 THEN now() ELSE NULL END)",
+             VALUES (?, ?, ?, ?, 'ready', ?,
+                     CASE WHEN ? THEN now(6) ELSE NULL END)",
         )
         .bind(id)
         .bind(kb)
@@ -130,7 +129,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-         VALUES ($1, $2, $3, 0, 'Lin Zhao works for Acme.')",
+         VALUES (?, ?, ?, 0, 'Lin Zhao works for Acme.')",
     )
     .bind(chunk)
     .bind(kb)
@@ -142,8 +141,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence,
                                 invalidated_at)
-             VALUES ($1, $2, $3, $4, $5, 0.9,
-                     CASE WHEN $6 THEN now() ELSE NULL END)",
+             VALUES (?, ?, ?, ?, ?, 0.9,
+                     CASE WHEN ? THEN now(6) ELSE NULL END)",
         )
         .bind(id)
         .bind(kb)
@@ -162,18 +161,15 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     fact(bare, None, group, false).execute(pool).await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, proposed_predicate)
-         VALUES ($1, $2, 'Lin Zhao works for Acme.', $3, NULL),
-                ($4, $2, 'Lin Zhao advises Acme Group.', $3, 'advises')",
+         VALUES (?, ?, 'Lin Zhao works for Acme.', ?, NULL),
+                (?, ?, 'Lin Zhao advises Acme Group.', ?, 'advises')",
     )
-    .bind(live)
-    .bind(chunk)
-    .bind(doc)
-    .bind(bare)
+    .bind(live).bind((chunk).clone()).bind((doc).clone()).bind(bare).bind((chunk).clone()).bind((doc).clone())
     .execute(pool)
     .await?;
 
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule)
     .bind(kb)
@@ -182,7 +178,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(derived)
     .bind(kb)
@@ -193,7 +189,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq) VALUES ($1, $2, 0)",
+        "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq) VALUES (?, ?, 0)",
     )
     .bind(derived)
     .bind(live)
@@ -218,7 +214,7 @@ async fn an_export_reads_the_whole_ledger_not_the_current_view() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     // 1. 事实：撤回的那条**在**。界面把它藏起来是对的，导出把它藏起来就是骗人
@@ -276,11 +272,11 @@ async fn an_export_reads_the_whole_ledger_not_the_current_view() -> anyhow::Resu
         .iter()
         .any(|r| r.key == "part_of" && r.is_transitive));
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

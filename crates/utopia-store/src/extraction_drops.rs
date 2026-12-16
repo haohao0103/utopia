@@ -7,7 +7,7 @@
 //! 记录失败不影响抽取（调用方一律 `let _ =`）——信号缺一条，远好过因为记信号
 //! 失败而中断整篇文档的抽取。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::ExtractionDrop;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -78,13 +78,13 @@ pub struct Unreadable {
 /// 它发出的信号也按集合写：删掉这个原因码在这个库下的全部行，再按（文档, detail）
 /// 数一遍写回。用 `record` 的话每轮重算都会把同一条陈述再数一次
 pub async fn replace_reason_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     kb_id: Uuid,
     reason: &str,
     rows: &[Unreadable],
 ) -> AppResult<()> {
     // 整库的语句不缓存（#1298）：缓存几次后换成通用计划，看不见这个库有多少行
-    sqlx::query("DELETE FROM extraction_drops WHERE kb_id = $1 AND reason = $2")
+    sqlx::query("DELETE FROM extraction_drops WHERE kb_id = ? AND reason = ?")
         .persistent(false)
         .bind(kb_id)
         .bind(reason)
@@ -93,9 +93,8 @@ pub async fn replace_reason_tx(
     for r in rows {
         sqlx::query(
             "INSERT INTO extraction_drops (kb_id, document_id, reason, detail, example)
-             VALUES ($1, $2, $3, left($4, 120), left($5, 200))
-             ON CONFLICT (kb_id, document_id, reason, detail)
-             DO UPDATE SET count = extraction_drops.count + 1, updated_at = now()",
+             VALUES (?, ?, ?, left(?, 120), left(?, 200))
+             ON DUPLICATE KEY UPDATE count = extraction_drops.count + 1, updated_at = now(6)",
         )
         .bind(kb_id)
         .bind(r.document_id)
@@ -109,7 +108,7 @@ pub async fn replace_reason_tx(
 }
 
 pub async fn record(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     document_id: Uuid,
     reason: &str,
@@ -118,11 +117,10 @@ pub async fn record(
 ) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO extraction_drops (kb_id, document_id, reason, detail, example)
-         VALUES ($1, $2, $3, left($4, 120), left($5, 200))
-         ON CONFLICT (kb_id, document_id, reason, detail)
-         DO UPDATE SET count = extraction_drops.count + 1,
-                       example = COALESCE(EXCLUDED.example, extraction_drops.example),
-                       updated_at = now()",
+         VALUES (?, ?, ?, left(?, 120), left(?, 200))
+         ON DUPLICATE KEY UPDATE count = extraction_drops.count + 1,
+                       example = COALESCE(VALUES(example), extraction_drops.example),
+                       updated_at = now(6)",
     )
     .bind(kb_id)
     .bind(document_id)
@@ -135,8 +133,8 @@ pub async fn record(
 }
 
 /// 重抽开始时清掉这篇文档的旧信号——本轮要从头讲一遍这篇文档的故事。
-pub async fn clear_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()> {
-    sqlx::query("DELETE FROM extraction_drops WHERE document_id = $1")
+pub async fn clear_for_document(pool: &MySqlPool, document_id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM extraction_drops WHERE document_id = ?")
         .bind(document_id)
         .execute(pool)
         .await?;
@@ -145,10 +143,10 @@ pub async fn clear_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<(
 
 /// 一个 KB 的全部丢弃信号。行数按 (文档 × 原因 × 具体对象) 聚合后很小，
 /// 一次取回让 Library 既能算每篇的总数、又能直接展开详情，不必逐行发请求。
-pub async fn for_kb(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<ExtractionDrop>> {
+pub async fn for_kb(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<ExtractionDrop>> {
     Ok(sqlx::query_as(
         "SELECT document_id, reason, detail, count, example FROM extraction_drops
-         WHERE kb_id = $1 ORDER BY count DESC, reason LIMIT 2000",
+         WHERE kb_id = ? ORDER BY count DESC, reason LIMIT 2000",
     )
     .bind(kb_id)
     .fetch_all(pool)

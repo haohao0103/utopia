@@ -17,7 +17,7 @@
 //! the document back unsearchable by meaning.
 
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::AppResult;
 use uuid::Uuid;
 
@@ -33,7 +33,7 @@ pub fn window(days: i64) -> Duration {
 }
 
 /// Every base, for the daily tick: a base with nothing old enough costs one index probe.
-pub async fn bases(pool: &PgPool) -> AppResult<Vec<Uuid>> {
+pub async fn bases(pool: &MySqlPool) -> AppResult<Vec<Uuid>> {
     let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM knowledge_bases")
         .fetch_all(pool)
         .await?;
@@ -42,16 +42,16 @@ pub async fn bases(pool: &PgPool) -> AppResult<Vec<Uuid>> {
 
 /// Clears the vector of every chunk of the base superseded more than `days` ago
 /// ([`window`]) and returns how many it cleared
-pub async fn prune_superseded(pool: &PgPool, kb_id: Uuid, days: i64) -> AppResult<u64> {
+pub async fn prune_superseded(pool: &MySqlPool, kb_id: Uuid, days: i64) -> AppResult<u64> {
     let cutoff = Utc::now() - window(days);
     let mut total = 0;
     loop {
         let cleared = sqlx::query(
             "UPDATE chunks SET embedding = NULL
               WHERE id IN (SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id
-                            WHERE c.kb_id = $1 AND c.superseded_at < $2
+                            WHERE c.kb_id = ? AND c.superseded_at < ?
                               AND d.deleted_at IS NULL AND c.embedding IS NOT NULL
-                            LIMIT $3)",
+                            LIMIT ?)",
         )
         .bind(kb_id)
         .bind(cutoff)

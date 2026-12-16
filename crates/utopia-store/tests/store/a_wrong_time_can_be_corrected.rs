@@ -14,7 +14,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use uuid::Uuid;
 
@@ -28,31 +28,31 @@ struct Fixture {
     doc: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let leads = Uuid::now_v7();
     let (zhang, li, project) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (src, doc, chunk) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'time-edit-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'time-edit-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'time-edit-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'time-edit-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'time-edit-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'time-edit-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
@@ -61,8 +61,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // inverse_functional：一个项目同时只有一个人 leads 它——宾语侧的唯一性，
     // 起点挪动要撞的正是这条不变量
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal, inverse_functional)
-         VALUES ($1, $2, 'leads', 'leads', 'state', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, inverse_functional)
+         VALUES (?, ?, 'leads', 'leads', 'state', TRUE)",
     )
     .bind(leads)
     .bind(kb)
@@ -70,7 +70,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(zhang, "Zhang San"), (li, "Li Si"), (project, "Phoenix")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -79,14 +79,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .execute(pool)
         .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, 'time-edit-test')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, 'time-edit-test', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'memo.md', 'timeedit', 'ready')",
+         VALUES (?, ?, ?, 'memo.md', 'timeedit', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -95,7 +95,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-         VALUES ($1, $2, $3, 0, 'Zhang San led Phoenix in the first half of 2023.')",
+         VALUES (?, ?, ?, 0, 'Zhang San led Phoenix in the first half of 2023.')",
     )
     .bind(chunk)
     .bind(kb)
@@ -119,7 +119,7 @@ fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
 
 /// 一条带证据的开放事实。
 async fn assert_fact(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     from: &str,
@@ -137,7 +137,7 @@ async fn assert_fact(
     .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         VALUES ($1, $2, 'led Phoenix', $3, 1)",
+         VALUES (?, ?, 'led Phoenix', ?, 1)",
     )
     .bind(id)
     .bind(f.chunk)
@@ -157,19 +157,19 @@ struct Row {
     supersedes: Option<Uuid>,
 }
 
-async fn row(pool: &PgPool, id: Uuid) -> anyhow::Result<Row> {
+async fn row(pool: &MySqlPool, id: Uuid) -> anyhow::Result<Row> {
     Ok(sqlx::query_as(
         "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision,
                 invalidated_at, supersedes
-         FROM facts WHERE id = $1",
+         FROM facts WHERE id = ?",
     )
     .bind(id)
     .fetch_one(pool)
     .await?)
 }
 
-async fn evidence_count(pool: &PgPool, id: Uuid) -> anyhow::Result<i64> {
-    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM fact_evidence WHERE fact_id = $1")
+async fn evidence_count(pool: &MySqlPool, id: Uuid) -> anyhow::Result<i64> {
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM fact_evidence WHERE fact_id = ?")
         .bind(id)
         .fetch_one(pool)
         .await?;
@@ -182,7 +182,7 @@ async fn correcting_a_date_leaves_the_old_reading_in_the_ledger() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -227,7 +227,7 @@ async fn correcting_a_date_leaves_the_old_reading_in_the_ledger() -> anyhow::Res
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -241,7 +241,7 @@ async fn an_end_that_was_never_there_can_be_taken_back() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -286,7 +286,7 @@ async fn an_end_that_was_never_there_can_be_taken_back() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -304,7 +304,7 @@ async fn moving_a_start_earlier_makes_it_the_predecessor() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -335,7 +335,7 @@ async fn moving_a_start_earlier_makes_it_the_predecessor() -> anyhow::Result<()>
         let current: Row = sqlx::query_as(
             "SELECT valid_from, valid_from_precision, valid_to, valid_to_precision,
                     invalidated_at, supersedes
-             FROM facts WHERE supersedes = $1",
+             FROM facts WHERE supersedes = ?",
         )
         .bind(fixed)
         .fetch_one(&pool)
@@ -358,7 +358,7 @@ async fn moving_a_start_earlier_makes_it_the_predecessor() -> anyhow::Result<()>
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -372,7 +372,7 @@ async fn a_row_that_is_already_gone_cannot_be_corrected() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -396,7 +396,7 @@ async fn a_row_that_is_already_gone_cannot_be_corrected() -> anyhow::Result<()> 
             second.is_none(),
             "作废行改不动，要让调用方知道没动手——而不是插一条挂在死行后面的修正"
         );
-        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE supersedes = $1")
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE supersedes = ?")
             .bind(fact)
             .fetch_one(&pool)
             .await?;
@@ -405,7 +405,7 @@ async fn a_row_that_is_already_gone_cannot_be_corrected() -> anyhow::Result<()> 
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;

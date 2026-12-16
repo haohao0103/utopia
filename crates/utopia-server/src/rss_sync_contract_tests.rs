@@ -15,27 +15,27 @@ async fn rss_sync_large_empty_failed_and_stale_responses() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let org = Uuid::now_v7();
     let ws = Uuid::now_v7();
     let kb = Uuid::now_v7();
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'rss-sync-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'rss-sync-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'rss-sync-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'rss-sync-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'rss-sync-test')")
+    sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'rss-sync-test')")
         .bind(kb)
         .bind(ws)
         .execute(&pool)
         .await?;
     let server = MockServer::start().await;
-    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config,rss_generation) VALUES($1,$2,'rss','fixture',$3,1)")
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config,rss_generation) VALUES(?,?,'rss','fixture',?,1)")
         .bind(id).bind(kb).bind(serde_json::json!({"feed_url":server.uri(),"content_mode":"full_new_items"})).execute(&pool).await?;
     let dir = std::env::temp_dir().join(format!("utopia-rss-sync-{id}"));
     let cfg = utopia_core::config::AppConfig {
@@ -54,7 +54,7 @@ async fn rss_sync_large_empty_failed_and_stale_responses() -> anyhow::Result<()>
         .await?
         .unwrap();
     assert_eq!(a.baseline_count, 201);
-    let bodies:i64=sqlx::query_scalar("SELECT count(*) FROM rss_full_content_entries WHERE source_id=$1 AND (summary<>'' OR embedded_html IS NOT NULL)").bind(id).fetch_one(&pool).await?;
+    let bodies:i64=sqlx::query_scalar("SELECT count(*) FROM rss_full_content_entries WHERE source_id=? AND (summary<>'' OR embedded_html IS NOT NULL)").bind(id).fetch_one(&pool).await?;
     assert_eq!(bodies, 0);
     server.reset().await;
     Mock::given(method("GET"))
@@ -157,7 +157,7 @@ async fn rss_sync_large_empty_failed_and_stale_responses() -> anyhow::Result<()>
         .await?
         .remove(0);
     let job = entry.hydration_job_id.unwrap();
-    sqlx::query("UPDATE jobs SET status='running',attempts=1 WHERE id=$1 AND status='queued'")
+    sqlx::query("UPDATE jobs SET status='running',attempts=1 WHERE id=? AND status='queued'")
         .bind(job)
         .execute(&pool)
         .await?;
@@ -169,14 +169,14 @@ async fn rss_sync_large_empty_failed_and_stale_responses() -> anyhow::Result<()>
     assert!(completed.embedded_html.is_none());
     let document = completed.document_id.unwrap();
     let (mime, bytes): (String, i64) =
-        sqlx::query_as("SELECT mime,size_bytes FROM documents WHERE id=$1")
+        sqlx::query_as("SELECT mime,size_bytes FROM documents WHERE id=?")
             .bind(document)
             .fetch_one(&pool)
             .await?;
     assert_eq!(mime, "text/markdown");
     assert!(bytes > 1000);
     let processing: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE kind='process_document' AND payload->>'document_id'=$1",
+        "SELECT count(*) FROM jobs WHERE kind='process_document' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
     )
     .bind(document.to_string())
     .fetch_one(&pool)
@@ -224,7 +224,7 @@ async fn rss_sync_large_empty_failed_and_stale_responses() -> anyhow::Result<()>
         assert!(restored.deleted_at.is_none());
         assert_eq!(restored.sha256, super::sha_hex(fresh.as_bytes()));
     }
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

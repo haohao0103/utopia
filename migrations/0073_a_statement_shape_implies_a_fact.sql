@@ -14,54 +14,68 @@
 --                           = 读不出来，也缓存住，别每轮再问
 --   implied_fact_sources    一行隐含事实的来源：哪条规则、由哪条陈述或哪个实体触发。来源全空
 --                           行就作废，与 typed_fact_sources 同一条规矩（0068）
-ALTER TABLE facts ADD COLUMN implied BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE facts ADD COLUMN implied TINYINT(1) NOT NULL DEFAULT 0;
 
 CREATE TABLE implication_rules (
-    id                   UUID PRIMARY KEY,
-    kb_id                UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
     -- phrase：签名下的每条陈述触发；kind_word：带这个类别词的每个实体触发
-    trigger              TEXT NOT NULL CHECK (trigger IN ('phrase', 'kind_word')),
+    `trigger` VARCHAR(255) NOT NULL CONSTRAINT implication_rules_trigger_check CHECK (`trigger` IN ('phrase', 'kind_word')),
     -- 归一过的短语或类别词（同 phrase_bindings.phrase / type_bindings.kind_word）
-    phrase               TEXT NOT NULL,
-    subject_type_id      UUID REFERENCES entity_types(id) ON DELETE CASCADE,
-    object_type_id       UUID REFERENCES entity_types(id) ON DELETE CASCADE,
-    object_is_value      BOOLEAN NOT NULL DEFAULT false,
-    conclude_property_id UUID NOT NULL REFERENCES relation_types(id) ON DELETE CASCADE,
+    phrase VARCHAR(255) NOT NULL,
+    subject_type_id BINARY(16),
+    object_type_id BINARY(16),
+    object_is_value TINYINT(1) NOT NULL DEFAULT 0,
+    conclude_property_id BINARY(16) NOT NULL,
     -- 空 = 宾语就是陈述的宾语；否则是读数的种类（见 utopia_extract::implication::READINGS）
-    reading              TEXT,
-    status               TEXT NOT NULL CHECK (status IN ('proposed', 'approved', 'rejected')),
-    votes                JSONB,
-    decided_by           TEXT NOT NULL DEFAULT 'agent' CHECK (decided_by IN ('agent', 'person')),
-    basis                TEXT,
-    statement_count      INTEGER NOT NULL DEFAULT 0,
-    examples             TEXT[] NOT NULL DEFAULT '{}',
-    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
-    decided_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE NULLS NOT DISTINCT (kb_id, trigger, phrase, subject_type_id, object_type_id, object_is_value,
-                               conclude_property_id, reading),
+    reading VARCHAR(255),
+    status VARCHAR(64) NOT NULL CONSTRAINT implication_rules_status_check CHECK (status IN ('proposed', 'approved', 'rejected')),
+    votes JSON,
+    decided_by VARCHAR(255) NOT NULL DEFAULT 'agent' CONSTRAINT implication_rules_decided_by_check CHECK (decided_by IN ('agent', 'person')),
+    basis VARCHAR(255),
+    statement_count INTEGER NOT NULL DEFAULT 0,
+    examples JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    decided_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     CONSTRAINT implication_rules_kind_word_shape
-        CHECK (trigger <> 'kind_word' OR (subject_type_id IS NULL AND object_type_id IS NULL AND NOT object_is_value))
-);
+        CHECK (`trigger` <> 'kind_word' OR (subject_type_id IS NULL AND object_type_id IS NULL AND (object_is_value = 0))),
+    CONSTRAINT implication_rules_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT implication_rules_subject_type_id_fkey FOREIGN KEY (subject_type_id) REFERENCES entity_types (id) ON DELETE CASCADE,
+    CONSTRAINT implication_rules_object_type_id_fkey FOREIGN KEY (object_type_id) REFERENCES entity_types (id) ON DELETE CASCADE,
+    CONSTRAINT implication_rules_conclude_property_id_fkey FOREIGN KEY (conclude_property_id) REFERENCES relation_types (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- [OB] NULLS NOT DISTINCT → 可空列套哨兵值的唯一索引
+CREATE UNIQUE INDEX implication_rules_kb_id_trigger_phrase_subject_type_id_object_t ON implication_rules (kb_id, (CAST(`trigger` AS CHAR(512))), (CAST(phrase AS CHAR(512))), (IFNULL(subject_type_id, x'00000000000000000000000000000000')), (IFNULL(object_type_id, x'00000000000000000000000000000000')), object_is_value, conclude_property_id, (IFNULL(CAST(reading AS CHAR(512)), '')));
+
 CREATE INDEX implication_rules_kb_status_idx ON implication_rules (kb_id, status);
 
 CREATE TABLE phrase_readings (
-    kb_id       UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    reading     TEXT NOT NULL,
-    phrase      TEXT NOT NULL,
-    entity_id   UUID REFERENCES entities(id) ON DELETE CASCADE,
-    value       JSONB,
-    answered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (kb_id, reading, phrase),
-    CHECK (entity_id IS NULL OR value IS NULL)
-);
+    kb_id BINARY(16) NOT NULL,
+    reading VARCHAR(255) NOT NULL,
+    phrase VARCHAR(255) NOT NULL,
+    entity_id BINARY(16),
+    value JSON,
+    answered_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT phrase_readings_pkey PRIMARY KEY (kb_id, reading, phrase),
+    CONSTRAINT phrase_readings_check CHECK (entity_id IS NULL OR value IS NULL),
+    CONSTRAINT phrase_readings_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT phrase_readings_entity_id_fkey FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE implied_fact_sources (
-    fact_id      UUID NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
-    rule_id      UUID NOT NULL REFERENCES implication_rules(id) ON DELETE CASCADE,
-    statement_id UUID REFERENCES facts(id) ON DELETE CASCADE,
-    entity_id    UUID REFERENCES entities(id) ON DELETE CASCADE,
-    PRIMARY KEY (fact_id, rule_id),
-    CHECK ((statement_id IS NOT NULL) <> (entity_id IS NOT NULL))
-);
+    fact_id BINARY(16) NOT NULL,
+    rule_id BINARY(16) NOT NULL,
+    statement_id BINARY(16),
+    entity_id BINARY(16),
+    CONSTRAINT implied_fact_sources_pkey PRIMARY KEY (fact_id, rule_id),
+    CONSTRAINT implied_fact_sources_check CHECK ((statement_id IS NOT NULL) <> (entity_id IS NOT NULL)),
+    CONSTRAINT implied_fact_sources_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT implied_fact_sources_rule_id_fkey FOREIGN KEY (rule_id) REFERENCES implication_rules (id) ON DELETE CASCADE,
+    CONSTRAINT implied_fact_sources_statement_id_fkey FOREIGN KEY (statement_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT implied_fact_sources_entity_id_fkey FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE INDEX implied_fact_sources_rule_idx ON implied_fact_sources (rule_id);
-CREATE INDEX implied_fact_sources_statement_idx ON implied_fact_sources (statement_id) WHERE statement_id IS NOT NULL;
+
+CREATE INDEX implied_fact_sources_statement_idx ON implied_fact_sources (statement_id);

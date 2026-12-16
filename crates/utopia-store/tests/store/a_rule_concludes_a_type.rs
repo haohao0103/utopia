@@ -12,7 +12,7 @@
 //! 还钉一条与公理那一趟的相处：两趟合流进同一次对账，谁也不该把对方的行
 //! 判成陈旧。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -26,23 +26,23 @@ struct Fixture {
     w1: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (well, gas_bearing) = (Uuid::now_v7(), Uuid::now_v7());
     let (thc, category, is_a) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let w1 = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'rule-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'rule-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'rule-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'rule-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'rule-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'rule-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -52,7 +52,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (well, "well", "Well"),
         (gas_bearing, "gas_well", "GasBearingWell"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -67,8 +67,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (is_a, "is_a", "is a", "text"),
     ] {
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, builtin)
-             VALUES ($1, $2, $3, $4, 'attribute', $5, $6)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, builtin)
+             VALUES (?, ?, ?, ?, 'attribute', ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -80,7 +80,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, 'W-1')",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, 'W-1')",
     )
     .bind(w1)
     .bind(kb)
@@ -101,7 +101,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 
 /// 一条属性事实。
 async fn attr(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     predicate: Uuid,
     value: serde_json::Value,
@@ -111,7 +111,7 @@ async fn attr(
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value,
                             valid_from, valid_from_precision, confidence)
-         VALUES ($1, $2, $3, $4, $5, $6, 'day', 0.9)",
+         VALUES (?, ?, ?, ?, ?, ?, 'day', 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -125,11 +125,11 @@ async fn attr(
 }
 
 /// 一条规则：全烃 > 阈值 且 解释结论 ∈ {气测异常, 气测异常后效} → GasBearingWell
-async fn rule(pool: &PgPool, f: &Fixture, threshold: f64) -> anyhow::Result<Uuid> {
+async fn rule(pool: &MySqlPool, f: &Fixture, threshold: f64) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion, conclude_type_id)
-         VALUES ($1, $2, 'gas-bearing', $3, 'typing', $4)",
+         VALUES (?, ?, 'gas-bearing', ?, 'typing', ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -139,15 +139,9 @@ async fn rule(pool: &PgPool, f: &Fixture, threshold: f64) -> anyhow::Result<Uuid
     .await?;
     sqlx::query(
         "INSERT INTO attribute_rule_conditions (id, rule_id, seq, predicate_id, op, operand)
-         VALUES ($1, $2, 0, $3, 'gt', $4), ($5, $2, 1, $6, 'in', $7)",
+         VALUES (?, ?, 0, ?, 'gt', ?), (?, ?, 1, ?, 'in', ?)",
     )
-    .bind(Uuid::now_v7())
-    .bind(id)
-    .bind(f.thc)
-    .bind(serde_json::json!(threshold))
-    .bind(Uuid::now_v7())
-    .bind(f.category)
-    .bind(serde_json::json!(["气测异常", "气测异常后效"]))
+    .bind((Uuid::now_v7()).clone()).bind((id).clone()).bind(f.thc).bind(serde_json::json!(threshold)).bind((Uuid::now_v7()).clone()).bind((id).clone()).bind(f.category).bind(serde_json::json!(["气测异常", "气测异常后效"]))
     .execute(pool)
     .await?;
     Ok(id)
@@ -163,10 +157,10 @@ struct Derived {
     invalidated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-async fn derived(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<Derived>> {
+async fn derived(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<Vec<Derived>> {
     Ok(sqlx::query_as(
         "SELECT id, object_value, object_id, attribute_rule_id, valid_from, invalidated_at
-           FROM derived_facts WHERE kb_id = $1 ORDER BY derived_at",
+           FROM derived_facts WHERE kb_id = ? ORDER BY derived_at",
     )
     .bind(f.kb)
     .fetch_all(pool)
@@ -178,7 +172,7 @@ async fn a_rule_types_a_well_and_says_which_readings_did_it() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -225,7 +219,7 @@ async fn a_rule_types_a_well_and_says_which_readings_did_it() -> anyhow::Result<
 
         // 前提链：凭哪两条读数
         let premises: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = $1 ORDER BY seq",
+            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = ? ORDER BY seq",
         )
         .bind(d.id)
         .fetch_all(&pool)
@@ -244,7 +238,7 @@ async fn a_rule_types_a_well_and_says_which_readings_did_it() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -260,7 +254,7 @@ async fn either_group_concludes_and_names_only_its_own_reading() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -277,7 +271,7 @@ async fn either_group_concludes_and_names_only_its_own_reading() -> anyhow::Resu
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion, conclude_type_id)
-             VALUES ($1, $2, 'gas-bearing (two ways)', $3, 'typing', $4)",
+             VALUES (?, ?, 'gas-bearing (two ways)', ?, 'typing', ?)",
         )
         .bind(id)
         .bind(f.kb)
@@ -288,19 +282,11 @@ async fn either_group_concludes_and_names_only_its_own_reading() -> anyhow::Resu
         sqlx::query(
             "INSERT INTO attribute_rule_conditions
                 (id, rule_id, group_seq, seq, predicate_id, op, operand)
-             VALUES ($1, $2, 0, 0, $3, 'gt', $4),
-                    ($5, $2, 0, 1, $6, 'in', $7),
-                    ($8, $2, 1, 0, $3, 'gt', $9)",
+             VALUES (?, ?, 0, 0, ?, 'gt', ?),
+                    (?, ?, 0, 1, ?, 'in', ?),
+                    (?, ?, 1, 0, ?, 'gt', ?)",
         )
-        .bind(Uuid::now_v7())
-        .bind(id)
-        .bind(f.thc)
-        .bind(serde_json::json!(8.0))
-        .bind(Uuid::now_v7())
-        .bind(f.category)
-        .bind(serde_json::json!(["气测异常"]))
-        .bind(Uuid::now_v7())
-        .bind(serde_json::json!(20.0))
+        .bind((Uuid::now_v7()).clone()).bind((id).clone()).bind((f.thc).clone()).bind(serde_json::json!(8.0)).bind((Uuid::now_v7()).clone()).bind((id).clone()).bind(f.category).bind(serde_json::json!(["气测异常"])).bind((Uuid::now_v7()).clone()).bind((id).clone()).bind((f.thc).clone()).bind(serde_json::json!(20.0))
         .execute(&pool)
         .await?;
 
@@ -310,7 +296,7 @@ async fn either_group_concludes_and_names_only_its_own_reading() -> anyhow::Resu
         let rows = derived(&pool, &f).await?;
         assert_eq!(rows.len(), 1);
         let premises: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = $1",
+            "SELECT premise_fact_id FROM fact_derivations WHERE derived_fact_id = ?",
         )
         .bind(rows[0].id)
         .fetch_all(&pool)
@@ -321,7 +307,7 @@ async fn either_group_concludes_and_names_only_its_own_reading() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -334,7 +320,7 @@ async fn raising_the_threshold_invalidates_without_deleting() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -360,7 +346,7 @@ async fn raising_the_threshold_invalidates_without_deleting() -> anyhow::Result<
 
         // 阈值抬到 20：同一份数据不再满足
         sqlx::query(
-            "UPDATE attribute_rule_conditions SET operand = '20' WHERE rule_id = $1 AND seq = 0",
+            "UPDATE attribute_rule_conditions SET operand = '20' WHERE rule_id = ? AND seq = 0",
         )
         .bind(r)
         .execute(&pool)
@@ -376,7 +362,7 @@ async fn raising_the_threshold_invalidates_without_deleting() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -389,7 +375,7 @@ async fn disabling_a_rule_retires_what_it_concluded() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -412,7 +398,7 @@ async fn disabling_a_rule_retires_what_it_concluded() -> anyhow::Result<()> {
         let r = rule(&pool, &f, 8.0).await?;
         utopia_store::reasoning::materialize(&pool, f.kb).await?;
 
-        sqlx::query("UPDATE attribute_rules SET enabled = FALSE WHERE id = $1")
+        sqlx::query("UPDATE attribute_rules SET enabled = 0 WHERE id = ?")
             .bind(r)
             .execute(&pool)
             .await?;
@@ -425,7 +411,7 @@ async fn disabling_a_rule_retires_what_it_concluded() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -438,7 +424,7 @@ async fn retracting_a_reading_retires_the_conclusion() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -462,7 +448,7 @@ async fn retracting_a_reading_retires_the_conclusion() -> anyhow::Result<()> {
         utopia_store::reasoning::materialize(&pool, f.kb).await?;
         assert_eq!(derived(&pool, &f).await?[0].invalidated_at, None);
 
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(a)
             .execute(&pool)
             .await?;
@@ -473,7 +459,7 @@ async fn retracting_a_reading_retires_the_conclusion() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -487,7 +473,7 @@ async fn the_asserted_type_is_left_alone() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -510,7 +496,7 @@ async fn the_asserted_type_is_left_alone() -> anyhow::Result<()> {
         rule(&pool, &f, 8.0).await?;
         utopia_store::reasoning::materialize(&pool, f.kb).await?;
 
-        let (t,): (Option<Uuid>,) = sqlx::query_as("SELECT type_id FROM entities WHERE id = $1")
+        let (t,): (Option<Uuid>,) = sqlx::query_as("SELECT type_id FROM entities WHERE id = ?")
             .bind(f.w1)
             .fetch_one(&pool)
             .await?;
@@ -519,7 +505,7 @@ async fn the_asserted_type_is_left_alone() -> anyhow::Result<()> {
         assert_eq!(rows.len(), 1, "GasBearingWell 只作为派生存在");
         assert_eq!(rows[0].object_id, None);
         // 结论落在内建 is_a 上
-        let (p,): (Uuid,) = sqlx::query_as("SELECT predicate_id FROM derived_facts WHERE id = $1")
+        let (p,): (Uuid,) = sqlx::query_as("SELECT predicate_id FROM derived_facts WHERE id = ?")
             .bind(rows[0].id)
             .fetch_one(&pool)
             .await?;
@@ -528,7 +514,7 @@ async fn the_asserted_type_is_left_alone() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -545,7 +531,7 @@ async fn changing_the_conclusion_retires_the_old_one() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -577,8 +563,8 @@ async fn changing_the_conclusion_retires_the_old_one() -> anyhow::Result<()> {
         // 结论换成属性：含气性 = 含气
         let verdict = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype)
-             VALUES ($1, $2, 'gas_verdict', '含气性', 'attribute', 'text')",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype)
+             VALUES (?, ?, 'gas_verdict', '含气性', 'attribute', 'text')",
         )
         .bind(verdict)
         .bind(f.kb)
@@ -604,7 +590,7 @@ async fn changing_the_conclusion_retires_the_old_one() -> anyhow::Result<()> {
         .await?;
 
         let (kind, class): (String, Option<Uuid>) = sqlx::query_as(
-            "SELECT conclusion, conclude_type_id FROM attribute_rules WHERE id = $1",
+            "SELECT conclusion, conclude_type_id FROM attribute_rules WHERE id = ?",
         )
         .bind(r)
         .fetch_one(&pool)
@@ -629,7 +615,7 @@ async fn changing_the_conclusion_retires_the_old_one() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -646,7 +632,7 @@ async fn a_capped_expansion_is_remembered() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -687,7 +673,7 @@ async fn a_capped_expansion_is_remembered() -> anyhow::Result<()> {
 
         // 读数收回到 1 × 9：能展开了
         for id in thc_facts.iter().skip(1) {
-            sqlx::query("DELETE FROM facts WHERE id = $1")
+            sqlx::query("DELETE FROM facts WHERE id = ?")
                 .bind(id)
                 .execute(&pool)
                 .await?;
@@ -700,7 +686,7 @@ async fn a_capped_expansion_is_remembered() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -713,7 +699,7 @@ async fn the_matches_list_says_who_and_why() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -766,7 +752,7 @@ async fn the_matches_list_says_who_and_why() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -774,7 +760,7 @@ async fn the_matches_list_says_who_and_why() -> anyhow::Result<()> {
 }
 
 /// 一条规则上次跑的时候，有几个实体没展开完。
-async fn capped_of(pool: &PgPool, kb: Uuid, rule_id: Uuid) -> anyhow::Result<i64> {
+async fn capped_of(pool: &MySqlPool, kb: Uuid, rule_id: Uuid) -> anyhow::Result<i64> {
     let rules = utopia_store::business_rules::list(pool, kb).await?;
     let r = rules
         .iter()
@@ -794,7 +780,7 @@ async fn a_rule_that_says_not_one_of_is_not_silently_skipped() -> anyhow::Result
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -818,7 +804,7 @@ async fn a_rule_that_says_not_one_of_is_not_silently_skipped() -> anyhow::Result
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion, conclude_type_id)
-             VALUES ($1, $2, 'not-water', $3, 'typing', $4)",
+             VALUES (?, ?, 'not-water', ?, 'typing', ?)",
         )
         .bind(id)
         .bind(f.kb)
@@ -828,7 +814,7 @@ async fn a_rule_that_says_not_one_of_is_not_silently_skipped() -> anyhow::Result
         .await?;
         sqlx::query(
             "INSERT INTO attribute_rule_conditions (id, rule_id, seq, predicate_id, op, operand)
-             VALUES ($1, $2, 0, $3, 'not_in', $4)",
+             VALUES (?, ?, 0, ?, 'not_in', ?)",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -848,7 +834,7 @@ async fn a_rule_that_says_not_one_of_is_not_silently_skipped() -> anyhow::Result
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -861,8 +847,8 @@ async fn renaming_a_rule_uses_the_creation_name_limits_before_any_write() -> any
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
     let conditions = [ConditionInput {
         group: 0,
@@ -966,7 +952,7 @@ async fn renaming_a_rule_uses_the_creation_name_limits_before_any_write() -> any
         rows[0]["conclude_value"],
         serde_json::json!({"value":"changed"})
     );
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(f.org)
         .execute(&pool)
         .await?;

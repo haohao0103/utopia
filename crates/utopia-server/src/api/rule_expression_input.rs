@@ -18,7 +18,7 @@ use uuid::Uuid;
 const MAX_INPUT_BYTES: usize = 8192;
 
 pub(super) async fn compile_inputs(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     kb_id: Uuid,
     conclusion: Option<&mut Value>,
     conditions: &mut [ConditionInput],
@@ -38,7 +38,7 @@ pub(super) async fn compile_inputs(
         return Ok(());
     }
     let rows: Vec<(String, Uuid)> =
-        sqlx::query_as("SELECT key, id FROM relation_types WHERE kb_id=$1 AND kind='attribute'")
+        sqlx::query_as("SELECT `key`, id FROM relation_types WHERE kb_id=? AND kind='attribute'")
             .bind(kb_id)
             .fetch_all(pool)
             .await?;

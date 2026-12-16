@@ -4,7 +4,7 @@
 //! 一段描述不能做桥——两篇文档里碰巧描述得一样的两个东西不该因此接到一起。
 //! 于是按名字召回找不到它，它的名字栏是空的，`facts` 里没有一条以它为主语的行。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{names, resolution};
 use uuid::Uuid;
 
@@ -15,20 +15,20 @@ struct Fixture {
     kb: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(ORG)
@@ -42,8 +42,8 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -60,7 +60,7 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
             Option<Uuid>,
             Option<String>,
         ) = sqlx::query_as(
-            "SELECT canonical_name, description, type_id, specific_type FROM entities WHERE id = $1",
+            "SELECT canonical_name, description, type_id, specific_type FROM entities WHERE id = ?",
         )
         .bind(id)
         .fetch_one(&pool)
@@ -71,7 +71,7 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
         assert_eq!(specific.as_deref(), Some("subsidiary"));
 
         // 没有一条以它为主语的事实——尤其没有 known_as
-        let facts: i64 = sqlx::query_scalar("SELECT count(*) FROM facts WHERE subject_id = $1")
+        let facts: i64 = sqlx::query_scalar("SELECT count(*) FROM facts WHERE subject_id = ?")
             .bind(id)
             .fetch_one(&pool)
             .await?;
@@ -90,11 +90,11 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
         // 名字事实那条召回也找不到它：库里有一条同样小写值的名字事实才算
         let recalled: Option<Uuid> = sqlx::query_scalar(&format!(
             "SELECT e.id FROM entities e
-             WHERE e.kb_id = $1 AND e.merged_into IS NULL AND {}",
-            names::has_name_in("e", 1, 2)
+             WHERE e.kb_id = ? AND e.merged_into IS NULL AND {}",
+            names::has_name_in("e")
         ))
         .bind(f.kb)
-        .bind(vec![description.to_lowercase()])
+        .bind(utopia_store::json_array(&[description.to_lowercase()]))
         .fetch_optional(&pool)
         .await?;
         assert_eq!(recalled, None);
@@ -108,7 +108,7 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
         let twin = resolution::create_described(&pool, f.kb, description, None).await?;
         assert_ne!(twin, id);
         let specific: Option<String> =
-            sqlx::query_scalar("SELECT specific_type FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT specific_type FROM entities WHERE id = ?")
                 .bind(twin)
                 .fetch_one(&pool)
                 .await?;
@@ -124,7 +124,7 @@ async fn a_described_thing_has_a_description_and_no_name() -> anyhow::Result<()>
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

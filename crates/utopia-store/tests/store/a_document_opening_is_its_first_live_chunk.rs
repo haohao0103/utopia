@@ -5,7 +5,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -14,24 +14,24 @@ async fn the_opening_is_the_first_live_chunk_whether_or_not_it_was_extracted() -
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, doc) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'opening-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'opening-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'opening-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'opening-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'opening-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'opening-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -40,7 +40,7 @@ async fn the_opening_is_the_first_live_chunk_whether_or_not_it_was_extracted() -
 
     let run = async {
         sqlx::query(
-            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'a.html', 'a')",
+            "INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, 'a.html', 'a')",
         )
         .bind(doc)
         .bind(kb)
@@ -57,8 +57,8 @@ async fn the_opening_is_the_first_live_chunk_whether_or_not_it_was_extracted() -
         ] {
             sqlx::query(
                 "INSERT INTO chunks (id, kb_id, document_id, seq, text, extracted_at, superseded_at)
-                 VALUES ($1, $2, $3, $4, $5,
-                         CASE WHEN $6 THEN now() END, CASE WHEN $7 THEN now() END)",
+                 VALUES (?, ?, ?, ?, ?,
+                         CASE WHEN ? THEN now(6) END, CASE WHEN ? THEN now(6) END)",
             )
             .bind(id)
             .bind(kb)
@@ -86,15 +86,15 @@ async fn the_opening_is_the_first_live_chunk_whether_or_not_it_was_extracted() -
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM workspaces WHERE id = $1")
+    sqlx::query("DELETE FROM workspaces WHERE id = ?")
         .bind(ws)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

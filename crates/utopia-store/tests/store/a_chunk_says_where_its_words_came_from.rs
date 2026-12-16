@@ -6,7 +6,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_ingest::{ChunkPiece, Origin, Provenance};
 use uuid::Uuid;
 
@@ -29,35 +29,38 @@ fn ocr(page: i64) -> Provenance {
     }
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, ws, kb, doc) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'origin-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'origin-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'origin-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'origin-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'origin-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'origin-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
+    // sha256 列是 varchar(64)：绑 Uuid 进来的是 16 字节二进制，CAST 成 CHAR 也只是
+    // 一串乱码，OB 严格模式下直接截断报错
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status)
-         VALUES ($1, $2, 'scan.pdf', $1::text, 'ready')",
+         VALUES (?, ?, 'scan.pdf', ?, 'ready')",
     )
     .bind(doc)
     .bind(kb)
+    .bind(doc.to_string())
     .execute(pool)
     .await?;
     Ok((org, kb, doc))
@@ -71,10 +74,10 @@ type Row = (
     Option<serde_json::Value>,
 );
 
-async fn stored(pool: &PgPool, doc: Uuid) -> anyhow::Result<Vec<Row>> {
+async fn stored(pool: &MySqlPool, doc: Uuid) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT id, text, origin, origin_model, anchor FROM chunks
-          WHERE document_id = $1 AND superseded_at IS NULL ORDER BY seq",
+          WHERE document_id = ? AND superseded_at IS NULL ORDER BY seq",
     )
     .bind(doc)
     .fetch_all(pool)
@@ -86,7 +89,7 @@ async fn a_chunk_keeps_its_provenance_and_is_claimed_by_it() -> anyhow::Result<(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, doc) = seed(&pool).await?;
     let run = async {
         let first = vec![
@@ -151,11 +154,11 @@ async fn a_chunk_keeps_its_provenance_and_is_claimed_by_it() -> anyhow::Result<(
         anyhow::Ok(())
     }
     .await;
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await;

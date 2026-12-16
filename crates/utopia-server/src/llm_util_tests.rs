@@ -18,8 +18,8 @@ async fn an_admin_raising_a_limit_admits_a_task_already_waiting() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, admin) = (Uuid::now_v7(), Uuid::now_v7());
     let base = format!("http://gate-{}", Uuid::now_v7());
     let dir = tempfile::tempdir()?;
@@ -36,9 +36,9 @@ async fn an_admin_raising_a_limit_admits_a_task_already_waiting() -> anyhow::Res
         "test-only".into(),
     );
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES('{org}','model-gate-test');
+        "INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'model-gate-test');
          INSERT INTO users(id,org_id,email,password_hash,display_name,is_admin)
-              VALUES('{admin}','{org}','{admin}@example.test','unused','Admin',TRUE);"
+              VALUES(UUID_TO_BIN('{admin}'),UUID_TO_BIN('{org}'),'{admin}@example.test','unused','Admin',TRUE);"
     ))
     .execute(&pool)
     .await?;
@@ -77,7 +77,7 @@ async fn an_admin_raising_a_limit_admits_a_task_already_waiting() -> anyhow::Res
     }
     .await;
     utopia_store::model_limits::set(&pool, &base, "m", None).await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -17,8 +17,8 @@ async fn fixture() -> anyhow::Result<Option<Fixture>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, workspace, kb, doc, subject, property, binding) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -30,16 +30,16 @@ async fn fixture() -> anyhow::Result<Option<Fixture>> {
     );
     // Only fixture UUIDs are interpolated into SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','section-attestation');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','section-attestation');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{workspace}','section-attestation');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'section-attestation');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{workspace}'),UUID_TO_BIN('{org}'),'section-attestation');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{workspace}'),'section-attestation');
          INSERT INTO documents(id,kb_id,filename,sha256,doc_time,doc_time_source)
-             VALUES ('{doc}','{kb}','chapters.md','{doc}','2030-01-01','source');
-         INSERT INTO entities(id,kb_id,canonical_name) VALUES ('{subject}','{kb}','Widget');
-         INSERT INTO relation_types(id,kb_id,key,label,kind,datatype,temporal,functional)
-             VALUES ('{property}','{kb}','location','Location','attribute','text','state',TRUE);
-         INSERT INTO phrase_bindings(id,kb_id,phrase,object_is_value,relation_type_id,direction,status)
-             VALUES ('{binding}','{kb}','is on',TRUE,'{property}','forward','bound');"
+             VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'chapters.md','{doc}','2030-01-01','source');
+         INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'Widget', CAST('{{}}' AS JSON));
+         INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype,temporal,functional)
+             VALUES (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'location','Location','attribute','text','state',TRUE);
+         INSERT INTO phrase_bindings(id,kb_id,phrase,object_is_value,relation_type_id,direction,status, examples)
+             VALUES (UUID_TO_BIN('{binding}'),UUID_TO_BIN('{kb}'),'is on',TRUE,UUID_TO_BIN('{property}'),'forward','bound', CAST('[]' AS JSON));"
     ))
     .execute(&pool)
     .await?;
@@ -76,14 +76,10 @@ async fn chapter(
     let text = format!("{prefix}{quote}");
     sqlx::query(
         "INSERT INTO chunks(id,kb_id,document_id,seq,text,doc_version)
-         VALUES ($1,$2,$3,$4,$5,
-             (SELECT COALESCE(max(version),1) FROM document_versions WHERE document_id=$3))",
+         VALUES (?,?,?,?,?,
+             (SELECT COALESCE(max(version),1) FROM document_versions WHERE document_id=?))",
     )
-    .bind(chunk)
-    .bind(fixture.kb)
-    .bind(fixture.doc)
-    .bind(seq)
-    .bind(&text)
+    .bind(chunk).bind(fixture.kb).bind((fixture.doc).clone()).bind(seq).bind(&text).bind((fixture.doc).clone())
     .execute(pool)
     .await?;
     let object = json!({"value": value});
@@ -135,7 +131,7 @@ async fn section_dates_reconcile_values_materialized_before_attestation() -> any
         let materialized = utopia_store::materialize::materialize(pool, fixture.kb).await?;
         assert_eq!(materialized.added, 2);
         let dated: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed'
+            "SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed'
                 AND invalidated_at IS NULL AND attested_from IS NOT NULL",
         )
         .bind(fixture.kb)
@@ -152,9 +148,9 @@ async fn section_dates_reconcile_values_materialized_before_attestation() -> any
         attest_statements(&fixture.state, &doc, &context).await?;
         let rows: Vec<StateEnd> =
             sqlx::query_as(
-                "SELECT object_value->>'value', valid_from, valid_to_precision, attested_to
-                   FROM facts WHERE kb_id=$1 AND layer='typed' AND invalidated_at IS NULL
-                   ORDER BY object_value->>'value'",
+                "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs), valid_from, valid_to_precision, attested_to
+                   FROM facts WHERE kb_id=? AND layer='typed' AND invalidated_at IS NULL
+                   ORDER BY (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)",
             )
             .bind(fixture.kb)
             .fetch_all(pool)
@@ -163,21 +159,20 @@ async fn section_dates_reconcile_values_materialized_before_attestation() -> any
             ("desk".into(), None, Some("unknown".into()), Some(day(2026))),
             ("shelf".into(), None, None, None),
         ]);
-        let query = format!(
-            "SELECT f.object_value->>'value' FROM facts f WHERE f.kb_id=$1
-               AND f.layer='typed' AND f.invalidated_at IS NULL AND {}",
-            utopia_store::world_axis::facts_hold_at("f", 2)
-        );
         for (at, expected) in [(day(2014), vec![]), (day(2020), vec!["desk"]), (day(2026), vec!["shelf"])] {
+            let query = format!(
+                "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM facts f WHERE f.kb_id=?
+                   AND f.layer='typed' AND f.invalidated_at IS NULL AND {}",
+                utopia_store::world_axis::facts_hold_at("f", Some(at))
+            );
             let values: Vec<String> = sqlx::query_scalar(&query)
                 .bind(fixture.kb)
-                .bind(at)
                 .fetch_all(pool)
                 .await?;
             assert_eq!(values, expected);
         }
         let revisions: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed' AND supersedes IS NOT NULL",
+            "SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed' AND supersedes IS NOT NULL",
         )
         .bind(fixture.kb)
         .fetch_one(pool)
@@ -185,7 +180,7 @@ async fn section_dates_reconcile_values_materialized_before_attestation() -> any
         assert_eq!(revisions, 1, "the predecessor closes through the ledger");
         attest_statements(&fixture.state, &doc, &context).await?;
         let after_retry: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='typed' AND supersedes IS NOT NULL",
+            "SELECT count(*) FROM facts WHERE kb_id=? AND layer='typed' AND supersedes IS NOT NULL",
         )
         .bind(fixture.kb)
         .fetch_one(pool)
@@ -194,7 +189,7 @@ async fn section_dates_reconcile_values_materialized_before_attestation() -> any
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(fixture.org)
         .execute(pool)
         .await?;
@@ -224,7 +219,7 @@ async fn each_piece_of_evidence_records_the_date_its_section_speaks_from() -> an
         type Witness = (Option<DateTime<Utc>>, Option<String>);
         let witness = |statement: Uuid| async move {
             sqlx::query_as::<_, Witness>(
-                "SELECT attested_at, attested_by FROM fact_evidence WHERE fact_id=$1",
+                "SELECT attested_at, attested_by FROM fact_evidence WHERE fact_id=?",
             )
             .bind(statement)
             .fetch_one(pool)
@@ -256,7 +251,7 @@ async fn each_piece_of_evidence_records_the_date_its_section_speaks_from() -> an
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(fixture.org)
         .execute(pool)
         .await?;
@@ -271,7 +266,7 @@ async fn current_context_does_not_reattest_superseded_chunks() -> anyhow::Result
     let pool = &fixture.state.pool;
     let run = async {
         let (old, old_chunk) = chapter(&fixture, 0, "Report", "desk", Some(day(2026))).await?;
-        sqlx::query("UPDATE chunks SET superseded_at=now() WHERE id=$1")
+        sqlx::query("UPDATE chunks SET superseded_at=now(6) WHERE id=?")
             .bind(old_chunk)
             .execute(pool)
             .await?;
@@ -285,7 +280,7 @@ async fn current_context_does_not_reattest_superseded_chunks() -> anyhow::Result
         attest_statements(&fixture.state, &doc, &context).await?;
         for (statement, expected) in [(old, day(2026)), (current, day(2025))] {
             let at: Option<DateTime<Utc>> =
-                sqlx::query_scalar("SELECT attested_from FROM facts WHERE id=$1")
+                sqlx::query_scalar("SELECT attested_from FROM facts WHERE id=?")
                     .bind(statement)
                     .fetch_one(pool)
                     .await?;
@@ -294,7 +289,7 @@ async fn current_context_does_not_reattest_superseded_chunks() -> anyhow::Result
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(fixture.org)
         .execute(pool)
         .await?;

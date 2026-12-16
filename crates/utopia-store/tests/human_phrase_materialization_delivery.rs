@@ -1,12 +1,12 @@
 //! Isolated delivery regression; no production job kind or HTTP route is registered.
 use serde_json::json;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
 use std::time::{Duration, Instant};
 use utopia_store::{jobs, materialize, phrase_bindings};
 use uuid::Uuid;
 
 async fn accept(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     sig: &phrase_bindings::PhraseSignature,
     property: Option<Uuid>,
@@ -41,21 +41,33 @@ async fn accept(
     tx.commit().await?;
     Ok(id)
 }
-async fn claim(pool: &PgPool, id: i64) -> anyhow::Result<jobs::Job> {
+async fn claim(pool: &MySqlPool, id: i64) -> anyhow::Result<jobs::Job> {
     // Restrict the production claim SQL to this test's job, never steal work.
-    Ok(sqlx::query_as("UPDATE jobs SET status='running', attempts=attempts+1, locked_at=now() WHERE id=$1 AND status='queued' RETURNING id,kind,payload,attempts,max_attempts,locked_at")
-        .bind(id).fetch_one(pool).await?)
+    // OB 没有 UPDATE … RETURNING：先更新再整行读回来
+    sqlx::query(
+        "UPDATE jobs SET status='running', attempts=attempts+1, locked_at=now(6)
+         WHERE id = ? AND status='queued'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(sqlx::query_as(
+        "SELECT id, kind, payload, attempts, max_attempts, locked_at FROM jobs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
-async fn handle(pool: &PgPool, kb: Uuid, job: &jobs::Job) -> anyhow::Result<()> {
+async fn handle(pool: &MySqlPool, kb: Uuid, job: &jobs::Job) -> anyhow::Result<()> {
     materialize::materialize(pool, kb).await?;
-    sqlx::query("UPDATE jobs SET status='done',last_error=NULL WHERE id=$1")
+    sqlx::query("UPDATE jobs SET status='done',last_error=NULL WHERE id=?")
         .bind(job.id)
         .execute(pool)
         .await?;
     Ok(())
 }
-async fn status(pool: &PgPool, id: i64) -> anyhow::Result<String> {
-    Ok(sqlx::query_scalar("SELECT status FROM jobs WHERE id=$1")
+async fn status(pool: &MySqlPool, id: i64) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("SELECT status FROM jobs WHERE id=?")
         .bind(id)
         .fetch_one(pool)
         .await?)
@@ -67,9 +79,9 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let control = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&control).await?;
-    let pool = PgPoolOptions::new()
+    let control = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&control).await?;
+    let pool = utopia_store::test_db::options()
         .max_connections(2)
         .connect(&url)
         .await?;
@@ -82,38 +94,38 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'materialize-race')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'materialize-race')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'materialize-race')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'materialize-race')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'materialize-race')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'materialize-race')",
     )
     .bind(kb)
     .bind(ws)
     .execute(&pool)
     .await?;
     for (id, name) in [(subject, "Acme"), (object, "London")] {
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)")
             .bind(id)
             .bind(kb)
             .bind(name)
             .execute(&pool)
             .await?;
     }
-    sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,'based_in','based in','state')").bind(property).bind(kb).execute(&pool).await?;
-    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES($1,$2,$3,$4,'open','based in')").bind(statement).bind(kb).bind(subject).bind(object).execute(&pool).await?;
+    sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES(?,?,'based_in','based in','state')").bind(property).bind(kb).execute(&pool).await?;
+    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(?,?,?,?,'open','based in')").bind(statement).bind(kb).bind(subject).bind(object).execute(&pool).await?;
     let signature = phrase_bindings::signatures(&pool, kb).await?.remove(0);
     let run=async {
         // Invalid enqueue budget is a real helper failure after the decision write.
         anyhow::ensure!(accept(&pool,kb,&signature,Some(property),0).await.is_err());
         anyhow::ensure!(phrase_bindings::bindings(&pool,kb).await?.is_empty());
-        let count:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE payload->>'kb_id'=$1").bind(kb.to_string()).fetch_one(&pool).await?;
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?").bind(kb.to_string()).fetch_one(&pool).await?;
         anyhow::ensure!(count==0);
         println!("B-T01/T02 PASS same-transaction enqueue failure rolls back decision");
 
@@ -132,7 +144,7 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
         handle(&pool,kb,&old_job).await?;
         anyhow::ensure!(materialize::count(&pool,kb).await?==0);
         anyhow::ensure!(phrase_bindings::bindings(&pool,kb).await?[0].status=="none");
-        let open:i64=sqlx::query_scalar("SELECT count(*) FROM facts WHERE id=$1 AND invalidated_at IS NULL").bind(statement).fetch_one(&pool).await?;
+        let open:i64=sqlx::query_scalar("SELECT count(*) FROM facts WHERE id=? AND invalidated_at IS NULL").bind(statement).fetch_one(&pool).await?;
         anyhow::ensure!(open==1);
         println!("B-T05/T06/T09/T11/T14/T15 PASS late decision, reverse order and duplicate processing converge without replay");
 
@@ -165,7 +177,7 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
 
         // Deferred is bounded, then the normal finite failure budget takes over.
         let failure=accept(&pool,kb,&signature,None,1).await?;
-        sqlx::query("UPDATE jobs SET payload=payload || jsonb_build_object('deferred_since',(now()-interval '1 day')::text) WHERE id=$1").bind(failure).execute(&pool).await?;
+        sqlx::query("UPDATE jobs SET payload=payload || JSON_OBJECT('deferred_since',CAST((now(6)-INTERVAL 1 DAY) AS CHAR)) WHERE id=?").bind(failure).execute(&pool).await?;
         let job=claim(&pool,failure).await?;
         jobs::mark_failed(&pool,&job,&anyhow::anyhow!("still busy").context(utopia_core::Deferred::new(Duration::from_secs(1)))).await?;
         anyhow::ensure!(status(&pool,failure).await?=="failed");
@@ -177,8 +189,8 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
         // Cost on a 100-statement graph. No listener or model is needed to find durable rows.
         for i in 1..100 {
             let subject=Uuid::now_v7();
-            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)").bind(subject).bind(kb).bind(format!("Entity {i}")).execute(&pool).await?;
-            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES($1,$2,$3,$4,'open','based in')").bind(Uuid::now_v7()).bind(kb).bind(subject).bind(object).execute(&pool).await?;
+            sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)").bind(subject).bind(kb).bind(format!("Entity {i}")).execute(&pool).await?;
+            sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(?,?,?,?,'open','based in')").bind(Uuid::now_v7()).bind(kb).bind(subject).bind(object).execute(&pool).await?;
         }
         for n in [1,10,100] {
             let start=Instant::now(); let mut ids=Vec::new(); let mut max_ms=0;
@@ -190,11 +202,11 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
         }
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -216,7 +228,7 @@ fn crash_child() {
         .unwrap();
     let ready = std::env::var("UTOPIA_PROBE_READY").unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let pool = PgPool::connect(&utopia_store::test_db::url().unwrap())
+        let pool = utopia_store::test_db::pool(&utopia_store::test_db::url().unwrap())
             .await
             .unwrap();
         let signature = phrase_bindings::signatures(&pool, kb)
@@ -278,8 +290,8 @@ async fn process_exit_preserves_the_committed_delivery_boundary() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb, subject, object, property) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -288,12 +300,12 @@ async fn process_exit_preserves_the_committed_delivery_boundary() -> anyhow::Res
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES('{org}','crash-probe');
-      INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','crash-probe');
-      INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','crash-probe');
-      INSERT INTO entities(id,kb_id,canonical_name) VALUES('{subject}','{kb}','S'),('{object}','{kb}','O');
-      INSERT INTO relation_types(id,kb_id,key,label) VALUES('{property}','{kb}','rel','Rel');
-      INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES('{}','{kb}','{subject}','{object}','open','rel');",Uuid::now_v7())).execute(&pool).await?;
+    sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'crash-probe');
+      INSERT INTO workspaces(id,org_id,name) VALUES(UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'crash-probe');
+      INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'crash-probe');
+      INSERT INTO entities(id,kb_id,canonical_name) VALUES(UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'S'),(UUID_TO_BIN('{object}'),UUID_TO_BIN('{kb}'),'O');
+      INSERT INTO relation_types(id,kb_id,`key`,label) VALUES(UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'rel','Rel');
+      INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{object}'),'open','rel');",Uuid::now_v7())).execute(&pool).await?;
     let run=async {
         for phase in ["uncommitted","accepted","unacked"] {
             let ready=std::env::temp_dir().join(format!("utopia-crash-{}",Uuid::now_v7()));
@@ -312,14 +324,14 @@ async fn process_exit_preserves_the_committed_delivery_boundary() -> anyhow::Res
             let _=std::fs::remove_file(&ready);
             if phase=="uncommitted" {
                 anyhow::ensure!(phrase_bindings::bindings(&pool,kb).await?.is_empty());
-                let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1)").bind(id).fetch_one(&pool).await?;
+                let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)").bind(id).fetch_one(&pool).await?;
                 anyhow::ensure!(!exists);
             } else {
                 anyhow::ensure!(phrase_bindings::bindings(&pool,kb).await?[0].status=="bound");
                 anyhow::ensure!(status(&pool,id).await?==if phase=="accepted" {"queued"} else {"running"});
                 // Exercise the same single-instance recovery update, scoped to
                 // our job. Actual run_worker startup is tested separately above.
-                sqlx::query("UPDATE jobs SET status='queued',locked_at=NULL WHERE id=$1 AND status='running'").bind(id).execute(&pool).await?;
+                sqlx::query("UPDATE jobs SET status='queued',locked_at=NULL WHERE id=? AND status='running'").bind(id).execute(&pool).await?;
                 handle(&pool,kb,&claim(&pool,id).await?).await?;
                 anyhow::ensure!(materialize::count(&pool,kb).await?==1);
                 anyhow::ensure!(materialize::materialize(&pool,kb).await?==materialize::Outcome::default());
@@ -328,11 +340,11 @@ async fn process_exit_preserves_the_committed_delivery_boundary() -> anyhow::Res
         }
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

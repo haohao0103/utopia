@@ -38,7 +38,7 @@ async fn embeddings(
         .filter_map(|t| t.as_str().map(str::to_string))
         .collect();
     let data: Vec<serde_json::Value> = (0..texts.len())
-        .map(|i| json!({"index": i, "embedding": [1.0, 0.0, 0.0]}))
+        .map(|i| json!({"index": i, "embedding": utopia_store::test_db::unit_embedding(0)}))
         .collect();
     e.inputs.lock().unwrap().push(texts);
     Json(json!({"data": data}))
@@ -69,8 +69,8 @@ async fn seed(f: &Fx) -> anyhow::Result<(Embedder, tokio::task::JoinHandle<()>, 
         let _ = axum::serve(listener, app).await;
     });
     sqlx::query(
-        "UPDATE llm_settings SET embed_base_url = $1, embed_model = 'fake-embedding'
-          WHERE workspace_id = (SELECT workspace_id FROM knowledge_bases WHERE id = $2)",
+        "UPDATE llm_settings SET embed_base_url = ?, embed_model = 'fake-embedding'
+          WHERE workspace_id = (SELECT workspace_id FROM knowledge_bases WHERE id = ?)",
     )
     .bind(&base)
     .bind(f.kb)
@@ -83,24 +83,27 @@ async fn seed(f: &Fx) -> anyhow::Result<(Embedder, tokio::task::JoinHandle<()>, 
     // 插进去的只有本地生成的 UUID
     sqlx::raw_sql(&format!(
         r#"
-        INSERT INTO entity_types(id,kb_id,key,label) VALUES
-            ('{org}','{kb}','organization','Organization'), ('{place}','{kb}','place','Place');
-        INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES
-            ('{located_in}','{kb}','located_in','located in','state');
+        INSERT INTO entity_types(id,kb_id,`key`,label) VALUES
+            (UUID_TO_BIN('{org}'),UUID_TO_BIN('{kb}'),'organization','Organization'), (UUID_TO_BIN('{place}'),UUID_TO_BIN('{kb}'),'place','Place');
+        INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES
+            (UUID_TO_BIN('{located_in}'),UUID_TO_BIN('{kb}'),'located_in','located in','state');
         INSERT INTO entities(id,kb_id,type_id,canonical_name,profile_embedding) VALUES
-            ('{near}','{kb}','{org}','Acme','[1,0,0]'),
-            ('{far}','{kb}','{org}','Acme','[0,1,0]'),
-            ('{harbor}','{kb}','{place}','Harbor',NULL),
-            ('{port}','{kb}','{place}','Port',NULL);
+            (UUID_TO_BIN('{near}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{org}'),'Acme','{near_v}'),
+            (UUID_TO_BIN('{far}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{org}'),'Acme','{far_v}'),
+            (UUID_TO_BIN('{harbor}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{place}'),'Harbor',NULL),
+            (UUID_TO_BIN('{port}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{place}'),'Port',NULL);
         INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,confidence) VALUES
-            ('{f1}','{kb}','{near}','{located_in}','{harbor}',0.9),
-            ('{f2}','{kb}','{far}','{located_in}','{harbor}',0.9),
-            ('{f3}','{kb}','{far}','{located_in}','{port}',0.9);
+            (UUID_TO_BIN('{f1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{near}'),UUID_TO_BIN('{located_in}'),UUID_TO_BIN('{harbor}'),0.9),
+            (UUID_TO_BIN('{f2}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{far}'),UUID_TO_BIN('{located_in}'),UUID_TO_BIN('{harbor}'),0.9),
+            (UUID_TO_BIN('{f3}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{far}'),UUID_TO_BIN('{located_in}'),UUID_TO_BIN('{port}'),0.9);
         "#,
         kb = f.kb,
         f1 = id(),
         f2 = id(),
         f3 = id(),
+        // 向量列定维 VECTOR(1024)：短字面量写不进去（7600 inconsistent dimension）
+        near_v = utopia_store::test_db::unit_vector(0).to_literal(),
+        far_v = utopia_store::test_db::unit_vector(1).to_literal(),
     ))
     .execute(&f.pool)
     .await?;
@@ -111,7 +114,7 @@ async fn seed(f: &Fx) -> anyhow::Result<(Embedder, tokio::task::JoinHandle<()>, 
 /// `embed` 按工作区读模型设置，所以用这个库真正所在的工作区
 async fn ctx<'f>(f: &'f Fx, question: Option<&'f str>) -> anyhow::Result<ToolCtx<'f>> {
     let workspace_id: Uuid =
-        sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id = $1")
+        sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id = ?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -255,7 +258,7 @@ async fn mappings_search_and_the_graph_tools_share_one_embedding() -> anyhow::Re
     };
     let (embedder, server, acme) = seed(&f).await?;
     let run = async {
-        let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id = $1")
+        let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id = ?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;

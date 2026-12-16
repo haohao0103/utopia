@@ -16,7 +16,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{Validity, ENDED_UNKNOWN};
 use uuid::Uuid;
 
@@ -28,31 +28,31 @@ struct Fixture {
     object_b: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let predicate = Uuid::now_v7();
     let (subject, object_a, object_b) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'ended-unknown-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'ended-unknown-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'ended-unknown-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'ended-unknown-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name)
-         VALUES ($1, $2, 'ended-unknown-test')",
+         VALUES (?, ?, 'ended-unknown-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
@@ -60,8 +60,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     // functional：主语侧唯一，时态引擎才会对它做闭合对账
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal, functional)
-         VALUES ($1, $2, 'leads', 'leads', 'state', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, functional)
+         VALUES (?, ?, 'leads', 'leads', 'state', TRUE)",
     )
     .bind(predicate)
     .bind(kb)
@@ -73,7 +73,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (object_b, "Stability"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -95,9 +95,9 @@ fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
     s.parse().unwrap()
 }
 
-async fn shape(pool: &PgPool, id: Uuid) -> anyhow::Result<(bool, Option<String>)> {
+async fn shape(pool: &MySqlPool, id: Uuid) -> anyhow::Result<(bool, Option<String>)> {
     let row: (bool, Option<String>) =
-        sqlx::query_as("SELECT valid_to IS NULL, valid_to_precision FROM facts WHERE id = $1")
+        sqlx::query_as("SELECT valid_to IS NULL, valid_to_precision FROM facts WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?;
@@ -109,7 +109,7 @@ async fn a_relation_the_text_says_is_over_is_not_stored_as_ongoing() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -154,7 +154,7 @@ async fn a_relation_the_text_says_is_over_is_not_stored_as_ongoing() -> anyhow::
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -168,7 +168,7 @@ async fn an_already_ended_fact_is_not_treated_as_an_open_claim() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -211,7 +211,7 @@ async fn an_already_ended_fact_is_not_treated_as_an_open_claim() -> anyhow::Resu
         assert_eq!(report.conflicts, 0, "它也不构成矛盾——两段本来就不重叠");
         // 旧行原样未动
         let still: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT valid_to FROM facts WHERE id = $1")
+            sqlx::query_scalar("SELECT valid_to FROM facts WHERE id = ?")
                 .bind(old)
                 .fetch_one(&pool)
                 .await?;
@@ -220,7 +220,7 @@ async fn an_already_ended_fact_is_not_treated_as_an_open_claim() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;

@@ -1,7 +1,7 @@
 //! 本体编辑器仓储：类型/关系 CRUD（带使用量与删除保护）+ 未匹配统计。
 
-use pgvector::Vector;
-use sqlx::{PgConnection, PgPool};
+use utopia_core::Vector;
+use sqlx::{MySqlConnection, MySqlPool};
 use std::collections::HashSet;
 use utopia_core::models::{
     EntityInstance, EntityTypeView, OntologyImportView, RelationAxioms, RelationTypeView,
@@ -10,26 +10,28 @@ use utopia_core::models::{
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
-pub async fn entity_type_views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<EntityTypeView>> {
+pub async fn entity_type_views(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<EntityTypeView>> {
     Ok(sqlx::query_as(
         "SELECT t.id, t.key, t.label, t.color, t.shape, t.builtin, t.description,
-                ARRAY(SELECT p.parent_id FROM entity_type_parents p
-                      WHERE p.child_id = t.id) AS parents,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(p.parent_id))
+                            FROM entity_type_parents p
+                           WHERE p.child_id = t.id), JSON_ARRAY()) AS parents,
                 (SELECT p.parent_id FROM entity_type_parents p
                   WHERE p.child_id = t.id AND p.is_primary) AS primary_parent,
-                ARRAY(SELECT d.b_id FROM entity_type_disjoint d
-                      WHERE d.kb_id = t.kb_id AND d.a_id = t.id) AS disjoint,
-                COALESCE(u.usage, 0) AS usage
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(d.b_id))
+                            FROM entity_type_disjoint d
+                           WHERE d.kb_id = t.kb_id AND d.a_id = t.id), JSON_ARRAY()) AS disjoint,
+                COALESCE(u.`usage`, 0) AS `usage`
          FROM entity_types t
          LEFT JOIN (
-             SELECT type_id, count(*)::bigint AS usage
+             SELECT type_id, CAST(count(*) AS SIGNED) AS `usage`
              FROM entities
-             WHERE kb_id = $1 AND merged_into IS NULL AND type_id IS NOT NULL
+             WHERE kb_id = ? AND merged_into IS NULL AND type_id IS NOT NULL
              GROUP BY type_id
          ) u ON u.type_id = t.id
-         WHERE t.kb_id = $1 ORDER BY lower(t.label)",
+         WHERE t.kb_id = ? ORDER BY lower(t.label)",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_all(pool)
     .await?)
 }
@@ -68,38 +70,84 @@ impl LinkPredicate {
 }
 
 /// 把一个谓词（属性的 key，或者一个开放短语）解析成它在库里的各种写法。
+///
+/// OB 4.3.5.6 上这条查询原是一条 CTE（`x.id = r.inverse_of OR x.inverse_of = r.id` +
+/// `IN (子查询)` + JSON_ARRAYAGG）：数据量上来后它会走到 ObMultipleGetMerge 的索引
+/// 查找合并，直接报 4377 致命内部错误。涉及的三张表都只取本库的行、量级很小，
+/// 改成几条单表查询在 Rust 里拼，语义与原 SQL 一一对应（UNION 的去重 = sort+dedup，
+/// `LEFT JOIN` 未命中即 NULL = `on_r`/`on_inv` 为假）。
 pub async fn link_predicate(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     predicate: &str,
 ) -> AppResult<LinkPredicate> {
-    let (relation_type_id, against, mut phrases_along, phrases_against): (
-        Option<Uuid>,
-        Vec<Uuid>,
-        Vec<String>,
-        Vec<String>,
-    ) = sqlx::query_as(
-        "WITH r AS (SELECT id, inverse_of, is_symmetric FROM relation_types
-                     WHERE kb_id = $1 AND key = $2),
-              inv AS (SELECT x.id FROM relation_types x, r
-                       WHERE x.kb_id = $1 AND (x.id = r.inverse_of OR x.inverse_of = r.id)
-                      UNION SELECT id FROM r WHERE is_symmetric),
-              b AS (SELECT phrase, direction = 'forward' AS fwd,
-                           relation_type_id IN (SELECT id FROM r) AS on_r,
-                           relation_type_id IN (SELECT id FROM inv) AS on_inv
-                      FROM phrase_bindings
-                     WHERE kb_id = $1 AND status = 'bound')
-         SELECT (SELECT id FROM r),
-                ARRAY(SELECT id FROM inv),
-                ARRAY(SELECT DISTINCT phrase FROM b
-                       WHERE (on_r AND fwd) OR (on_inv AND NOT fwd)),
-                ARRAY(SELECT DISTINCT phrase FROM b
-                       WHERE (on_r AND NOT fwd) OR (on_inv AND fwd))",
+    let head: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT id, inverse_of, is_symmetric FROM relation_types WHERE kb_id = ? AND `key` = ?",
     )
     .bind(kb_id)
     .bind(predicate)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
+
+    // 逆关系两头：本库里 x.id = r.inverse_of 的那一行，和本库里 x.inverse_of = r.id 的那些行
+    let mut against: Vec<Uuid> = Vec::new();
+    if let Some((id, inverse_of, is_symmetric)) = head {
+        if let Some(inverse_of) = inverse_of {
+            if let Some((x,)) = sqlx::query_as::<_, (Uuid,)>(
+                "SELECT id FROM relation_types WHERE kb_id = ? AND id = ?",
+            )
+            .bind(kb_id)
+            .bind(inverse_of)
+            .fetch_optional(pool)
+            .await?
+            {
+                against.push(x);
+            }
+        }
+        let mut by_inverse: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM relation_types WHERE kb_id = ? AND inverse_of = ?",
+        )
+        .bind(kb_id)
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        against.append(&mut by_inverse);
+        if is_symmetric {
+            against.push(id);
+        }
+        against.sort();
+        against.dedup();
+    }
+
+    let bindings: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT phrase, direction, relation_type_id FROM phrase_bindings
+          WHERE kb_id = ? AND status = 'bound'",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?;
+    let mut phrases_along: Vec<String> = Vec::new();
+    let mut phrases_against: Vec<String> = Vec::new();
+    for (phrase, direction, relation_type_id) in bindings {
+        let Some(relation_type_id) = relation_type_id else {
+            continue;
+        };
+        let on_r = head.is_some_and(|(id, ..)| id == relation_type_id);
+        let on_inv = against.contains(&relation_type_id);
+        let fwd = direction == "forward";
+        if (on_r && fwd) || (on_inv && !fwd) {
+            phrases_along.push(phrase.clone());
+        }
+        if (on_r && !fwd) || (on_inv && fwd) {
+            phrases_against.push(phrase);
+        }
+    }
+    phrases_along.sort();
+    phrases_along.dedup();
+    phrases_against.sort();
+    phrases_against.dedup();
+
+    let relation_type_id = head.map(|(id, ..)| id);
     phrases_along.push(crate::phrase_bindings::normalize(predicate));
     Ok(LinkPredicate {
         relation_type_id,
@@ -135,20 +183,22 @@ impl Lacking<'_> {
 }
 
 /// 一端一个 NOT EXISTS，各自走 (kb_id, subject_id) / (kb_id, object_id) 的活行索引
+///
+/// 两个 id 列表各出现两次（`facts` 一次、`derived_facts` 一次），所以一段 3 个 `?`，
+/// 两端合起来 6 个，绑 6 个 JSON 数组。
 fn lacking_sql() -> String {
     let phrase = crate::phrase_bindings::phrase_sql("f.phrase");
     ["subject", "object"]
         .iter()
-        .zip([("$3", "$4"), ("$5", "$6")])
-        .map(|(end, (ids, phrases))| {
+        .map(|end| {
             format!(
                 " AND NOT EXISTS (SELECT 1 FROM facts f
                     WHERE f.kb_id = e.kb_id AND f.{end}_id = e.id AND f.invalidated_at IS NULL
-                      AND (f.predicate_id = ANY({ids})
-                           OR (f.layer = 'open' AND {phrase} = ANY({phrases}))))
+                      AND (f.predicate_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
+                           OR (f.layer = 'open' AND {phrase} IN (SELECT _j2.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(255) PATH '$')) _j2))))
                   AND NOT EXISTS (SELECT 1 FROM derived_facts d
                     WHERE d.kb_id = e.kb_id AND d.{end}_id = e.id AND d.invalidated_at IS NULL
-                      AND d.predicate_id = ANY({ids}))"
+                      AND d.predicate_id IN (SELECT UUID_TO_BIN(_j3.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j3))"
             )
         })
         .collect()
@@ -157,21 +207,22 @@ fn lacking_sql() -> String {
 /// 某个类下的实体实例（按名称序，分页）。返回 (rows, total)。
 /// 给了 `lacking` 就只留缺那条关系的成员，页与总数按同一个条件数。
 pub async fn entity_instances(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     type_id: Uuid,
     lacking: Option<Lacking<'_>>,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<EntityInstance>, i64)> {
-    // 没给 lacking 时 $3..$6 是空数组，条件里不引用它们
+    let has_lacking = lacking.is_some();
     let [(subject_ids, subject_phrases), (object_ids, object_phrases)] =
         lacking.map(|l| l.arms()).unwrap_or_default();
+    // 没给 lacking 时这段是空的，SQL 里就没有那 6 个 `?`，所以绑定得分两条路走
+    let lacking_part = if has_lacking { lacking_sql() } else { String::new() };
     let condition = format!(
-        "e.kb_id = $1 AND e.type_id = $2 AND e.merged_into IS NULL{}",
-        lacking.map(|_| lacking_sql()).unwrap_or_default()
+        "e.kb_id = ? AND e.type_id = ? AND e.merged_into IS NULL{lacking_part}"
     );
-    let rows: Vec<EntityInstance> = sqlx::query_as(&format!(
+    let select = format!(
         "SELECT e.id, e.canonical_name AS name,
                 (SELECT count(*) FROM facts f
                   WHERE f.kb_id = e.kb_id
@@ -180,29 +231,51 @@ pub async fn entity_instances(
          FROM entities e
          WHERE {condition}
          ORDER BY lower(e.canonical_name), e.id
-         LIMIT $7 OFFSET $8"
-    ))
-    .bind(kb_id)
-    .bind(type_id)
-    .bind(&subject_ids)
-    .bind(&subject_phrases)
-    .bind(&object_ids)
-    .bind(&object_phrases)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
-    let (total,): (i64,) = sqlx::query_as(&format!(
-        "SELECT count(*) FROM entities e WHERE {condition}"
-    ))
-    .bind(kb_id)
-    .bind(type_id)
-    .bind(&subject_ids)
-    .bind(&subject_phrases)
-    .bind(&object_ids)
-    .bind(&object_phrases)
-    .fetch_one(pool)
-    .await?;
+         LIMIT ? OFFSET ?"
+    );
+    let rows: Vec<EntityInstance> = if has_lacking {
+        sqlx::query_as(&select)
+            .bind(kb_id)
+            .bind(type_id)
+            .bind(crate::json_array(&subject_ids))
+            .bind(crate::json_array(&subject_phrases))
+            .bind(crate::json_array(&subject_ids))
+            .bind(crate::json_array(&object_ids))
+            .bind(crate::json_array(&object_phrases))
+            .bind(crate::json_array(&object_ids))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+    } else {
+        sqlx::query_as(&select)
+            .bind(kb_id)
+            .bind(type_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+    };
+    let count_sql = format!("SELECT count(*) FROM entities e WHERE {condition}");
+    let (total,): (i64,) = if has_lacking {
+        sqlx::query_as(&count_sql)
+            .bind(kb_id)
+            .bind(type_id)
+            .bind(crate::json_array(&subject_ids))
+            .bind(crate::json_array(&subject_phrases))
+            .bind(crate::json_array(&subject_ids))
+            .bind(crate::json_array(&object_ids))
+            .bind(crate::json_array(&object_phrases))
+            .bind(crate::json_array(&object_ids))
+            .fetch_one(pool)
+            .await?
+    } else {
+        sqlx::query_as(&count_sql)
+            .bind(kb_id)
+            .bind(type_id)
+            .fetch_one(pool)
+            .await?
+    };
     Ok((rows, total))
 }
 
@@ -215,30 +288,33 @@ fn validate_shape(shape: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn relation_type_views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<RelationTypeView>> {
+pub async fn relation_type_views(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<RelationTypeView>> {
     Ok(sqlx::query_as(
         "SELECT r.id, r.key, r.label, r.temporal, r.functional, r.inverse_functional,
                 r.is_transitive, r.is_symmetric, r.is_asymmetric, r.is_irreflexive,
                 r.inverse_of, r.sub_property_of,
                 r.builtin, r.description,
                 r.kind, r.datatype, r.unit,
-                ARRAY(SELECT d.entity_type_id FROM relation_type_domains d
-                      WHERE d.relation_type_id = r.id) AS domains,
-                ARRAY(SELECT g.entity_type_id FROM relation_type_ranges g
-                      WHERE g.relation_type_id = r.id) AS ranges,
-                ARRAY(SELECT q.qualifier_type_id FROM relation_type_qualifiers q
-                      WHERE q.relation_type_id = r.id) AS qualifiers,
-                COALESCE(u.usage, 0) AS usage
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(d.entity_type_id))
+                            FROM relation_type_domains d
+                           WHERE d.relation_type_id = r.id), JSON_ARRAY()) AS domains,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(g.entity_type_id))
+                            FROM relation_type_ranges g
+                           WHERE g.relation_type_id = r.id), JSON_ARRAY()) AS ranges,
+                COALESCE((SELECT JSON_ARRAYAGG(BIN_TO_UUID(q.qualifier_type_id))
+                            FROM relation_type_qualifiers q
+                           WHERE q.relation_type_id = r.id), JSON_ARRAY()) AS qualifiers,
+                COALESCE(u.`usage`, 0) AS `usage`
          FROM relation_types r
          LEFT JOIN (
-             SELECT predicate_id, count(*)::bigint AS usage
+             SELECT predicate_id, CAST(count(*) AS SIGNED) AS `usage`
              FROM facts
-             WHERE kb_id = $1 AND invalidated_at IS NULL AND predicate_id IS NOT NULL
+             WHERE kb_id = ? AND invalidated_at IS NULL AND predicate_id IS NOT NULL
              GROUP BY predicate_id
          ) u ON u.predicate_id = r.id
-         WHERE r.kb_id = $1 ORDER BY lower(r.label)",
+         WHERE r.kb_id = ? ORDER BY lower(r.label)",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_all(pool)
     .await?)
 }
@@ -300,7 +376,7 @@ fn validate_key(key: &str) -> AppResult<()> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_entity_type<'a>(
-    pool: impl sqlx::Acquire<'a, Database = sqlx::Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = sqlx::MySql>,
     kb_id: Uuid,
     key: &str,
     label: &str,
@@ -314,8 +390,8 @@ pub async fn create_entity_type<'a>(
     let mut tx = pool.begin().await?;
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label, color, shape, description)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape, description)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -343,7 +419,7 @@ pub async fn create_entity_type<'a>(
 /// **`color: None` = 保持原色**，不是重置。从前这里是 `&str`，调用方不给就
 /// 写死一个默认灰蓝，于是任何一次不带颜色的改名都会抹掉用户挑过的颜色。
 pub async fn update_entity_type(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
     label: &str,
@@ -357,7 +433,7 @@ pub async fn update_entity_type(
     // 父链是签名判据（0062）：违规按祖先链算。只比父集——label、颜色那些
     // 不改判据的字段照常写，不必跑检测
     let old_parents: Vec<Uuid> =
-        sqlx::query_scalar("SELECT parent_id FROM entity_type_parents WHERE child_id = $1")
+        sqlx::query_scalar("SELECT parent_id FROM entity_type_parents WHERE child_id = ?")
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
@@ -369,16 +445,11 @@ pub async fn update_entity_type(
         None
     };
     let res = sqlx::query(
-        "UPDATE entity_types SET label = $3, color = COALESCE($4, color), shape = $5,
-                description = $6, updated_at = now()
-         WHERE id = $2 AND kb_id = $1",
+        "UPDATE entity_types SET label = ?, color = COALESCE(?, color), shape = ?,
+                description = ?, updated_at = now(6)
+         WHERE id = ? AND kb_id = ?",
     )
-    .bind(kb_id)
-    .bind(id)
-    .bind(label)
-    .bind(color)
-    .bind(shape)
-    .bind(description)
+    .bind(label).bind(color).bind(shape).bind(description).bind(id).bind(kb_id)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
@@ -398,7 +469,7 @@ pub async fn update_entity_type(
 /// 完全可能，而 `type_matches_domain` 沿父链上溯，成环就是死循环。
 /// SQL 拦不住这个——外键只挡自环，更长的要应用来查。
 async fn set_parents(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
     child: Uuid,
     parents: &[Uuid],
@@ -413,14 +484,14 @@ async fn set_parents(
         // 候选父类的全部祖先里出现 child，就说明这条边会成环
         let (cycles,): (i64,) = sqlx::query_as(
             "WITH RECURSIVE up(id) AS (
-                 SELECT unnest($2::uuid[])
+                 SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j
                  UNION
                  SELECT p.parent_id FROM entity_type_parents p JOIN up ON p.child_id = up.id
              )
-             SELECT count(*) FROM up WHERE id = $1",
+             SELECT count(*) FROM up WHERE id = ?",
         )
+        .bind(crate::json_array(parents))
         .bind(child)
-        .bind(parents)
         .fetch_one(&mut *conn)
         .await?;
         if cycles > 0 {
@@ -430,14 +501,14 @@ async fn set_parents(
             ));
         }
     }
-    sqlx::query("DELETE FROM entity_type_parents WHERE child_id = $1")
+    sqlx::query("DELETE FROM entity_type_parents WHERE child_id = ?")
         .bind(child)
         .execute(&mut *conn)
         .await?;
     for (i, p) in parents.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO entity_type_parents (child_id, parent_id, is_primary)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO entity_type_parents (child_id, parent_id, is_primary)
+             VALUES (?, ?, ?) ",
         )
         .bind(child)
         .bind(p)
@@ -450,9 +521,9 @@ async fn set_parents(
     Ok(())
 }
 
-pub async fn delete_entity_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
+pub async fn delete_entity_type(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    let (usage,): (i64,) = sqlx::query_as("SELECT count(*) FROM entities WHERE type_id = $1")
+    let (usage,): (i64,) = sqlx::query_as("SELECT count(*) FROM entities WHERE type_id = ?")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -465,11 +536,11 @@ pub async fn delete_entity_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResu
     // domain / range 上——删掉它就改了「哪些违规成立」（0062）。
     // 动笔前把旧判据下的检出键集记下来，提交前对账
     let affects_criteria: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM entity_type_parents WHERE parent_id = $1)
-            OR EXISTS(SELECT 1 FROM relation_type_domains WHERE entity_type_id = $1)
-            OR EXISTS(SELECT 1 FROM relation_type_ranges WHERE entity_type_id = $1)",
+        "SELECT EXISTS(SELECT 1 FROM entity_type_parents WHERE parent_id = ?)
+            OR EXISTS(SELECT 1 FROM relation_type_domains WHERE entity_type_id = ?)
+            OR EXISTS(SELECT 1 FROM relation_type_ranges WHERE entity_type_id = ?)",
     )
-    .bind(id)
+    .bind((id).clone()).bind((id).clone()).bind((id).clone())
     .fetch_one(&mut *tx)
     .await?;
     let was_detected = if affects_criteria {
@@ -485,19 +556,17 @@ pub async fn delete_entity_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResu
     // 它们的判据没换，是事实本身没了，与 `run` 对消失事实的清陈同一条规矩
     sqlx::query(
         "DELETE FROM relation_types r
-         WHERE r.kind = 'attribute' AND r.kb_id = $1
+         WHERE r.kind = 'attribute' AND r.kb_id = ?
            AND EXISTS (SELECT 1 FROM relation_type_domains d
-                       WHERE d.relation_type_id = r.id AND d.entity_type_id = $2)
+                       WHERE d.relation_type_id = r.id AND d.entity_type_id = ?)
            AND NOT EXISTS (SELECT 1 FROM relation_type_domains d
-                           WHERE d.relation_type_id = r.id AND d.entity_type_id <> $2)",
+                           WHERE d.relation_type_id = r.id AND d.entity_type_id <> ?)",
     )
-    .bind(kb_id)
-    .bind(id)
+    .bind(kb_id).bind((id).clone()).bind((id).clone())
     .execute(&mut *tx)
     .await?;
-    let res = sqlx::query("DELETE FROM entity_types WHERE id = $2 AND kb_id = $1 AND NOT builtin")
-        .bind(kb_id)
-        .bind(id)
+    let res = sqlx::query("DELETE FROM entity_types WHERE id = ? AND kb_id = ? AND NOT builtin")
+        .bind(id).bind(kb_id)
         .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
@@ -552,7 +621,7 @@ fn validate_attribute_fields(
 /// 子属性不能是自己（DB 有 CHECK，但撞上去是 500，得在这里给出人话）。
 /// 而**逆是自己允许**——那等于对称，R0 会提示改用 `symmetric` 更直白，不算错。
 async fn validate_property_links(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     kb_id: Uuid,
     self_id: Option<Uuid>,
     kind: &str,
@@ -576,7 +645,7 @@ async fn validate_property_links(
     }
     for target in links.into_iter().flatten() {
         let ok: Option<(String,)> =
-            sqlx::query_as("SELECT kind FROM relation_types WHERE id = $1 AND kb_id = $2")
+            sqlx::query_as("SELECT kind FROM relation_types WHERE id = ? AND kb_id = ?")
                 .bind(target)
                 .bind(kb_id)
                 .fetch_optional(&mut *conn)
@@ -604,7 +673,7 @@ async fn validate_property_links(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_relation_type<'a>(
-    pool: impl sqlx::Acquire<'a, Database = sqlx::Postgres>,
+    pool: impl sqlx::Acquire<'a, Database = sqlx::MySql>,
     kb_id: Uuid,
     key: &str,
     label: &str,
@@ -627,14 +696,14 @@ pub async fn create_relation_type<'a>(
     let is_attr = kind == "attribute";
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal,
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal,
                                      functional, inverse_functional, description,
                                      kind, datatype, unit,
                                      is_transitive, is_symmetric,
                                      is_asymmetric, is_irreflexive,
                                      inverse_of, sub_property_of)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -671,7 +740,7 @@ pub async fn create_relation_type<'a>(
 /// 覆盖式写入 domain / range。**先删后插**，所以它既能用于新建也能用于重导入，
 /// 且不会留下上一轮的残余。
 async fn set_domains_ranges(
-    conn: &mut PgConnection,
+    conn: &mut MySqlConnection,
     relation_type_id: Uuid,
     domains: &[Uuid],
     ranges: &[Uuid],
@@ -680,7 +749,7 @@ async fn set_domains_ranges(
         ("relation_type_domains", domains),
         ("relation_type_ranges", ranges),
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE relation_type_id = $1"))
+        sqlx::query(&format!("DELETE FROM {table} WHERE relation_type_id = ?"))
             .bind(relation_type_id)
             .execute(&mut *conn)
             .await?;
@@ -690,11 +759,11 @@ async fn set_domains_ranges(
         // unnest 一次插完，省去逐条往返
         sqlx::query(&format!(
             "INSERT INTO {table} (relation_type_id, entity_type_id)
-             SELECT $1, x FROM unnest($2::uuid[]) AS x
-             ON CONFLICT DO NOTHING"
+             SELECT ?, UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j
+             ON DUPLICATE KEY UPDATE relation_type_id = {table}.relation_type_id"
         ))
         .bind(relation_type_id)
-        .bind(ids)
+        .bind(crate::json_array(ids))
         .execute(&mut *conn)
         .await?;
     }
@@ -707,7 +776,7 @@ async fn set_domains_ranges(
 /// ——边上的属性是字面值，复用的正是属性定义的 datatype / unit / 换算。
 /// 一个关系不能把自己声明成自己的属性（DB 有 CHECK，这里给人话）。
 pub async fn set_relation_qualifiers(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     relation_type_id: Uuid,
     qualifier_type_ids: &[Uuid],
@@ -721,10 +790,9 @@ pub async fn set_relation_qualifiers(
     if !qualifier_type_ids.is_empty() {
         let (ok,): (i64,) = sqlx::query_as(
             "SELECT count(*) FROM relation_types
-             WHERE kb_id = $1 AND kind = 'attribute' AND id = ANY($2)",
+             WHERE kb_id = ? AND kind = 'attribute' AND id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
         )
-        .bind(kb_id)
-        .bind(qualifier_type_ids)
+        .bind(kb_id).bind(crate::json_array(&qualifier_type_ids))
         .fetch_one(pool)
         .await?;
         if ok as usize != qualifier_type_ids.len() {
@@ -734,18 +802,18 @@ pub async fn set_relation_qualifiers(
             ));
         }
     }
-    sqlx::query("DELETE FROM relation_type_qualifiers WHERE relation_type_id = $1")
+    sqlx::query("DELETE FROM relation_type_qualifiers WHERE relation_type_id = ?")
         .bind(relation_type_id)
         .execute(pool)
         .await?;
     if !qualifier_type_ids.is_empty() {
         sqlx::query(
             "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id)
-             SELECT $1, x FROM unnest($2::uuid[]) AS x
-             ON CONFLICT DO NOTHING",
+             SELECT ?, UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j
+             ON DUPLICATE KEY UPDATE relation_type_id = relation_type_qualifiers.relation_type_id",
         )
         .bind(relation_type_id)
-        .bind(qualifier_type_ids)
+        .bind(crate::json_array(qualifier_type_ids))
         .execute(pool)
         .await?;
     }
@@ -758,7 +826,7 @@ pub async fn set_relation_qualifiers(
 /// 补声明，覆盖式写入会把别人刚补的冲掉（实测 `round` 补过又没了）。
 /// 这里只加不删，撞上已有的什么都不做。校验与覆盖式同一套。
 pub async fn add_relation_qualifier(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     relation_type_id: Uuid,
     qualifier_type_id: Uuid,
@@ -771,7 +839,7 @@ pub async fn add_relation_qualifier(
     }
     let (ok,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM relation_types
-         WHERE kb_id = $1 AND kind = 'attribute' AND id = $2",
+         WHERE kb_id = ? AND kind = 'attribute' AND id = ?",
     )
     .bind(kb_id)
     .bind(qualifier_type_id)
@@ -784,8 +852,8 @@ pub async fn add_relation_qualifier(
         ));
     }
     sqlx::query(
-        "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id)
-         VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO relation_type_qualifiers (relation_type_id, qualifier_type_id)
+         VALUES (?, ?) ",
     )
     .bind(relation_type_id)
     .bind(qualifier_type_id)
@@ -796,7 +864,7 @@ pub async fn add_relation_qualifier(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update_relation_type(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     id: Uuid,
     label: &str,
@@ -818,7 +886,7 @@ pub async fn update_relation_type(
     // 名字属性是内建的（0041）：标成 functional 会让每个第二个名字都成一条冲突、
     // 甚至把本名关掉；改名、改时态也一样没有正当用途
     let name_attribute: Option<(bool,)> = sqlx::query_as(
-        "SELECT builtin AND key = 'known_as' FROM relation_types WHERE id = $1 AND kb_id = $2",
+        "SELECT builtin AND `key` = 'known_as' FROM relation_types WHERE id = ? AND kb_id = ?",
     )
     .bind(id)
     .bind(kb_id)
@@ -843,7 +911,7 @@ pub async fn update_relation_type(
     let old: Option<OldCriteria> = sqlx::query_as(
         "SELECT kind, temporal, functional, inverse_functional, is_transitive,
                 is_symmetric, is_asymmetric, is_irreflexive, inverse_of, sub_property_of
-           FROM relation_types WHERE id = $1 AND kb_id = $2",
+           FROM relation_types WHERE id = ? AND kb_id = ?",
     )
     .bind(id)
     .bind(kb_id)
@@ -876,7 +944,7 @@ pub async fn update_relation_type(
             ));
         }
         let old_domains: HashSet<Uuid> = sqlx::query_scalar(
-            "SELECT entity_type_id FROM relation_type_domains WHERE relation_type_id = $1",
+            "SELECT entity_type_id FROM relation_type_domains WHERE relation_type_id = ?",
         )
         .bind(id)
         .fetch_all(&mut *tx)
@@ -884,7 +952,7 @@ pub async fn update_relation_type(
         .into_iter()
         .collect();
         let old_ranges: HashSet<Uuid> = sqlx::query_scalar(
-            "SELECT entity_type_id FROM relation_type_ranges WHERE relation_type_id = $1",
+            "SELECT entity_type_id FROM relation_type_ranges WHERE relation_type_id = ?",
         )
         .bind(id)
         .fetch_all(&mut *tx)
@@ -918,30 +986,16 @@ pub async fn update_relation_type(
     // 一组声明，一半覆盖一半保留才是真正会出事的语义
     let res = sqlx::query(
         "UPDATE relation_types
-            SET label = $3, temporal = $4,
-                functional = $5, inverse_functional = $6, description = $7,
-                datatype = CASE WHEN kind = 'attribute' AND $8 IS NOT NULL THEN $8 ELSE datatype END,
-                unit = CASE WHEN kind = 'attribute' THEN $9 ELSE unit END,
-                is_transitive = $10, is_symmetric = $11,
-                is_asymmetric = $12, is_irreflexive = $13,
-                inverse_of = $14, sub_property_of = $15, updated_at = now()
-         WHERE id = $2 AND kb_id = $1",
+            SET label = ?, temporal = ?,
+                functional = ?, inverse_functional = ?, description = ?,
+                datatype = CASE WHEN kind = 'attribute' AND ? IS NOT NULL THEN ? ELSE datatype END,
+                unit = CASE WHEN kind = 'attribute' THEN ? ELSE unit END,
+                is_transitive = ?, is_symmetric = ?,
+                is_asymmetric = ?, is_irreflexive = ?,
+                inverse_of = ?, sub_property_of = ?, updated_at = now(6)
+         WHERE id = ? AND kb_id = ?",
     )
-    .bind(kb_id)
-    .bind(id)
-    .bind(label)
-    .bind(temporal)
-    .bind(ax.functional)
-    .bind(ax.inverse_functional)
-    .bind(description)
-    .bind(datatype)
-    .bind(unit)
-    .bind(ax.transitive)
-    .bind(ax.symmetric)
-    .bind(ax.asymmetric)
-    .bind(ax.irreflexive)
-    .bind(ax.inverse_of)
-    .bind(ax.sub_property_of)
+    .bind(label).bind(temporal).bind(ax.functional).bind(ax.inverse_functional).bind(description).bind((datatype).clone()).bind((datatype).clone()).bind(unit).bind(ax.transitive).bind(ax.symmetric).bind(ax.asymmetric).bind(ax.irreflexive).bind(ax.inverse_of).bind(ax.sub_property_of).bind(id).bind(kb_id)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
@@ -973,9 +1027,9 @@ struct OldCriteria {
     sub_property_of: Option<Uuid>,
 }
 
-pub async fn delete_relation_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
+pub async fn delete_relation_type(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    let (usage,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE predicate_id = $1")
+    let (usage,): (i64,) = sqlx::query_as("SELECT count(*) FROM facts WHERE predicate_id = ?")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -991,18 +1045,17 @@ pub async fn delete_relation_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppRe
     let was_detected = crate::reasoning::detection_keys(&mut tx, kb_id).await?;
     // 0070 把这两条外键建成 DEFERRABLE 的 SET NULL——级联动作提交时才落地，
     // 而对账检测要看见改完的判据，所以先在事务里显式断链
-    sqlx::query("UPDATE relation_types SET inverse_of = NULL WHERE inverse_of = $1")
+    sqlx::query("UPDATE relation_types SET inverse_of = NULL WHERE inverse_of = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE relation_types SET sub_property_of = NULL WHERE sub_property_of = $1")
+    sqlx::query("UPDATE relation_types SET sub_property_of = NULL WHERE sub_property_of = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     let res =
-        sqlx::query("DELETE FROM relation_types WHERE id = $2 AND kb_id = $1 AND NOT builtin")
-            .bind(kb_id)
-            .bind(id)
+        sqlx::query("DELETE FROM relation_types WHERE id = ? AND kb_id = ? AND NOT builtin")
+            .bind(id).bind(kb_id)
             .execute(&mut *tx)
             .await?;
     if res.rows_affected() == 0 {
@@ -1021,7 +1074,7 @@ pub async fn delete_relation_type(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppRe
 
 /// 建一个带 IRI 的类。IRI 是全局身份，重导入据它匹配（见 0001 P2）。
 pub async fn create_entity_type_with_iri(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     key: &str,
     label: &str,
@@ -1031,19 +1084,10 @@ pub async fn create_entity_type_with_iri(
     validate_key(key)?;
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label, color, shape, description, iri)
-         VALUES ($1, $2, $3, $4, $7, $8, $5, $6)",
+        "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape, description, iri)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(id)
-    .bind(kb_id)
-    .bind(key)
-    .bind(label)
-    .bind(description)
-    .bind(iri)
-    // 按 key 取色而不是所有类一个灰蓝——导入一个大本体进来才有得看
-    .bind(crate::palette::color_for_key(key))
-    // 形状说明来历：这条路带 IRI，就是词表声明的
-    .bind(crate::palette::shape_for(iri))
+    .bind(id).bind(kb_id).bind(key).bind(label).bind(crate::palette::color_for_key(key)).bind(crate::palette::shape_for(iri)).bind(description).bind(iri)
     .execute(pool)
     .await
     .map_err(|e| match &e {
@@ -1059,27 +1103,40 @@ pub async fn create_entity_type_with_iri(
 /// 和提示词引用，改它等于把已有数据的引用打断；上游改 label 是常态，
 /// 而 IRI 才是身份。
 pub async fn update_type_from_import(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     iri: &str,
     label: &str,
     description: &str,
 ) -> AppResult<Option<Uuid>> {
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
         "UPDATE entity_types
-         SET label = $3,
+         SET label = ?,
              -- 空描述不覆盖已有的：上游可能没写 rdfs:comment，而本地可能
              -- 已经被人按自己的语料调过，那份调整比空值有价值
-             description = CASE WHEN $4 = '' THEN description ELSE $4 END,
-             updated_at = now()
-         WHERE kb_id = $1 AND iri = $2 RETURNING id",
+             description = CASE WHEN ? = '' THEN description ELSE ? END,
+             updated_at = now(6)
+         WHERE kb_id = ? AND iri = ?",
     )
-    .bind(kb_id)
-    .bind(iri)
     .bind(label)
     .bind(description)
-    .fetch_optional(pool)
+    .bind(description)
+    .bind(kb_id)
+    .bind(iri)
+    .execute(&mut *tx)
     .await?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = ? AND iri = ?")
+            .bind(kb_id)
+            .bind(iri)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
     Ok(row.map(|(id,)| id))
 }
 
@@ -1093,7 +1150,7 @@ pub async fn update_type_from_import(
 /// 关系单独列出来让人过目，所以这里不再自作主张改成 false。
 #[allow(clippy::too_many_arguments)]
 pub async fn create_relation_with_iri(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     key: &str,
     label: &str,
@@ -1106,13 +1163,13 @@ pub async fn create_relation_with_iri(
 ) -> AppResult<Option<Uuid>> {
     validate_key(key)?;
     let id = Uuid::now_v7();
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO relation_types
-             (id, kb_id, key, label, temporal, functional, inverse_functional,
+    // OB 没有 RETURNING 也没有 ON CONFLICT：INSERT IGNORE 顶替 DO NOTHING，
+    // 看 rows_affected 就知道有没有真的插进去。id 是客户端生成的，不用回查
+    let res = sqlx::query(
+        "INSERT IGNORE INTO relation_types
+             (id, kb_id, `key`, label, temporal, functional, inverse_functional,
               description, kind, iri)
-         VALUES ($1, $2, $3, $4, 'state', $5, $6, $7, 'relation', $8)
-         ON CONFLICT (kb_id, key) DO NOTHING
-         RETURNING id",
+         VALUES (?, ?, ?, ?, 'state', ?, ?, ?, 'relation', ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -1122,13 +1179,13 @@ pub async fn create_relation_with_iri(
     .bind(inverse_functional)
     .bind(description)
     .bind(iri)
-    .fetch_optional(pool)
+    .execute(pool)
     .await?;
-    let Some((new_id,)) = row else {
+    if res.rows_affected() == 0 {
         return Ok(None);
-    };
-    set_domains_ranges(&mut *pool.acquire().await?, new_id, domains, ranges).await?;
-    Ok(Some(new_id))
+    }
+    set_domains_ranges(&mut *pool.acquire().await?, id, domains, ranges).await?;
+    Ok(Some(id))
 }
 
 /// 重导入时更新一个已按 IRI 认下的关系。
@@ -1141,7 +1198,7 @@ pub async fn create_relation_with_iri(
 /// state 与非 state 决定短语怎么绑，旧值下做的决定要能被重审。
 #[allow(clippy::too_many_arguments)]
 pub async fn update_relation_from_import(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     iri: &str,
     label: &str,
@@ -1153,25 +1210,38 @@ pub async fn update_relation_from_import(
     if let Some(t) = temporal {
         validate_temporal(t)?;
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
         "UPDATE relation_types
-            SET label = $3,
-                description = CASE WHEN $4 = '' THEN description ELSE $4 END,
-                temporal = COALESCE($5::text, temporal),
-                updated_at = CASE WHEN $5::text <> temporal THEN now() ELSE updated_at END
-          WHERE kb_id = $1 AND iri = $2
-          RETURNING id",
+            SET label = ?,
+                description = CASE WHEN ? = '' THEN description ELSE ? END,
+                updated_at = CASE WHEN ? <> temporal THEN now(6) ELSE updated_at END,
+                temporal = COALESCE(?, temporal)
+          WHERE kb_id = ? AND iri = ?",
     )
-    .bind(kb_id)
-    .bind(iri)
     .bind(label)
     .bind(description)
+    .bind(description)
     .bind(temporal)
-    .fetch_optional(pool)
+    .bind(temporal)
+    .bind(kb_id)
+    .bind(iri)
+    .execute(&mut *tx)
     .await?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let row: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = ? AND iri = ?")
+            .bind(kb_id)
+            .bind(iri)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some((id,)) = row else {
         return Ok(false);
     };
+    tx.commit().await?;
     set_domains_ranges(&mut *pool.acquire().await?, id, domains, ranges).await?;
     Ok(true)
 }
@@ -1179,7 +1249,7 @@ pub async fn update_relation_from_import(
 /// 记一次导入。原文已按内容寻址存进 blob，这里只记账。
 #[allow(clippy::too_many_arguments)]
 pub async fn record_import(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     sha256: &str,
     filename: &str,
@@ -1192,7 +1262,7 @@ pub async fn record_import(
     sqlx::query(
         "INSERT INTO ontology_imports
             (id, kb_id, sha256, filename, format, byte_size, summary, imported_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -1208,13 +1278,13 @@ pub async fn record_import(
 }
 
 /// 一个库的导入历史（带导入人显示名；删号后为 NULL）。
-pub async fn list_imports(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<OntologyImportView>> {
+pub async fn list_imports(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<OntologyImportView>> {
     Ok(sqlx::query_as(
         "SELECT i.id, i.filename, i.format, i.byte_size, i.summary, i.imported_at,
                 u.display_name AS imported_by_name
          FROM ontology_imports i
          LEFT JOIN users u ON u.id = i.imported_by
-         WHERE i.kb_id = $1 ORDER BY i.imported_at DESC LIMIT 50",
+         WHERE i.kb_id = ? ORDER BY i.imported_at DESC LIMIT 50",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -1269,7 +1339,7 @@ fn embed_text(label: &str, description: &str) -> String {
 /// `only` 限定只补一半。类型消解只用类，让它等 1633 个关系嵌完是白等六分钟；
 /// 而后台那个补齐任务不限，两边补的是同一批行，谁先跑到都算数。
 pub async fn types_needing_embedding(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     model: &str,
     only: Option<TypeKind>,
@@ -1289,7 +1359,7 @@ pub async fn types_needing_embedding(
                 embedding IS NOT NULL AS embedded, embedded_model, embedded_text,
                 label_embedding IS NOT NULL AS label_embedded, label_embedded_model, label_embedded_text
            FROM entity_types
-          WHERE kb_id = $1",
+          WHERE kb_id = ?",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -1340,7 +1410,7 @@ pub async fn types_needing_embedding(
 }
 
 async fn relations_needing_embedding(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     model: &str,
 ) -> AppResult<Vec<TypeToEmbed>> {
@@ -1352,10 +1422,10 @@ async fn relations_needing_embedding(
     let rows: Vec<StoredEmbedding> = sqlx::query_as(
         "SELECT id, label, coalesce(description, '') AS description,
                 embedding IS NOT NULL AS embedded, embedded_model, embedded_text,
-                false AS label_embedded, NULL::text AS label_embedded_model,
-                NULL::text AS label_embedded_text
+                false AS label_embedded, CAST(NULL AS CHAR) AS label_embedded_model,
+                CAST(NULL AS CHAR) AS label_embedded_text
            FROM relation_types
-          WHERE kb_id = $1 AND NOT (builtin AND key = 'known_as')",
+          WHERE kb_id = ? AND NOT (builtin AND `key` = 'known_as')",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -1410,7 +1480,7 @@ fn is_stale(
 /// 回写向量，连同"嵌的是哪段字、用的哪个模型"。三者必须同一次写入——
 /// 只写向量而不写来源，下一轮就会认为它还是陈的，从此每轮重嵌。
 pub async fn set_type_embeddings(
-    pool: &PgPool,
+    pool: &MySqlPool,
     model: &str,
     items: &[(TypeToEmbed, Vec<f32>)],
 ) -> AppResult<()> {
@@ -1430,13 +1500,13 @@ pub async fn set_type_embeddings(
             ),
         };
         sqlx::query(&format!(
-            "UPDATE {table} SET {vec_col} = $2, {text_col} = $3, {model_col} = $4
-             WHERE id = $1"
+            "UPDATE {table} SET {vec_col} = ?, {text_col} = ?, {model_col} = ?
+             WHERE id = ?"
         ))
-        .bind(item.id)
         .bind(Vector::from(emb.clone()))
         .bind(&item.text)
         .bind(model)
+        .bind(item.id)
         .execute(&mut *tx)
         .await?;
     }
@@ -1460,7 +1530,7 @@ pub async fn set_type_embeddings(
 ///
 /// **只是不当候选，不删行**：domain / range 仍然指着它们，删了会断引用。
 pub async fn nearest_entity_types(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     embedding: &[f32],
     limit: i64,
@@ -1474,15 +1544,16 @@ pub async fn nearest_entity_types(
         "embedding"
     };
     let rows: Vec<(Uuid, String, String, String, f64)> = sqlx::query_as(&format!(
-        "SELECT id, key, label, coalesce(description, ''), ({col} <=> $2)::float8
+        "SELECT id, `key`, label, coalesce(description, ''), CAST((cosine_distance({col}, ?)) AS DOUBLE)
          FROM entity_types t
-         WHERE t.kb_id = $1 AND t.{col} IS NOT NULL
-           AND (coalesce(btrim(t.description), '') <> ''
+         WHERE t.kb_id = ? AND t.{col} IS NOT NULL
+           AND (coalesce(TRIM(t.description), '') <> ''
                 OR EXISTS (SELECT 1 FROM entity_type_parents p
                            WHERE p.child_id = t.id OR p.parent_id = t.id))
-         ORDER BY {col} <=> $2
-         LIMIT $3"
+         ORDER BY cosine_distance({col}, ?)
+         LIMIT ?"
     ))
+    .bind(Vector::from(embedding.to_vec()))
     .bind(kb_id)
     .bind(Vector::from(embedding.to_vec()))
     .bind(limit)
@@ -1506,24 +1577,21 @@ pub async fn nearest_entity_types(
 /// `only_kind` 分道：字面值宾语的事实要找的是属性，实体宾语的要找的是关系。
 /// 不分道就会把 `founding_date` 这种属性推给一条关系事实，反过来也一样。
 pub async fn nearest_relation_types(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     embedding: &[f32],
     limit: i64,
     only_kind: Option<&str>,
 ) -> AppResult<Vec<TypeCandidate>> {
     let rows: Vec<(Uuid, String, String, String, String, f64)> = sqlx::query_as(
-        "SELECT id, key, label, coalesce(description, ''), kind, (embedding <=> $2)::float8
+        "SELECT id, `key`, label, coalesce(description, ''), kind, CAST((cosine_distance(embedding, ?)) AS DOUBLE)
          FROM relation_types
-         WHERE kb_id = $1 AND embedding IS NOT NULL
-           AND ($4::text IS NULL OR kind = $4)
-         ORDER BY embedding <=> $2
-         LIMIT $3",
+         WHERE kb_id = ? AND embedding IS NOT NULL
+           AND (CAST(? AS CHAR) IS NULL OR kind = ?)
+         ORDER BY cosine_distance(embedding, ?)
+         LIMIT ?",
     )
-    .bind(kb_id)
-    .bind(Vector::from(embedding.to_vec()))
-    .bind(limit)
-    .bind(only_kind)
+    .bind((Vector::from(embedding.to_vec())).clone()).bind(kb_id).bind((only_kind).clone()).bind((only_kind).clone()).bind((Vector::from(embedding.to_vec())).clone()).bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -1559,26 +1627,37 @@ pub async fn nearest_relation_types(
 /// 只在 `iri IS NULL` 时写，所以重复导入是幂等的，也绝不会抢走另一个
 /// 词汇表已经认领的类。
 pub async fn adopt_iri_onto_key(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     key: &str,
     iri: &str,
 ) -> AppResult<Option<Uuid>> {
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE entity_types SET iri = $3, shape = 'square', updated_at = now()
-         WHERE kb_id = $1 AND key = $2 AND iri IS NULL
-         RETURNING id",
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE entity_types SET iri = ?, shape = 'square', updated_at = now(6)
+         WHERE kb_id = ? AND `key` = ? AND iri IS NULL",
     )
+    .bind(iri)
     .bind(kb_id)
     .bind(key)
-    .bind(iri)
-    .fetch_optional(pool)
+    .execute(&mut *tx)
     .await?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM entity_types WHERE kb_id = ? AND `key` = ?")
+            .bind(kb_id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
     Ok(row.map(|(id,)| id))
 }
 
 pub async fn nearest_relation_type_ids(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     embedding: &[f32],
     limit: i64,
@@ -1586,15 +1665,12 @@ pub async fn nearest_relation_type_ids(
 ) -> AppResult<Vec<Uuid>> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM relation_types
-         WHERE kb_id = $1 AND embedding IS NOT NULL
-           AND ($4::text IS NULL OR kind = $4)
-         ORDER BY embedding <=> $2
-         LIMIT $3",
+         WHERE kb_id = ? AND embedding IS NOT NULL
+           AND (CAST(? AS CHAR) IS NULL OR kind = ?)
+         ORDER BY cosine_distance(embedding, ?)
+         LIMIT ?",
     )
-    .bind(kb_id)
-    .bind(Vector::from(embedding.to_vec()))
-    .bind(limit)
-    .bind(only_kind)
+    .bind(kb_id).bind((only_kind).clone()).bind((only_kind).clone()).bind(Vector::from(embedding.to_vec())).bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -1607,17 +1683,16 @@ pub async fn nearest_relation_type_ids(
 /// 属性还没向量。一个从没跑过 `embed_ontology` 的库每轮都把一万七千条签名送去嵌入，
 /// 一条也用不上（#1097）。先问这一句，用不上就不嵌
 pub async fn has_relation_type_vectors(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     only_kind: Option<&str>,
 ) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM relation_types
-                        WHERE kb_id = $1 AND embedding IS NOT NULL
-                          AND ($2::text IS NULL OR kind = $2))",
+                        WHERE kb_id = ? AND embedding IS NOT NULL
+                          AND (CAST(? AS CHAR) IS NULL OR kind = ?))",
     )
-    .bind(kb_id)
-    .bind(only_kind)
+    .bind(kb_id).bind((only_kind).clone()).bind((only_kind).clone())
     .fetch_one(pool)
     .await?)
 }
@@ -1633,7 +1708,7 @@ pub async fn has_relation_type_vectors(
 /// 这里只是把计划落地，撞上说明计划与库不同步，跳过并让调用方从返回的 map 里
 /// 发现少了谁。
 pub async fn create_entity_types_bulk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     rows: &[(String, String, String, String)],
 ) -> AppResult<std::collections::HashMap<String, Uuid>> {
@@ -1654,23 +1729,33 @@ pub async fn create_entity_types_bulk(
         .map(|k| crate::palette::color_for_key(k))
         .collect();
     let shapes: Vec<&str> = iris.iter().map(|i| crate::palette::shape_for(i)).collect();
-    let out: Vec<(Uuid, String)> = sqlx::query_as(
-        "INSERT INTO entity_types (id, kb_id, key, label, color, shape, description, iri)
-         SELECT gen_random_uuid(), $1, k, l, c, s, d, i
-         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
-              AS t(k, l, d, i, c, s)
-         ON CONFLICT (kb_id, key) DO NOTHING
-         RETURNING id, key",
-    )
-    .bind(kb_id)
-    .bind(&keys)
-    .bind(&labels)
-    .bind(&descs)
-    .bind(&iris)
-    .bind(&colours)
-    .bind(&shapes)
-    .fetch_all(pool)
-    .await?;
+    // OB 没有 UNNEST、没有数组参数、也没有 RETURNING。单事务里逐行 INSERT IGNORE：
+    // 提交只有一次（fsync 仍是省下来的那笔），撞 key 的行 rows_affected = 0 就不进 map，
+    // 与 `ON CONFLICT DO NOTHING RETURNING` 一字不差
+    let mut tx = pool.begin().await?;
+    let mut out: Vec<(Uuid, String)> = Vec::new();
+    for i in 0..keys.len() {
+        let id = Uuid::now_v7();
+        let res = sqlx::query(
+            "INSERT IGNORE INTO entity_types
+                 (id, kb_id, `key`, label, color, shape, description, iri)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(kb_id)
+        .bind(keys[i])
+        .bind(labels[i])
+        .bind(colours[i])
+        .bind(shapes[i])
+        .bind(descs[i])
+        .bind(iris[i])
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            out.push((id, keys[i].to_string()));
+        }
+    }
+    tx.commit().await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())
 }
 
@@ -1708,7 +1793,7 @@ pub struct BulkRelation {
 /// `temporal` 照每一行写：没有 `utopia:temporal` 注解的本体一律 `state`
 ///（与单条版的默认一致），写了的按它说的。
 pub async fn create_relation_types_bulk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     rows: &[BulkRelation],
 ) -> AppResult<std::collections::HashMap<String, Uuid>> {
@@ -1735,36 +1820,41 @@ pub async fn create_relation_types_bulk(
     let asyms: Vec<bool> = rows.iter().map(|r| r.asymmetric).collect();
     let irrefs: Vec<bool> = rows.iter().map(|r| r.irreflexive).collect();
     let temporals: Vec<&str> = rows.iter().map(|r| r.temporal.as_str()).collect();
-    let out: Vec<(Uuid, String)> = sqlx::query_as(
-        "INSERT INTO relation_types
-             (id, kb_id, key, label, temporal, functional, inverse_functional,
-              description, kind, datatype, iri,
-              is_transitive, is_symmetric, is_asymmetric, is_irreflexive)
-         SELECT gen_random_uuid(), $1, k, l, tm, fu, iv, d, kind, dt, i,
-                tr, sy, asym, irr
-         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-                     $8::bool[], $9::bool[], $10::bool[], $11::bool[], $12::bool[], $13::bool[],
-                     $14::text[])
-              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm)
-         ON CONFLICT (kb_id, key) DO NOTHING
-         RETURNING id, key",
-    )
-    .bind(kb_id)
-    .bind(&keys)
-    .bind(&labels)
-    .bind(&descs)
-    .bind(&iris)
-    .bind(&kinds)
-    .bind(&dts)
-    .bind(&funcs)
-    .bind(&invs)
-    .bind(&trans)
-    .bind(&syms)
-    .bind(&asyms)
-    .bind(&irrefs)
-    .bind(&temporals)
-    .fetch_all(pool)
-    .await?;
+    // OB 没有 UNNEST、没有数组参数、也没有 RETURNING。单事务里逐行 INSERT IGNORE：
+    // 提交只有一次，撞 key 的行 rows_affected = 0 就不进 map
+    let mut tx = pool.begin().await?;
+    let mut out: Vec<(Uuid, String)> = Vec::new();
+    for i in 0..keys.len() {
+        let id = Uuid::now_v7();
+        let res = sqlx::query(
+            "INSERT IGNORE INTO relation_types
+                 (id, kb_id, `key`, label, temporal, functional, inverse_functional,
+                  description, kind, datatype, iri,
+                  is_transitive, is_symmetric, is_asymmetric, is_irreflexive)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(kb_id)
+        .bind(keys[i])
+        .bind(labels[i])
+        .bind(temporals[i])
+        .bind(funcs[i])
+        .bind(invs[i])
+        .bind(descs[i])
+        .bind(kinds[i])
+        .bind(dts[i])
+        .bind(iris[i])
+        .bind(trans[i])
+        .bind(syms[i])
+        .bind(asyms[i])
+        .bind(irrefs[i])
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            out.push((id, keys[i].to_string()));
+        }
+    }
+    tx.commit().await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())
 }
 
@@ -1777,29 +1867,27 @@ pub async fn create_relation_types_bulk(
 /// **不 DELETE**：调用方是刚建出来的新关系，关联表上不可能有旧行。
 /// 更新既有关系仍然走单条版。
 pub async fn link_domains_ranges_bulk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     domains: &[(Uuid, Uuid)],
     ranges: &[(Uuid, Uuid)],
 ) -> AppResult<()> {
+    // OB 没有 UNNEST 也没有数组参数：单事务里逐行 INSERT IGNORE，提交仍然只有一次
+    let mut tx = pool.begin().await?;
     for (table, pairs) in [
         ("relation_type_domains", domains),
         ("relation_type_ranges", ranges),
     ] {
-        if pairs.is_empty() {
-            continue;
+        for (rel, ty) in pairs.iter() {
+            sqlx::query(&format!(
+                "INSERT IGNORE INTO {table} (relation_type_id, entity_type_id) VALUES (?, ?)"
+            ))
+            .bind(rel)
+            .bind(ty)
+            .execute(&mut *tx)
+            .await?;
         }
-        let rels: Vec<Uuid> = pairs.iter().map(|p| p.0).collect();
-        let types: Vec<Uuid> = pairs.iter().map(|p| p.1).collect();
-        sqlx::query(&format!(
-            "INSERT INTO {table} (relation_type_id, entity_type_id)
-             SELECT r, t FROM UNNEST($1::uuid[], $2::uuid[]) AS x(r, t)
-             ON CONFLICT DO NOTHING"
-        ))
-        .bind(&rels)
-        .bind(&types)
-        .execute(pool)
-        .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1809,22 +1897,24 @@ pub async fn link_domains_ranges_bulk(
 /// 这里只用于导入新建的类：环是上游词汇表的问题，而 `set_parents` 对环的处置
 /// 本来也只是跳过那一条（`let _ =`），不是中断导入。导入完之后本体页
 /// 仍然能发现并让人处理。
-pub async fn set_parents_bulk(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> AppResult<()> {
+pub async fn set_parents_bulk(pool: &MySqlPool, pairs: &[(Uuid, Uuid)]) -> AppResult<()> {
     if pairs.is_empty() {
         return Ok(());
     }
-    let children: Vec<Uuid> = pairs.iter().map(|p| p.0).collect();
-    let parents: Vec<Uuid> = pairs.iter().map(|p| p.1).collect();
-    sqlx::query(
-        "INSERT INTO entity_type_parents (child_id, parent_id)
-         SELECT c, p FROM UNNEST($1::uuid[], $2::uuid[]) AS x(c, p)
-         WHERE c <> p
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(&children)
-    .bind(&parents)
-    .execute(pool)
-    .await?;
+    // OB 没有 UNNEST 也没有数组参数：单事务里逐行 INSERT IGNORE，提交仍然只有一次。
+    // 自指的那条直接跳过（原来由 `WHERE c <> p` 挡）
+    let mut tx = pool.begin().await?;
+    for (c, p) in pairs.iter() {
+        if c == p {
+            continue;
+        }
+        sqlx::query("INSERT IGNORE INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
+            .bind(c)
+            .bind(p)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1837,26 +1927,28 @@ pub async fn set_parents_bulk(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> AppResul
 /// 把每个实体都报成矛盾。表上也有同样的 CHECK，两道都留着——
 /// 约束是最后一道，过滤在这里是为了不让一整批插入因为一条脏数据整个失败。
 pub async fn set_disjoint_bulk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     pairs: &[(Uuid, Uuid)],
 ) -> AppResult<()> {
     if pairs.is_empty() {
         return Ok(());
     }
-    let a: Vec<Uuid> = pairs.iter().map(|p| p.0).collect();
-    let b: Vec<Uuid> = pairs.iter().map(|p| p.1).collect();
-    sqlx::query(
-        "INSERT INTO entity_type_disjoint (kb_id, a_id, b_id)
-         SELECT $1, x, y FROM UNNEST($2::uuid[], $3::uuid[]) AS t(x, y)
-         WHERE x <> y
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(kb_id)
-    .bind(&a)
-    .bind(&b)
-    .execute(pool)
-    .await?;
+    // OB 没有 UNNEST 也没有数组参数：单事务里逐行 INSERT IGNORE，提交仍然只有一次。
+    // 自指的那条直接跳过（原来由 `WHERE x <> y` 挡）
+    let mut tx = pool.begin().await?;
+    for (x, y) in pairs.iter() {
+        if x == y {
+            continue;
+        }
+        sqlx::query("INSERT IGNORE INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES (?, ?, ?)")
+            .bind(kb_id)
+            .bind(x)
+            .bind(y)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1868,7 +1960,7 @@ pub async fn set_disjoint_bulk(
 ///
 /// 两个方向各写一行，与导入侧一致：查「A 与 B 互斥吗」因此不必关心从哪头问。
 pub async fn set_disjoint_for(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     class: Uuid,
     others: &[Uuid],
@@ -1877,10 +1969,9 @@ pub async fn set_disjoint_for(
     // 先清掉这个类参与的全部互斥边——两个方向都要清，因为它两边都可能出现
     sqlx::query(
         "DELETE FROM entity_type_disjoint
-          WHERE kb_id = $1 AND (a_id = $2 OR b_id = $2)",
+          WHERE kb_id = ? AND (a_id = ? OR b_id = ?)",
     )
-    .bind(kb_id)
-    .bind(class)
+    .bind(kb_id).bind((class).clone()).bind((class).clone())
     .execute(&mut *tx)
     .await?;
     for other in others {
@@ -1888,13 +1979,11 @@ pub async fn set_disjoint_for(
             continue;
         }
         sqlx::query(
-            "INSERT INTO entity_type_disjoint (kb_id, a_id, b_id)
-             VALUES ($1, $2, $3), ($1, $3, $2)
-             ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO entity_type_disjoint (kb_id, a_id, b_id)
+             VALUES (?, ?, ?), (?, ?, ?)
+             ",
         )
-        .bind(kb_id)
-        .bind(class)
-        .bind(other)
+        .bind((kb_id).clone()).bind((class).clone()).bind((other).clone()).bind((kb_id).clone()).bind((other).clone()).bind((class).clone())
         .execute(&mut *tx)
         .await?;
     }
@@ -1915,6 +2004,7 @@ pub struct StoredProposal {
     pub payload: serde_json::Value,
     /// suggest | agent
     pub proposed_by: String,
+    #[sqlx(json)]
     pub serves: Vec<Uuid>,
     pub signatures: serde_json::Value,
 }
@@ -1931,27 +2021,28 @@ pub struct AgentProposal {
 /// 把代理的一轮提案写下来。已经有人表过态的不动（同 `save_proposals`）；同一个键再提是刷新，
 /// 服务的问题与形状一起刷
 pub async fn save_agent_proposals(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     items: &[AgentProposal],
 ) -> AppResult<()> {
     for it in items {
         sqlx::query(
             "INSERT INTO ontology_proposals
-                 (id, kb_id, section, key, payload, proposed_by, serves, signatures)
-             VALUES ($1, $2, $3, $4, $5, 'agent', $6, $7)
-             ON CONFLICT (kb_id, section, key) DO UPDATE
-               SET payload = EXCLUDED.payload, proposed_by = 'agent',
-                   serves = EXCLUDED.serves, signatures = EXCLUDED.signatures,
-                   created_at = now()
-               WHERE ontology_proposals.status = 'open'",
+                 (id, kb_id, section, `key`, payload, proposed_by, serves, signatures)
+             VALUES (?, ?, ?, ?, ?, 'agent', ?, ?)
+             ON DUPLICATE KEY UPDATE
+               signatures = IF(status = 'open', VALUES(signatures), signatures),
+               serves = IF(status = 'open', VALUES(serves), serves),
+               payload = IF(status = 'open', VALUES(payload), payload),
+               created_at = IF(status = 'open', CURRENT_TIMESTAMP(6), created_at),
+               proposed_by = IF(status = 'open', 'agent', proposed_by)",
         )
         .bind(Uuid::now_v7())
         .bind(kb_id)
         .bind(&it.section)
         .bind(&it.key)
         .bind(&it.payload)
-        .bind(&it.serves)
+        .bind(crate::json_array(&it.serves))
         .bind(&it.signatures)
         .execute(pool)
         .await?;
@@ -1961,11 +2052,11 @@ pub async fn save_agent_proposals(
 
 /// 代理已经提过的形状（不论人怎么表的态）：下一轮不再为它们提——被拒的尤其不再提
 pub async fn signatures_already_proposed(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
 ) -> AppResult<Vec<serde_json::Value>> {
     Ok(sqlx::query_scalar(
-        "SELECT signatures FROM ontology_proposals WHERE kb_id = $1 AND proposed_by = 'agent'",
+        "SELECT signatures FROM ontology_proposals WHERE kb_id = ? AND proposed_by = 'agent'",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -1977,7 +2068,7 @@ pub async fn signatures_already_proposed(
 /// **改状态而不是删行**：拒绝发生过，跟 `fact_adoptions`、`entity_retypes` 同一条路。
 /// 留痕还有个当下就用得着的作用——代理下一轮不会把它刷回待看。
 pub async fn reject_proposal(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     section: &str,
     key: &str,
@@ -1986,14 +2077,10 @@ pub async fn reject_proposal(
 ) -> AppResult<()> {
     sqlx::query(
         "UPDATE ontology_proposals
-            SET status = 'rejected', reason = $4, decided_by = $5, decided_at = now()
-          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'",
+            SET status = 'rejected', reason = ?, decided_by = ?, decided_at = now(6)
+          WHERE kb_id = ? AND section = ? AND `key` = ? AND status = 'open'",
     )
-    .bind(kb_id)
-    .bind(section)
-    .bind(key)
-    .bind(reason.map(str::trim).filter(|r| !r.is_empty()))
-    .bind(actor)
+    .bind(reason.map(str::trim).filter(|r| !r.is_empty())).bind(actor).bind(kb_id).bind(section).bind(key)
     .execute(pool)
     .await?;
     Ok(())
@@ -2001,14 +2088,14 @@ pub async fn reject_proposal(
 
 /// 一条还开着的提案，按键取（代理把这一轮的 map_to 并进上一轮的时候读它）
 pub async fn open_proposal(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     section: &str,
     key: &str,
 ) -> AppResult<Option<StoredProposal>> {
     Ok(sqlx::query_as(
-        "SELECT section, key, payload, proposed_by, serves, signatures FROM ontology_proposals
-         WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open'",
+        "SELECT section, `key`, payload, proposed_by, serves, signatures FROM ontology_proposals
+         WHERE kb_id = ? AND section = ? AND `key` = ? AND status = 'open'",
     )
     .bind(kb_id)
     .bind(section)
@@ -2018,11 +2105,11 @@ pub async fn open_proposal(
 }
 
 /// 还等着人看的提案。新的排前面——旧的那批已经被看过好几眼了。
-pub async fn open_proposals(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<StoredProposal>> {
+pub async fn open_proposals(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<StoredProposal>> {
     Ok(sqlx::query_as(
-        "SELECT section, key, payload, proposed_by, serves, signatures FROM ontology_proposals
-         WHERE kb_id = $1 AND status = 'open'
-         ORDER BY created_at DESC, key",
+        "SELECT section, `key`, payload, proposed_by, serves, signatures FROM ontology_proposals
+         WHERE kb_id = ? AND status = 'open'
+         ORDER BY created_at DESC, `key`",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -2035,20 +2122,22 @@ pub async fn open_proposals(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<StoredP
 /// 泛化基类排得很后（实测 `person` 在 976 个类里排第 359），于是提示词里
 /// 没有它们——实体无处落脚，关系签名也退化成 `*`。祖先是本体自己声明的
 /// 泛化关系，拿它补比维护一张「通用类」清单可靠。
-pub async fn ancestors_of(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
+pub async fn ancestors_of(pool: &MySqlPool, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     // 递归项里 UNION 去重，菱形继承不会把同一个祖先展开两次
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         "WITH RECURSIVE up(id) AS (
-             SELECT unnest($1::uuid[])
+             SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j
              UNION
              SELECT p.parent_id FROM entity_type_parents p JOIN up ON p.child_id = up.id
          )
-         SELECT id FROM up WHERE id <> ALL($1::uuid[])",
+         SELECT id FROM up
+          WHERE id NOT IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2)",
     )
-    .bind(ids)
+    .bind(crate::json_array(ids))
+    .bind(crate::json_array(ids))
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -2062,30 +2151,32 @@ pub async fn ancestors_of(pool: &PgPool, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
 /// 按 IRI 配对而不是按 key：key 会因为撞名加后缀（`part_of_2`），
 /// 而 IRI 是这份本体里的身份。
 pub async fn link_property_axioms_bulk(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     inverse: &[(String, String)],
     sub_property: &[(String, String)],
 ) -> AppResult<(u64, u64)> {
     let run = |column: &'static str, pairs: &[(String, String)]| {
-        let src: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
-        let dst: Vec<String> = pairs.iter().map(|(_, d)| d.clone()).collect();
+        let rows: Vec<[String; 2]> = pairs.iter().map(|(s, d)| [s.clone(), d.clone()]).collect();
         async move {
-            if src.is_empty() {
+            if rows.is_empty() {
                 return AppResult::Ok(0);
             }
             // 目标 IRI 在这个库里找不到就跳过这一条——**部分导入是常态**
             // （引用了外部词汇表里的属性），一条连不上不该让整次导入失败
             let sql = format!(
-                "UPDATE relation_types r SET {column} = t.id
-                   FROM UNNEST($2::text[], $3::text[]) AS p(src, dst)
-                   JOIN relation_types t ON t.kb_id = $1 AND t.iri = p.dst
-                  WHERE r.kb_id = $1 AND r.iri = p.src AND r.id <> t.id"
+                "UPDATE relation_types r
+                   JOIN JSON_TABLE(CAST(? AS JSON), '$[*]'
+                        COLUMNS (src VARCHAR(512) PATH '$[0]', dst VARCHAR(512) PATH '$[1]')) p
+                     ON r.iri = p.src
+                   JOIN relation_types t ON t.kb_id = ? AND t.iri = p.dst
+                    SET r.{column} = t.id
+                  WHERE r.kb_id = ? AND r.id <> t.id"
             );
             let n = sqlx::query(&sql)
+                .bind(crate::json_array(&rows))
                 .bind(kb_id)
-                .bind(&src)
-                .bind(&dst)
+                .bind(kb_id)
                 .execute(pool)
                 .await?
                 .rows_affected();
@@ -2168,25 +2259,25 @@ pub struct Uncovered {
     pub phrases: i64,
 }
 
-pub async fn uncovered(pool: &PgPool, kb_id: Uuid) -> AppResult<Uncovered> {
+pub async fn uncovered(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Uncovered> {
     Ok(sqlx::query_as(
         "SELECT (SELECT count(*) FROM type_bindings
-                  WHERE kb_id = $1 AND status <> 'bound') AS kind_words,
+                  WHERE kb_id = ? AND status <> 'bound') AS kind_words,
                 (SELECT count(*) FROM phrase_bindings
-                  WHERE kb_id = $1 AND status <> 'bound') AS phrases",
+                  WHERE kb_id = ? AND status <> 'bound') AS phrases",
     )
-    .bind(kb_id)
+    .bind((kb_id).clone()).bind((kb_id).clone())
     .fetch_one(pool)
     .await?)
 }
 
-pub async fn agent_proposal_report(pool: &PgPool, kb_id: Uuid) -> AppResult<AgentProposalReport> {
+pub async fn agent_proposal_report(pool: &MySqlPool, kb_id: Uuid) -> AppResult<AgentProposalReport> {
     Ok(sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE status = 'open') AS open,
-                count(*) FILTER (WHERE status = 'adopted') AS adopted,
-                count(*) FILTER (WHERE status = 'adopted' AND edited) AS adopted_edited,
-                count(*) FILTER (WHERE status = 'rejected') AS rejected
-           FROM ontology_proposals WHERE kb_id = $1 AND proposed_by = 'agent'",
+        "SELECT count(CASE WHEN status = 'open' THEN 1 END) AS open,
+                count(CASE WHEN status = 'adopted' THEN 1 END) AS adopted,
+                count(CASE WHEN status = 'adopted' AND edited THEN 1 END) AS adopted_edited,
+                count(CASE WHEN status = 'rejected' THEN 1 END) AS rejected
+           FROM ontology_proposals WHERE kb_id = ? AND proposed_by = 'agent'",
     )
     .bind(kb_id)
     .fetch_one(pool)

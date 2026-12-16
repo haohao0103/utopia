@@ -8,7 +8,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -23,23 +23,23 @@ struct Fixture {
     bob: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (company, person, employee) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (acme, alice, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (src, doc, chunk) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'signature-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'signature-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'signature-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'signature-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'signature-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'signature-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -49,7 +49,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (company, "company", "Company"),
         (person, "person", "Person"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(key)
@@ -58,21 +58,21 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'employee', 'employee')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'employee', 'employee')",
     )
     .bind(employee)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_type_domains (relation_type_id, entity_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_domains (relation_type_id, entity_type_id) VALUES (?, ?)",
     )
     .bind(employee)
     .bind(company)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES (?, ?)",
     )
     .bind(employee)
     .bind(person)
@@ -84,7 +84,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (bob, person, "Bob"),
     ] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -93,14 +93,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .execute(pool)
         .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, 'signature-test')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, 'signature-test', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'note.md', 'signature', 'ready')",
+         VALUES (?, ?, ?, 'note.md', 'signature', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -109,7 +109,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text)
-         VALUES ($1, $2, $3, 0, 'Alice is an employee of Acme. Bob is an employee of Alice.')",
+         VALUES (?, ?, ?, 0, 'Alice is an employee of Acme. Bob is an employee of Alice.')",
     )
     .bind(chunk)
     .bind(kb)
@@ -128,10 +128,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn live_employee_edges(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+async fn live_employee_edges(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
     Ok(sqlx::query_as(
         "SELECT subject_id, object_id FROM facts
-          WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NULL
+          WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NULL
           ORDER BY recorded_at",
     )
     .bind(f.kb)
@@ -140,10 +140,10 @@ async fn live_employee_edges(pool: &PgPool, f: &Fixture) -> anyhow::Result<Vec<(
     .await?)
 }
 
-async fn open_signature_breaks(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
+async fn open_signature_breaks(pool: &MySqlPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_as::<_, (Uuid,)>(
         "SELECT left_fact FROM axiom_violations
-          WHERE kb_id = $1 AND kind = 'signature' AND status = 'open'",
+          WHERE kb_id = ? AND kind = 'signature' AND status = 'open'",
     )
     .bind(kb)
     .fetch_all(pool)
@@ -158,14 +158,14 @@ async fn a_merge_that_breaks_the_signature_is_recorded() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
         // Acme employee Alice：主语 company、宾语 person，合签名
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id)
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -182,7 +182,7 @@ async fn a_merge_that_breaks_the_signature_is_recorded() -> anyhow::Result<()> {
         let edges = live_employee_edges(&pool, &f).await?;
         assert_eq!(edges, vec![(f.bob, f.alice)], "the merge moved the subject onto Bob");
         let (moved_fact,): (Uuid,) = sqlx::query_as(
-            "SELECT id FROM facts WHERE kb_id = $1 AND predicate_id = $2 AND invalidated_at IS NULL",
+            "SELECT id FROM facts WHERE kb_id = ? AND predicate_id = ? AND invalidated_at IS NULL",
         )
         .bind(f.kb)
         .bind(f.employee)
@@ -198,7 +198,7 @@ async fn a_merge_that_breaks_the_signature_is_recorded() -> anyhow::Result<()> {
         let report = utopia_store::reasoning::run(&pool, f.kb).await?;
         assert_eq!(report.found, 1);
         assert_eq!(report.inserted, 0, "already recorded by the merge; the check must not duplicate it");
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(moved_fact)
             .execute(&pool)
             .await?;
@@ -209,14 +209,14 @@ async fn a_merge_that_breaks_the_signature_is_recorded() -> anyhow::Result<()> {
 
         // 未分类的实体不算违反：类型是 NULL 的主语没有东西可比
         let untyped = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'Nobody')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name, attrs) VALUES (?, ?, 'Nobody', CAST('{}' AS JSON))")
             .bind(untyped)
             .bind(f.kb)
             .execute(&pool)
             .await?;
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-             VALUES ($1, $2, $3, $4, $5, 0.9)",
+             VALUES (?, ?, ?, ?, ?, 0.9)",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -237,7 +237,7 @@ async fn a_merge_that_breaks_the_signature_is_recorded() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

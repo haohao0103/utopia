@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 
 #[derive(Clone)]
 struct FallbackModel {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     break_retrieval: bool,
     status: u16,
     seen: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -82,12 +82,12 @@ async fn exercise(status: u16, break_retrieval: bool, hit: bool) -> anyhow::Resu
         )
         .with_state(model.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    sqlx::query("UPDATE llm_settings SET chat_base_url=$1,embed_base_url=$1,embed_model=$2 WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=$3)")
-        .bind(base).bind(if hit {Some("broken-embedding")} else {None}).bind(f.kb).execute(&f.pool).await?;
+    sqlx::query("UPDATE llm_settings SET chat_base_url=?,embed_base_url=?,embed_model=? WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=?)")
+        .bind((base).clone()).bind((base).clone()).bind(if hit {Some("broken-embedding")} else {None}).bind(f.kb).execute(&f.pool).await?;
     let response = tokio::time::timeout(std::time::Duration::from_secs(20), f.ask("orchard")).await;
     // Reconnect solely to read the result and clean the isolated fixture.
     if break_retrieval {
-        f.pool = sqlx::PgPool::connect(&utopia_store::test_db::url().unwrap()).await?;
+        f.pool = utopia_store::test_db::pool(&utopia_store::test_db::url().unwrap()).await?;
     }
     let result = async {
         let sse = response??;

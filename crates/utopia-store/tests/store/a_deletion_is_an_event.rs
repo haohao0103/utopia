@@ -14,7 +14,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::documents;
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ struct Fx {
     rel: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -35,44 +35,43 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
     );
     let (src, etype, rel) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'deletion-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'deletion-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'deletion-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'deletion-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@deletion.test', 'd', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@deletion.test'), 'd', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'deletion-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'deletion-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'f')")
+    sqlx::query("INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, 'folder', 'f', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'knows', 'knows')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'knows', 'knows')",
     )
     .bind(rel)
     .bind(kb)
@@ -88,11 +87,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     })
 }
 
-async fn document(pool: &PgPool, f: &Fx, name: &str, sha: &str) -> anyhow::Result<Uuid> {
+async fn document(pool: &MySqlPool, f: &Fx, name: &str, sha: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, $4, $5, 'ready')",
+         VALUES (?, ?, ?, ?, ?, 'ready')",
     )
     .bind(id)
     .bind(f.kb)
@@ -104,25 +103,22 @@ async fn document(pool: &PgPool, f: &Fx, name: &str, sha: &str) -> anyhow::Resul
     Ok(id)
 }
 
-async fn chunk(pool: &PgPool, f: &Fx, doc: Uuid, version: i32) -> anyhow::Result<Uuid> {
+async fn chunk(pool: &MySqlPool, f: &Fx, doc: Uuid, version: i32) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO chunks (id, kb_id, document_id, seq, text, doc_version, superseded_at)
-         VALUES ($1, $2, $3, 0, 'the text stays', $4, CASE WHEN $4 = 1 THEN NULL ELSE now() END)",
+         VALUES (?, ?, ?, 0, 'the text stays', ?, CASE WHEN ? = 1 THEN NULL ELSE now(6) END)",
     )
-    .bind(id)
-    .bind(f.kb)
-    .bind(doc)
-    .bind(version)
+    .bind(id).bind(f.kb).bind(doc).bind((version).clone()).bind((version).clone())
     .execute(pool)
     .await?;
     Ok(id)
 }
 
-async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
     )
     .bind(id)
     .bind(f.kb)
@@ -134,11 +130,11 @@ async fn entity(pool: &PgPool, f: &Fx, name: &str) -> anyhow::Result<Uuid> {
 }
 
 /// 一条事实，出处是给定的几个分块
-async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, evidence: &[Uuid]) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, f: &Fx, s: Uuid, o: Uuid, evidence: &[Uuid]) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -148,7 +144,7 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, evidence: &[Uuid]) -> any
     .execute(pool)
     .await?;
     for c in evidence {
-        sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, quote) VALUES ($1, $2, 'q')")
+        sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, quote) VALUES (?, ?, 'q')")
             .bind(id)
             .bind(c)
             .execute(pool)
@@ -158,31 +154,31 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, evidence: &[Uuid]) -> any
 }
 
 async fn invalidated_at(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
 ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
     Ok(
-        sqlx::query_scalar("SELECT invalidated_at FROM facts WHERE id = $1")
+        sqlx::query_scalar("SELECT invalidated_at FROM facts WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
     )
 }
 
-async fn live(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+async fn live(pool: &MySqlPool, id: Uuid) -> anyhow::Result<bool> {
     Ok(invalidated_at(pool, id).await?.is_none())
 }
 
-async fn chunk_live(pool: &PgPool, id: Uuid) -> anyhow::Result<(bool, String)> {
+async fn chunk_live(pool: &MySqlPool, id: Uuid) -> anyhow::Result<(bool, String)> {
     Ok(
-        sqlx::query_as("SELECT superseded_at IS NULL, text FROM chunks WHERE id = $1")
+        sqlx::query_as("SELECT superseded_at IS NULL, text FROM chunks WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
     )
 }
 
-async fn listed(pool: &PgPool, f: &Fx, id: Uuid) -> anyhow::Result<bool> {
+async fn listed(pool: &MySqlPool, f: &Fx, id: Uuid) -> anyhow::Result<bool> {
     Ok(documents::page(pool, f.kb, None, None, None, false, 200, 0)
         .await?
         .docs
@@ -195,7 +191,7 @@ async fn a_deletion_is_an_event() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -213,7 +209,7 @@ async fn a_deletion_is_an_event() -> anyhow::Result<()> {
         let only_a = fact(&pool, &f, x, y, &[a1]).await?;
         let both = fact(&pool, &f, x, z, &[a1, b1]).await?;
         let already_gone = fact(&pool, &f, x, w, &[a1]).await?;
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(already_gone)
             .execute(&pool)
             .await?;
@@ -237,18 +233,18 @@ async fn a_deletion_is_an_event() -> anyhow::Result<()> {
             "a tombstone, not a hole"
         );
         let (facts, chunks, reverted): (
-            Vec<Uuid>,
-            Vec<Uuid>,
+            sqlx::types::Json<Vec<Uuid>>,
+            sqlx::types::Json<Vec<Uuid>>,
             Option<chrono::DateTime<chrono::Utc>>,
         ) = sqlx::query_as(
             "SELECT invalidated_facts, superseded_chunks, reverted_at
-                   FROM document_deletions WHERE document_id = $1",
+                   FROM document_deletions WHERE document_id = ?",
         )
         .bind(a)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(facts, vec![only_a]);
-        assert_eq!(chunks, vec![a1]);
+        assert_eq!(facts.0, vec![only_a]);
+        assert_eq!(chunks.0, vec![a1]);
         assert!(reverted.is_none());
 
         // 2. 删两次
@@ -268,7 +264,7 @@ async fn a_deletion_is_an_event() -> anyhow::Result<()> {
         assert!(chunk_live(&pool, a1).await?.0);
         assert!(listed(&pool, &f, a).await?);
         let reverted: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT reverted_at FROM document_deletions WHERE document_id = $1")
+            sqlx::query_scalar("SELECT reverted_at FROM document_deletions WHERE document_id = ?")
                 .bind(a)
                 .fetch_one(&pool)
                 .await?;
@@ -312,11 +308,11 @@ async fn a_deletion_is_an_event() -> anyhow::Result<()> {
     .await;
 
     // 组织删除不级联到库：库自己删，别在共用的测试库里留墓碑
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;
@@ -327,7 +323,7 @@ async fn shared_source_restore(purge_last: bool) -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let result = async {
         let a = document(&pool, &f, "a.md", "restore-a").await?;
@@ -340,7 +336,7 @@ async fn shared_source_restore(purge_last: bool) -> anyhow::Result<()> {
         let z = entity(&pool, &f, "Z").await?;
         let only_b = fact(&pool, &f, x, z, &[b1]).await?;
         let already_gone = fact(&pool, &f, y, x, &[a1, b1]).await?;
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(already_gone).execute(&pool).await?;
         assert_eq!(documents::delete(&pool, f.kb, a, None).await?.invalidated_facts, 0);
         assert_eq!(documents::delete(&pool, f.kb, b, None).await?.invalidated_facts, 2);
@@ -359,11 +355,11 @@ async fn shared_source_restore(purge_last: bool) -> anyhow::Result<()> {
         anyhow::ensure!(restored_shared, "restoring the first source must recover the shared fact retired by deleting the second source");
         Ok::<_, anyhow::Error>(())
     }.await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -386,7 +382,7 @@ async fn restoring_the_last_deleted_source_preserves_a_later_rejection() -> anyh
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let result = async {
         let a = document(&pool, &f, "a.md", "restore-a").await?;
@@ -417,11 +413,11 @@ async fn restoring_the_last_deleted_source_preserves_a_later_rejection() -> anyh
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

@@ -144,7 +144,7 @@ impl ModelGates {
     }
 
     /// 按库里的限额把认识的每个模型调一遍：管理员改了限额就调，等着的任务当场放行或收紧
-    pub async fn refresh(&self, pool: &sqlx::PgPool) -> utopia_core::AppResult<()> {
+    pub async fn refresh(&self, pool: &sqlx::MySqlPool) -> utopia_core::AppResult<()> {
         let keys: Vec<(String, String)> = self.inner.lock().unwrap().keys().cloned().collect();
         for key in keys {
             let limit = utopia_store::model_limits::limit_for(pool, &key.0, &key.1).await?;

@@ -28,110 +28,110 @@
 -- 物化会把它作废——与 #967 之后改写出来的行一样：人改的是时间，不是出处。
 --
 -- 普通语句（sqlx 把每个迁移包在一个事务里）；两个计数用 NOTICE 报出来，再跑一遍是 0 和 0。
-DO $$
-DECLARE
-    repaired bigint;
-    retired bigint;
-BEGIN
+-- [OB-TODO] DO $$
+-- [OB-TODO] DECLARE
+-- [OB-TODO]     repaired bigint;
+-- [OB-TODO]     retired bigint;
+-- [OB-TODO] BEGIN
     -- 修正行与它最近的来源行（depth = 从修正行往上走几步到它）；每一步都是同一个事务里的改写
-    CREATE TEMP TABLE repair_rows ON COMMIT DROP AS
-    WITH RECURSIVE up (fact_id, prev, depth) AS (
-        SELECT f.id, p.id, 1
-          FROM facts f
-          JOIN facts p ON p.id = f.supersedes AND p.invalidated_at = f.recorded_at
-         WHERE f.layer = 'typed' AND f.invalidated_at IS NULL
-           AND f.from_statement_id IS NULL AND NOT f.implied
-        UNION ALL
-        SELECT up.fact_id, pp.id, up.depth + 1
-          FROM up
-          JOIN facts p ON p.id = up.prev
-          JOIN facts pp ON pp.id = p.supersedes AND pp.invalidated_at = p.recorded_at
-         WHERE p.from_statement_id IS NULL AND NOT p.implied
-    )
-    SELECT DISTINCT ON (up.fact_id)
-           up.fact_id, up.depth, p.from_statement_id, p.implied
-      FROM up
-      JOIN facts p ON p.id = up.prev
-     WHERE p.from_statement_id IS NOT NULL OR p.implied
-     ORDER BY up.fact_id, up.depth;
+-- [OB-TODO]     CREATE TEMP TABLE repair_rows ON COMMIT DROP AS
+-- [OB-TODO]     WITH RECURSIVE up (fact_id, prev, depth) AS (
+-- [OB-TODO]         SELECT f.id, p.id, 1
+-- [OB-TODO]           FROM facts f
+-- [OB-TODO]           JOIN facts p ON p.id = f.supersedes AND p.invalidated_at = f.recorded_at
+-- [OB-TODO]          WHERE f.layer = 'typed' AND f.invalidated_at IS NULL
+-- [OB-TODO]            AND f.from_statement_id IS NULL AND NOT f.implied
+-- [OB-TODO]         UNION ALL
+-- [OB-TODO]         SELECT up.fact_id, pp.id, up.depth + 1
+-- [OB-TODO]           FROM up
+-- [OB-TODO]           JOIN facts p ON p.id = up.prev
+-- [OB-TODO]           JOIN facts pp ON pp.id = p.supersedes AND pp.invalidated_at = p.recorded_at
+-- [OB-TODO]          WHERE p.from_statement_id IS NULL AND NOT p.implied
+-- [OB-TODO]     )
+-- [OB-TODO]     SELECT DISTINCT ON (up.fact_id)
+-- [OB-TODO]            up.fact_id, up.depth, p.from_statement_id, p.implied
+-- [OB-TODO]       FROM up
+-- [OB-TODO]       JOIN facts p ON p.id = up.prev
+-- [OB-TODO]      WHERE p.from_statement_id IS NOT NULL OR p.implied
+-- [OB-TODO]      ORDER BY up.fact_id, up.depth;
 
     -- 链上的每一行：修正行自己，一直到来源行
-    CREATE TEMP TABLE repair_chain ON COMMIT DROP AS
-    WITH RECURSIVE down (fact_id, member, depth) AS (
-        SELECT r.fact_id, r.fact_id, 0 FROM repair_rows r
-        UNION ALL
-        SELECT down.fact_id, f.supersedes, down.depth + 1
-          FROM down
-          JOIN facts f ON f.id = down.member
-          JOIN repair_rows r ON r.fact_id = down.fact_id
-         WHERE f.supersedes IS NOT NULL AND down.depth < r.depth
-    )
-    SELECT fact_id, member FROM down;
+-- [OB-TODO]     CREATE TEMP TABLE repair_chain ON COMMIT DROP AS
+-- [OB-TODO]     WITH RECURSIVE down (fact_id, member, depth) AS (
+-- [OB-TODO]         SELECT r.fact_id, r.fact_id, 0 FROM repair_rows r
+-- [OB-TODO]         UNION ALL
+-- [OB-TODO]         SELECT down.fact_id, f.supersedes, down.depth + 1
+-- [OB-TODO]           FROM down
+-- [OB-TODO]           JOIN facts f ON f.id = down.member
+-- [OB-TODO]           JOIN repair_rows r ON r.fact_id = down.fact_id
+-- [OB-TODO]          WHERE f.supersedes IS NOT NULL AND down.depth < r.depth
+-- [OB-TODO]     )
+-- [OB-TODO]     SELECT fact_id, member FROM down;
 
     -- 找回的陈述与规则来源
-    CREATE TEMP TABLE repair_statements ON COMMIT DROP AS
-    SELECT fact_id, from_statement_id AS statement_id
-      FROM repair_rows
-     WHERE from_statement_id IS NOT NULL
-    UNION
-    SELECT c.fact_id, s.statement_id
-      FROM repair_chain c
-      JOIN typed_fact_sources s ON s.fact_id = c.member;
+-- [OB-TODO]     CREATE TEMP TABLE repair_statements ON COMMIT DROP AS
+-- [OB-TODO]     SELECT fact_id, from_statement_id AS statement_id
+-- [OB-TODO]       FROM repair_rows
+-- [OB-TODO]      WHERE from_statement_id IS NOT NULL
+-- [OB-TODO]     UNION
+-- [OB-TODO]     SELECT c.fact_id, s.statement_id
+-- [OB-TODO]       FROM repair_chain c
+-- [OB-TODO]       JOIN typed_fact_sources s ON s.fact_id = c.member;
 
-    CREATE TEMP TABLE repair_implied ON COMMIT DROP AS
-    SELECT DISTINCT c.fact_id, i.rule_id, i.statement_id, i.entity_id
-      FROM repair_chain c
-      JOIN implied_fact_sources i ON i.fact_id = c.member;
+-- [OB-TODO]     CREATE TEMP TABLE repair_implied ON COMMIT DROP AS
+-- [OB-TODO]     SELECT DISTINCT c.fact_id, i.rule_id, i.statement_id, i.entity_id
+-- [OB-TODO]       FROM repair_chain c
+-- [OB-TODO]       JOIN implied_fact_sources i ON i.fact_id = c.member;
 
     -- 物化之后照同一陈述（或同一规则的同一来源）重算出来的重复行
-    CREATE TEMP TABLE repair_duplicates ON COMMIT DROP AS
-    SELECT DISTINCT r.fact_id, d.id AS duplicate
-      FROM repair_rows r
-      JOIN facts f ON f.id = r.fact_id
-      JOIN facts d ON d.kb_id = f.kb_id AND d.id <> f.id
-                  AND d.layer = 'typed' AND d.invalidated_at IS NULL
-                  AND d.subject_id = f.subject_id
-                  AND d.predicate_id IS NOT DISTINCT FROM f.predicate_id
-                  AND d.object_id IS NOT DISTINCT FROM f.object_id
-                  AND d.object_value IS NOT DISTINCT FROM f.object_value
-     WHERE NOT EXISTS (SELECT 1 FROM repair_rows x WHERE x.fact_id = d.id)
-       AND (EXISTS (SELECT 1 FROM repair_statements s
-                     WHERE s.fact_id = r.fact_id
-                       AND (s.statement_id = d.from_statement_id
-                            OR EXISTS (SELECT 1 FROM typed_fact_sources t
-                                        WHERE t.fact_id = d.id AND t.statement_id = s.statement_id)))
-            OR EXISTS (SELECT 1 FROM repair_implied i
-                         JOIN implied_fact_sources x ON x.fact_id = d.id AND x.rule_id = i.rule_id
-                        WHERE i.fact_id = r.fact_id
-                          AND x.statement_id IS NOT DISTINCT FROM i.statement_id
-                          AND x.entity_id IS NOT DISTINCT FROM i.entity_id));
+-- [OB-TODO]     CREATE TEMP TABLE repair_duplicates ON COMMIT DROP AS
+-- [OB-TODO]     SELECT DISTINCT r.fact_id, d.id AS duplicate
+-- [OB-TODO]       FROM repair_rows r
+-- [OB-TODO]       JOIN facts f ON f.id = r.fact_id
+-- [OB-TODO]       JOIN facts d ON d.kb_id = f.kb_id AND d.id <> f.id
+-- [OB-TODO]                   AND d.layer = 'typed' AND d.invalidated_at IS NULL
+-- [OB-TODO]                   AND d.subject_id = f.subject_id
+-- [OB-TODO]                   AND d.predicate_id IS NOT DISTINCT FROM f.predicate_id
+-- [OB-TODO]                   AND d.object_id IS NOT DISTINCT FROM f.object_id
+-- [OB-TODO]                   AND d.object_value IS NOT DISTINCT FROM f.object_value
+-- [OB-TODO]      WHERE NOT EXISTS (SELECT 1 FROM repair_rows x WHERE x.fact_id = d.id)
+-- [OB-TODO]        AND (EXISTS (SELECT 1 FROM repair_statements s
+-- [OB-TODO]                      WHERE s.fact_id = r.fact_id
+-- [OB-TODO]                        AND (s.statement_id = d.from_statement_id
+-- [OB-TODO]                             OR EXISTS (SELECT 1 FROM typed_fact_sources t
+-- [OB-TODO]                                         WHERE t.fact_id = d.id AND t.statement_id = s.statement_id)))
+-- [OB-TODO]             OR EXISTS (SELECT 1 FROM repair_implied i
+-- [OB-TODO]                          JOIN implied_fact_sources x ON x.fact_id = d.id AND x.rule_id = i.rule_id
+-- [OB-TODO]                         WHERE i.fact_id = r.fact_id
+-- [OB-TODO]                           AND x.statement_id IS NOT DISTINCT FROM i.statement_id
+-- [OB-TODO]                           AND x.entity_id IS NOT DISTINCT FROM i.entity_id));
 
-    UPDATE facts f
-       SET from_statement_id = r.from_statement_id, implied = r.implied
-      FROM repair_rows r
-     WHERE f.id = r.fact_id;
-    GET DIAGNOSTICS repaired = ROW_COUNT;
+-- [OB-TODO]     UPDATE facts f
+-- [OB-TODO]        SET from_statement_id = r.from_statement_id, implied = r.implied
+-- [OB-TODO]       FROM repair_rows r
+-- [OB-TODO]      WHERE f.id = r.fact_id;
+-- [OB-TODO]     GET DIAGNOSTICS repaired = ROW_COUNT;
 
-    INSERT INTO typed_fact_sources (fact_id, statement_id)
-    SELECT fact_id, statement_id FROM repair_statements
-    UNION
-    SELECT d.fact_id, t.statement_id
-      FROM repair_duplicates d
-      JOIN typed_fact_sources t ON t.fact_id = d.duplicate
-    ON CONFLICT DO NOTHING;
+-- [OB-TODO]     INSERT INTO typed_fact_sources (fact_id, statement_id)
+-- [OB-TODO]     SELECT fact_id, statement_id FROM repair_statements
+-- [OB-TODO]     UNION
+-- [OB-TODO]     SELECT d.fact_id, t.statement_id
+-- [OB-TODO]       FROM repair_duplicates d
+-- [OB-TODO]       JOIN typed_fact_sources t ON t.fact_id = d.duplicate
+-- [OB-TODO]     ON CONFLICT DO NOTHING;
 
-    INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
-    SELECT fact_id, rule_id, statement_id, entity_id FROM repair_implied
-    UNION
-    SELECT d.fact_id, x.rule_id, x.statement_id, x.entity_id
-      FROM repair_duplicates d
-      JOIN implied_fact_sources x ON x.fact_id = d.duplicate
-    ON CONFLICT DO NOTHING;
+-- [OB-TODO]     INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
+-- [OB-TODO]     SELECT fact_id, rule_id, statement_id, entity_id FROM repair_implied
+-- [OB-TODO]     UNION
+-- [OB-TODO]     SELECT d.fact_id, x.rule_id, x.statement_id, x.entity_id
+-- [OB-TODO]       FROM repair_duplicates d
+-- [OB-TODO]       JOIN implied_fact_sources x ON x.fact_id = d.duplicate
+-- [OB-TODO]     ON CONFLICT DO NOTHING;
 
-    UPDATE facts
-       SET invalidated_at = now()
-     WHERE id IN (SELECT duplicate FROM repair_duplicates) AND invalidated_at IS NULL;
-    GET DIAGNOSTICS retired = ROW_COUNT;
+-- [OB-TODO]     UPDATE facts
+-- [OB-TODO]        SET invalidated_at = now()
+-- [OB-TODO]      WHERE id IN (SELECT duplicate FROM repair_duplicates) AND invalidated_at IS NULL;
+-- [OB-TODO]     GET DIAGNOSTICS retired = ROW_COUNT;
 
-    RAISE NOTICE '0096：% 条改写出来的行找回了陈述，% 条重复行作废', repaired, retired;
-END $$;
+-- [OB-TODO]     RAISE NOTICE '0096：% 条改写出来的行找回了陈述，% 条重复行作废', repaired, retired;
+-- [OB-TODO] END $$

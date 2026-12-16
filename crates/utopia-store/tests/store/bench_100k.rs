@@ -22,7 +22,7 @@
 //!   are also created; the timed scenario targets one of them.
 //!
 //! The corpus is intentionally small enough to populate in a few minutes
-//! on a local Postgres, so a bench round is a "do this once a month"
+//! on a local MySql, so a bench round is a "do this once a month"
 //! thing rather than an overnight job. The numbers are *relative*: the
 //! report captures the same machine's numbers so subsequent runs can
 //! be diffed.
@@ -40,7 +40,7 @@
 //! database untouched. Repeated runs do not accumulate state.
 
 use chrono::Utc;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use std::time::{Duration, Instant};
 use utopia_ingest::chunk_text;
 use utopia_ingest::Provenance;
@@ -74,21 +74,21 @@ fn report_path() -> std::path::PathBuf {
         .join(format!("{}-100k.md", Utc::now().format("%Y-%m-%d")))
 }
 
-async fn kb(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn kb(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let user = Uuid::now_v7();
     let user_email = format!("bench-{}@local", Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'bench-100k')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'bench-100k')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'bench-100k')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'bench-100k')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'bench-100k')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'bench-100k')",
     )
     .bind(kb)
     .bind(ws)
@@ -96,7 +96,7 @@ async fn kb(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name) \
-         VALUES ($1, $2, $3, 'unused', 'bench')",
+         VALUES (?, ?, ?, 'unused', 'bench')",
     )
     .bind(user)
     .bind(org)
@@ -106,7 +106,7 @@ async fn kb(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     Ok((kb, user, org))
 }
 
-async fn source_id(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<Uuid> {
+async fn source_id(pool: &MySqlPool, kb_id: Uuid) -> anyhow::Result<Uuid> {
     let src = utopia_store::sources::create(
         pool,
         kb_id,
@@ -122,7 +122,7 @@ async fn source_id(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<Uuid> {
 }
 
 async fn populate_corpus(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     _org_id: Uuid,
     source_id: Uuid,
@@ -137,12 +137,12 @@ async fn populate_corpus(
     // its own per-document entity, so the hub accumulates facts.
     let hub_id = Uuid::now_v7();
     let spare_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'hub')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'hub')")
         .bind(hub_id)
         .bind(kb_id)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'spare')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'spare')")
         .bind(spare_id)
         .bind(kb_id)
         .execute(pool)
@@ -187,7 +187,7 @@ async fn populate_corpus(
 }
 
 async fn populate_document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     source_id: Uuid,
     hub_id: Uuid,
@@ -281,7 +281,7 @@ async fn bench_entity_detail_against_real_tables() -> anyhow::Result<()> {
          facts_per_chunk={FACTS_PER_CHUNK} hub_facts={hub_facts} iterations={iterations}"
     );
 
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let started = Instant::now();
     let (kb_id, _user_id, _org_id) = kb(&pool).await?;
     let source_id = source_id(&pool, kb_id).await?;
@@ -306,7 +306,7 @@ async fn bench_entity_detail_against_real_tables() -> anyhow::Result<()> {
     // 自建自拆：装的这一份语料到此为止。组织一删，工作区、库、文档、分块、事实
     // 一路级联跟着走（外键都是 ON DELETE CASCADE）。**量完立刻拆**，不放到写报告
     // 之后——报告写不出来也不该把上百万行留在别人的库里
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(_org_id)
         .execute(&pool)
         .await?;

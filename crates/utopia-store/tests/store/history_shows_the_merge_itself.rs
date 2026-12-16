@@ -11,7 +11,7 @@
 //!   NULL——所以撤销那一条要从审计里取人，不能借合并行的
 //! - **总数**：分页的总数漏掉这一支，翻到最后一页会少几条
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
@@ -31,23 +31,23 @@ struct Fixture {
     reverter: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let person = Uuid::now_v7();
     let (keeper, absorbed, returned) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let reverter = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'history-merge-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'history-merge-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'history-merge-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'history-merge-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'history-merge-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'history-merge-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -55,7 +55,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Reverter', 'x')",
+         VALUES (?, ?, ?, 'Reverter', 'x')",
     )
     .bind(reverter)
     .bind(org)
@@ -63,7 +63,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'person', 'Person')",
     )
     .bind(person)
     .bind(kb)
@@ -76,7 +76,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO entities (id, kb_id, type_id, canonical_name, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -124,17 +124,15 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-/// 合并的时刻由 `now()` 落库，测试要的是确定的日期。
+/// 合并的时刻由 `now(6)` 落库，测试要的是确定的日期。
 async fn backdate(
-    pool: &PgPool,
+    pool: &MySqlPool,
     source: Uuid,
     created: &str,
     reverted: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE entity_merges SET created_at = $2, reverted_at = $3 WHERE source_id = $1")
-        .bind(source)
-        .bind(t(created))
-        .bind(reverted.map(t))
+    sqlx::query("UPDATE entity_merges SET created_at = ?, reverted_at = ? WHERE source_id = ?")
+        .bind(t(created)).bind(reverted.map(t)).bind(source)
         .execute(pool)
         .await?;
     Ok(())
@@ -145,7 +143,7 @@ async fn history_carries_the_merge_and_its_direction() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     // 收编的那一头：两次并入 + 一次撤销
@@ -207,15 +205,15 @@ async fn history_carries_the_merge_and_its_direction() -> anyhow::Result<()> {
         "并出去与撤销都要在：{kinds:?}"
     );
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(f.reverter)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

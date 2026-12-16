@@ -1,6 +1,6 @@
 //! Database regression for the orchestration shared by KB and admin requeue routes.
 use super::requeue_failed;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::jobs::RequeueScope;
 use uuid::Uuid;
 
@@ -9,11 +9,11 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, kb, source, ws) = seed_source(&pool).await?;
     let other_kb = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'other-requeue-kb')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'other-requeue-kb')",
     )
     .bind(other_kb)
     .bind(ws)
@@ -26,7 +26,7 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
     utopia_store::rss_full_content::discover(&pool, source, 1, &[entry("retry")]).await?;
     utopia_store::rss_full_content::claim_pending_and_enqueue(&pool, source, 1, 25, 5).await?;
     let rss: i64 = sqlx::query_scalar(
-        "SELECT current_job_id FROM rss_full_content_entries WHERE source_id=$1",
+        "SELECT current_job_id FROM rss_full_content_entries WHERE source_id=?",
     )
     .bind(source)
     .fetch_one(&pool)
@@ -49,9 +49,8 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
         (Some(kb), None, since + chrono::Duration::seconds(1), vec![]),
         (None, None, since + chrono::Duration::seconds(1), vec![]),
     ] {
-        sqlx::query("UPDATE jobs SET status='failed', attempts=3, updated_at=$2 WHERE id=ANY($1)")
-            .bind(ids.as_slice())
-            .bind(since)
+        sqlx::query("UPDATE jobs SET status='failed', attempts=3, updated_at=? WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+            .bind(since).bind(utopia_store::json_array(&ids.as_slice()))
             .execute(&pool)
             .await?;
         let count = requeue_failed(
@@ -69,9 +68,9 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
             // UPDATE above and this SELECT the worker can claim the row and
             // flip it to 'running'. 'queued' or 'running' is both correct
             // post-requeue; attempts=0 was set by requeue_failed and stays.
-            "SELECT id FROM jobs WHERE id=ANY($1) AND status IN ('queued','running') AND attempts=0 ORDER BY id",
+            "SELECT id FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j) AND status IN ('queued','running') AND attempts=0 ORDER BY id",
         )
-        .bind(ids.as_slice())
+        .bind(utopia_store::json_array(&ids.as_slice()))
         .fetch_all(&pool)
         .await?;
         let mut expected_ids = expected_ids;
@@ -79,34 +78,34 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
         expected_ids.sort_unstable();
         assert_eq!(queued, expected_ids);
     }
-    sqlx::query("DELETE FROM jobs WHERE id=ANY($1)")
-        .bind(ids.as_slice())
+    sqlx::query("DELETE FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+        .bind(utopia_store::json_array(&ids.as_slice()))
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
     Ok(())
 }
 
-async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
+async fn seed_source(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
     let org_id = Uuid::now_v7();
     let workspace_id = Uuid::now_v7();
     let kb_id = Uuid::now_v7();
     let source_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org_id)
         .bind(format!("rss-full-content-test-{org_id}"))
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(workspace_id)
         .bind(org_id)
         .bind("rss-full-content-test")
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb_id)
         .bind(workspace_id)
         .bind("rss-full-content-test")
@@ -114,7 +113,7 @@ async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> 
         .await?;
     sqlx::query(
         "INSERT INTO sources (id, kb_id, kind, name, config)
-         VALUES ($1, $2, 'rss', $3, '{\"feed_url\":\"https://example.com/feed\",\"content_mode\":\"full_new_items\"}'::jsonb)",
+         VALUES (?, ?, 'rss', ?, CAST('{\"feed_url\":\"https://example.com/feed\",\"content_mode\":\"full_new_items\"}' AS JSON))",
     )
     .bind(source_id)
     .bind(kb_id)

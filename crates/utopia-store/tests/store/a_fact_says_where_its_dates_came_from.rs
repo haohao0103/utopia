@@ -18,7 +18,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::EntityFact;
 use utopia_store::graph::{self, Validity};
 use uuid::Uuid;
@@ -73,7 +73,7 @@ async fn a_fact_says_where_its_dates_came_from() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let ids: Vec<Uuid> = (0..17).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, user, person, project) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
     let (leads, advises, zhang, li, zhou, wang, aurora) =
@@ -81,25 +81,25 @@ async fn a_fact_says_where_its_dates_came_from() -> anyhow::Result<()> {
     let (company, employer, acme, globex) = (ids[13], ids[14], ids[15], ids[16]);
     // Only locally generated UUIDs are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations (id, name) VALUES ('{org}', 'dates-came-from');
-         INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'dates-came-from');
-         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', 'dates-came-from');
+        "INSERT INTO organizations (id, name) VALUES (UUID_TO_BIN('{org}'), 'dates-came-from');
+         INSERT INTO workspaces (id, org_id, name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'), 'dates-came-from');
+         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'), 'dates-came-from');
          INSERT INTO users (id, org_id, email, display_name, password_hash)
-              VALUES ('{user}', '{org}', '{user}@dates.test', 'editor', 'unused');
-         INSERT INTO entity_types (id, kb_id, key, label, color, shape) VALUES
-             ('{person}', '{kb}', 'person', 'person', '#7fd0ff', 'circle'),
-             ('{project}', '{kb}', 'project', 'project', '#7fd0ff', 'circle'),
-             ('{company}', '{kb}', 'organization', 'organization', '#7fd0ff', 'circle');
-         INSERT INTO relation_types (id, kb_id, key, label, temporal, inverse_functional) VALUES
-             ('{leads}', '{kb}', 'leads', 'leads', 'state', TRUE),
-             ('{advises}', '{kb}', 'advises', 'advises', 'state', FALSE);
-         INSERT INTO relation_types (id, kb_id, key, label, temporal, functional) VALUES
-             ('{employer}', '{kb}', 'employer', 'employer', 'state', TRUE);
+              VALUES (UUID_TO_BIN('{user}'),UUID_TO_BIN('{org}'), '{user}@dates.test', 'editor', 'unused');
+         INSERT INTO entity_types (id, kb_id, `key`, label, color, shape) VALUES
+             (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'), 'person', 'person', '#7fd0ff', 'circle'),
+             (UUID_TO_BIN('{project}'),UUID_TO_BIN('{kb}'), 'project', 'project', '#7fd0ff', 'circle'),
+             (UUID_TO_BIN('{company}'),UUID_TO_BIN('{kb}'), 'organization', 'organization', '#7fd0ff', 'circle');
+         INSERT INTO relation_types (id, kb_id, `key`, label, temporal, inverse_functional) VALUES
+             (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'), 'leads', 'leads', 'state', TRUE),
+             (UUID_TO_BIN('{advises}'),UUID_TO_BIN('{kb}'), 'advises', 'advises', 'state', FALSE);
+         INSERT INTO relation_types (id, kb_id, `key`, label, temporal, functional) VALUES
+             (UUID_TO_BIN('{employer}'),UUID_TO_BIN('{kb}'), 'employer', 'employer', 'state', TRUE);
          INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-             ('{zhang}', '{kb}', '{person}', 'Zhang San'), ('{li}', '{kb}', '{person}', 'Li Si'),
-             ('{zhou}', '{kb}', '{person}', 'Zhou Qi'), ('{wang}', '{kb}', '{person}', 'Wang Wu'),
-             ('{aurora}', '{kb}', '{project}', 'Aurora'),
-             ('{acme}', '{kb}', '{company}', 'Acme'), ('{globex}', '{kb}', '{company}', 'Globex');"
+             (UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Zhang San'), (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Li Si'),
+             (UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Zhou Qi'), (UUID_TO_BIN('{wang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Wang Wu'),
+             (UUID_TO_BIN('{aurora}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'), 'Aurora'),
+             (UUID_TO_BIN('{acme}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Acme'), (UUID_TO_BIN('{globex}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{company}'), 'Globex');"
     ))
     .execute(&pool)
     .await?;
@@ -117,7 +117,7 @@ async fn a_fact_says_where_its_dates_came_from() -> anyhow::Result<()> {
         let li_row = fact(li, leads, since("2024-07-05")).await?;
         let zhou_row = fact(zhou, leads, since("2025-09-01")).await?;
         let before_close: DateTime<Utc> =
-            sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+            sqlx::query_scalar("SELECT now(6)").fetch_one(&pool).await?;
         utopia_store::temporal::reconcile_moved_facts(&pool, kb, &[li_row, zhou_row]).await?;
 
         // 王五换了雇主：一个人同时只有一个雇主（functional），对账把 Acme 那段关在换的那天
@@ -300,7 +300,7 @@ async fn a_fact_says_where_its_dates_came_from() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -315,24 +315,24 @@ async fn a_closer_is_the_row_the_timeline_closed_with() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let ids: Vec<Uuid> = (0..12).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, person, project, leads) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
     let (li, zhou, sun, qian, aurora, helios) = (ids[6], ids[7], ids[8], ids[9], ids[10], ids[11]);
     // Only locally generated UUIDs are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations (id, name) VALUES ('{org}', 'closers');
-         INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'closers');
-         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', 'closers');
-         INSERT INTO entity_types (id, kb_id, key, label, color, shape) VALUES
-             ('{person}', '{kb}', 'person', 'person', '#7fd0ff', 'circle'),
-             ('{project}', '{kb}', 'project', 'project', '#7fd0ff', 'circle');
-         INSERT INTO relation_types (id, kb_id, key, label, temporal, inverse_functional)
-              VALUES ('{leads}', '{kb}', 'leads', 'leads', 'state', TRUE);
+        "INSERT INTO organizations (id, name) VALUES (UUID_TO_BIN('{org}'), 'closers');
+         INSERT INTO workspaces (id, org_id, name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'), 'closers');
+         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'), 'closers');
+         INSERT INTO entity_types (id, kb_id, `key`, label, color, shape) VALUES
+             (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'), 'person', 'person', '#7fd0ff', 'circle'),
+             (UUID_TO_BIN('{project}'),UUID_TO_BIN('{kb}'), 'project', 'project', '#7fd0ff', 'circle');
+         INSERT INTO relation_types (id, kb_id, `key`, label, temporal, inverse_functional)
+              VALUES (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'), 'leads', 'leads', 'state', TRUE);
          INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES
-             ('{li}', '{kb}', '{person}', 'Li Si'), ('{zhou}', '{kb}', '{person}', 'Zhou Qi'),
-             ('{sun}', '{kb}', '{person}', 'Sun Ba'), ('{qian}', '{kb}', '{person}', 'Qian Qi'),
-             ('{aurora}', '{kb}', '{project}', 'Aurora'), ('{helios}', '{kb}', '{project}', 'Helios');"
+             (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Li Si'), (UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Zhou Qi'),
+             (UUID_TO_BIN('{sun}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Sun Ba'), (UUID_TO_BIN('{qian}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'), 'Qian Qi'),
+             (UUID_TO_BIN('{aurora}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'), 'Aurora'), (UUID_TO_BIN('{helios}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'), 'Helios');"
     ))
     .execute(&pool)
     .await?;
@@ -350,7 +350,7 @@ async fn a_closer_is_the_row_the_timeline_closed_with() -> anyhow::Result<()> {
             let pool = pool.clone();
             async move {
                 sqlx::query_scalar::<_, Uuid>(
-                    "SELECT id FROM facts WHERE kb_id = $1 AND subject_id = $2 AND object_id = $3
+                    "SELECT id FROM facts WHERE kb_id = ? AND subject_id = ? AND object_id = ?
                         AND invalidated_at IS NULL",
                 )
                 .bind(kb)
@@ -405,7 +405,7 @@ async fn a_closer_is_the_row_the_timeline_closed_with() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

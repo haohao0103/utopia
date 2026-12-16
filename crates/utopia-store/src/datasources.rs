@@ -2,7 +2,7 @@
 //! 查询执行时的安全闸（只读会话、SQL 解析白名单、LIMIT/超时）在 server 侧。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::DataSourceView;
 use utopia_core::{secrets, AppError, AppResult};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ fn row_to_view(
 /// 部署里全部的源。**只给系统管理员的注册台用。**
 /// 从前可挂载列表也走它，那是 0014 关掉的门——KB 侧现在走
 /// `granted_to_workspace`。
-pub async fn list(pool: &PgPool) -> AppResult<Vec<DataSourceView>> {
+pub async fn list(pool: &MySqlPool) -> AppResult<Vec<DataSourceView>> {
     let rows: Vec<DataSourceRow> = sqlx::query_as(
         "SELECT id, name, engine, conn_string, created_at, last_test_at, last_test_ok
              FROM data_sources ORDER BY name",
@@ -69,7 +69,7 @@ pub async fn list(pool: &PgPool) -> AppResult<Vec<DataSourceView>> {
 }
 
 pub async fn create(
-    pool: &PgPool,
+    pool: &MySqlPool,
     name: &str,
     engine: &str,
     conn_string: &str,
@@ -92,7 +92,7 @@ pub async fn create(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO data_sources (id, name, engine, conn_string, created_by)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(name.trim())
@@ -104,8 +104,8 @@ pub async fn create(
     Ok(id)
 }
 
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    let res = sqlx::query("DELETE FROM data_sources WHERE id = $1")
+pub async fn delete(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
+    let res = sqlx::query("DELETE FROM data_sources WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -116,9 +116,9 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
 }
 
 /// 连接串只在服务端内部流转（测试连接/查询执行）。
-pub async fn conn_string(pool: &PgPool, id: Uuid) -> AppResult<String> {
+pub async fn conn_string(pool: &MySqlPool, id: Uuid) -> AppResult<String> {
     let row: Option<(String,)> =
-        sqlx::query_as("SELECT conn_string FROM data_sources WHERE id = $1")
+        sqlx::query_as("SELECT conn_string FROM data_sources WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await?;
@@ -126,10 +126,9 @@ pub async fn conn_string(pool: &PgPool, id: Uuid) -> AppResult<String> {
     secrets::open(&conn).map_err(AppError::Other)
 }
 
-pub async fn record_test(pool: &PgPool, id: Uuid, ok: bool) -> AppResult<()> {
-    sqlx::query("UPDATE data_sources SET last_test_at = now(), last_test_ok = $2 WHERE id = $1")
-        .bind(id)
-        .bind(ok)
+pub async fn record_test(pool: &MySqlPool, id: Uuid, ok: bool) -> AppResult<()> {
+    sqlx::query("UPDATE data_sources SET last_test_at = now(6), last_test_ok = ? WHERE id = ?")
+        .bind(ok).bind(id)
         .execute(pool)
         .await?;
     Ok(())
@@ -139,10 +138,10 @@ pub async fn record_test(pool: &PgPool, id: Uuid, ok: bool) -> AppResult<()> {
 // KB 挂载
 // ---------------------------------------------------------------------------
 
-pub async fn mount(pool: &PgPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<()> {
+pub async fn mount(pool: &MySqlPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO kb_data_sources (kb_id, data_source_id) VALUES ($1, $2)
-         ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO kb_data_sources (kb_id, data_source_id) VALUES (?, ?)
+         ",
     )
     .bind(kb_id)
     .bind(data_source_id)
@@ -151,8 +150,8 @@ pub async fn mount(pool: &PgPool, kb_id: Uuid, data_source_id: Uuid) -> AppResul
     Ok(())
 }
 
-pub async fn unmount(pool: &PgPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<()> {
-    sqlx::query("DELETE FROM kb_data_sources WHERE kb_id = $1 AND data_source_id = $2")
+pub async fn unmount(pool: &MySqlPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM kb_data_sources WHERE kb_id = ? AND data_source_id = ?")
         .bind(kb_id)
         .bind(data_source_id)
         .execute(pool)
@@ -160,12 +159,12 @@ pub async fn unmount(pool: &PgPool, kb_id: Uuid, data_source_id: Uuid) -> AppRes
     Ok(())
 }
 
-pub async fn mounted(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<DataSourceView>> {
+pub async fn mounted(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<DataSourceView>> {
     let rows: Vec<DataSourceRow> = sqlx::query_as(
         "SELECT d.id, d.name, d.engine, d.conn_string, d.created_at,
                     d.last_test_at, d.last_test_ok
              FROM kb_data_sources m JOIN data_sources d ON d.id = m.data_source_id
-             WHERE m.kb_id = $1 ORDER BY d.name",
+             WHERE m.kb_id = ? ORDER BY d.name",
     )
     .bind(kb_id)
     .fetch_all(pool)
@@ -174,9 +173,9 @@ pub async fn mounted(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<DataSourceView
 }
 
 /// (engine, conn_string)：查询执行/测试/拉 schema 用（凭据不出服务端）。
-pub async fn engine_and_conn(pool: &PgPool, id: Uuid) -> AppResult<(String, String)> {
+pub async fn engine_and_conn(pool: &MySqlPool, id: Uuid) -> AppResult<(String, String)> {
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT engine, conn_string FROM data_sources WHERE id = $1")
+        sqlx::query_as("SELECT engine, conn_string FROM data_sources WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await?;
@@ -190,14 +189,14 @@ pub async fn engine_and_conn(pool: &PgPool, id: Uuid) -> AppResult<(String, Stri
 /// `datasources::list(pool)`——全部署每一个源，不过滤。于是任何库的管理员
 /// 都能把任意生产库挂进自己库，而挂上之后该库每个 Viewer 都能对它跑只读 SQL。
 pub async fn granted_to_workspace(
-    pool: &PgPool,
+    pool: &MySqlPool,
     workspace_id: Uuid,
 ) -> AppResult<Vec<DataSourceView>> {
     let rows: Vec<DataSourceRow> = sqlx::query_as(
         "SELECT d.id, d.name, d.engine, d.conn_string, d.created_at,
                 d.last_test_at, d.last_test_ok
            FROM data_source_grants g JOIN data_sources d ON d.id = g.data_source_id
-          WHERE g.workspace_id = $1 ORDER BY d.name",
+          WHERE g.workspace_id = ? ORDER BY d.name",
     )
     .bind(workspace_id)
     .fetch_all(pool)
@@ -207,13 +206,13 @@ pub async fn granted_to_workspace(
 
 /// 这个源授权给了哪些工作区。管理台读它。
 pub async fn grants_for_source(
-    pool: &PgPool,
+    pool: &MySqlPool,
     data_source_id: Uuid,
 ) -> AppResult<Vec<(Uuid, String)>> {
     Ok(sqlx::query_as(
         "SELECT w.id, w.name FROM data_source_grants g
            JOIN workspaces w ON w.id = g.workspace_id
-          WHERE g.data_source_id = $1 ORDER BY w.name",
+          WHERE g.data_source_id = ? ORDER BY w.name",
     )
     .bind(data_source_id)
     .fetch_all(pool)
@@ -222,14 +221,14 @@ pub async fn grants_for_source(
 
 /// 授权一个工作区用这个源。幂等。
 pub async fn grant(
-    pool: &PgPool,
+    pool: &MySqlPool,
     data_source_id: Uuid,
     workspace_id: Uuid,
     actor: Uuid,
 ) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO data_source_grants (data_source_id, workspace_id, granted_by)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO data_source_grants (data_source_id, workspace_id, granted_by)
+         VALUES (?, ?, ?) ",
     )
     .bind(data_source_id)
     .bind(workspace_id)
@@ -246,19 +245,19 @@ pub async fn grant(
 ///
 /// 一个事务里做完：两条 DELETE 之间如果崩了，留下的正是「无授权却挂着」那种
 /// 状态，而那恰恰是这条迁移要消灭的东西。
-pub async fn revoke(pool: &PgPool, data_source_id: Uuid, workspace_id: Uuid) -> AppResult<u64> {
+pub async fn revoke(pool: &MySqlPool, data_source_id: Uuid, workspace_id: Uuid) -> AppResult<u64> {
     let mut tx = pool.begin().await?;
     let unmounted = sqlx::query(
         "DELETE FROM kb_data_sources
-          WHERE data_source_id = $1
-            AND kb_id IN (SELECT id FROM knowledge_bases WHERE workspace_id = $2)",
+          WHERE data_source_id = ?
+            AND kb_id IN (SELECT id FROM knowledge_bases WHERE workspace_id = ?)",
     )
     .bind(data_source_id)
     .bind(workspace_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    sqlx::query("DELETE FROM data_source_grants WHERE data_source_id = $1 AND workspace_id = $2")
+    sqlx::query("DELETE FROM data_source_grants WHERE data_source_id = ? AND workspace_id = ?")
         .bind(data_source_id)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -269,11 +268,11 @@ pub async fn revoke(pool: &PgPool, data_source_id: Uuid, workspace_id: Uuid) -> 
 
 /// 这个源对这个知识库是不是授权过的。**挂载前必查**——守卫不能只在列表那一侧：
 /// 列表过滤挡的是「看得见」，而挂载端点是照着 id 调的，谁都能自己拼一个。
-pub async fn is_granted(pool: &PgPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<bool> {
+pub async fn is_granted(pool: &MySqlPool, kb_id: Uuid, data_source_id: Uuid) -> AppResult<bool> {
     let found: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM data_source_grants g
            JOIN knowledge_bases kb ON kb.workspace_id = g.workspace_id
-          WHERE kb.id = $1 AND g.data_source_id = $2",
+          WHERE kb.id = ? AND g.data_source_id = ?",
     )
     .bind(kb_id)
     .bind(data_source_id)

@@ -14,6 +14,8 @@
 -- `marks_asked_at` 是对齐器问过这一格的时刻：随绑到状态的判定一起问，或给这一列之前绑上的
 -- 签名补问一次。问过、两票没说出同一个值的，不再问，列进对齐队列等人。NULL = 没问过
 -- （这一列之前的判定、人的判定、不是状态的属性）。
-ALTER TABLE phrase_bindings
-    ADD COLUMN marks TEXT CHECK (marks IN ('start', 'end', 'none')),
-    ADD COLUMN marks_asked_at TIMESTAMPTZ;
+ALTER TABLE phrase_bindings ADD COLUMN marks VARCHAR(255) ;
+
+ALTER TABLE phrase_bindings ADD COLUMN marks_asked_at DATETIME(6);
+
+ALTER TABLE phrase_bindings ADD CONSTRAINT phrase_bindings_marks_check CHECK (marks IN ('start', 'end', 'none'));

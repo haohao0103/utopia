@@ -8,7 +8,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::documents;
 use uuid::Uuid;
 
@@ -19,17 +19,26 @@ async fn version_repair_records_only_unversioned_retained_originals() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let mut tx = pool.begin().await?;
     // Temp copies retain the real migrated column types and checks. The repair
     // deliberately scans all documents; it must not touch concurrent fixtures.
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL) ON COMMIT DROP;
-         CREATE TEMP TABLE document_versions (LIKE public.document_versions INCLUDING ALL) ON COMMIT DROP;",
-    )
-    .execute(&mut *tx)
-    .await?;
+    // OB 没有 `LIKE … INCLUDING ALL`，也没有 `ON COMMIT DROP`：临时表按会话存在，
+    // 用完自己丢掉，否则连接回池后它会一直遮住真表。
+    // 副本不能跟真表同名：`CREATE TEMPORARY TABLE documents LIKE documents` 在 OB 上
+    // 直接报 1066 Not unique table/alias（同名的两张表它分不开），所以换个名字建，
+    // 迁移文本里的表名跟着换——修复语句本身一个字不动
+    const DOCS: &str = "tmp_documents";
+    const VERSIONS: &str = "tmp_document_versions";
+    for (table, like) in [(DOCS, "documents"), (VERSIONS, "document_versions")] {
+        sqlx::query(&format!("DROP TEMPORARY TABLE IF EXISTS {table}"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(&format!("CREATE TEMPORARY TABLE {table} LIKE {like}"))
+            .execute(&mut *tx)
+            .await?;
+    }
     let (current, recorded, purged, kb, version_id) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -38,41 +47,53 @@ async fn version_repair_records_only_unversioned_retained_originals() -> anyhow:
         Uuid::now_v7(),
     );
     let written = Utc.with_ymd_and_hms(2024, 2, 29, 0, 0, 0).unwrap();
-    sqlx::query(
-        "INSERT INTO documents(id,kb_id,filename,sha256,size_bytes,doc_time,doc_time_source,purged_at)
-         VALUES ($1,$4,'current.txt','current',7,$5,'content',NULL),
-                ($2,$4,'recorded.txt','current-2',9,NULL,'none',NULL),
-                ($3,$4,'purged.txt','purged',6,NULL,'none',now())",
-    )
-    .bind(current).bind(recorded).bind(purged).bind(kb).bind(written)
+    sqlx::query(&format!(
+        "INSERT INTO {DOCS}(id,kb_id,filename,sha256,size_bytes,doc_time,doc_time_source,purged_at)
+         VALUES (?,?,'current.txt','current',7,?,'content',NULL),
+                (?,?,'recorded.txt','current-2',9,NULL,'none',NULL),
+                (?,?,'purged.txt','purged',6,NULL,'none',now(6))",
+    ))
+    .bind(current).bind((kb).clone()).bind(written).bind(recorded).bind((kb).clone()).bind(purged).bind((kb).clone())
     .execute(&mut *tx).await?;
-    sqlx::query(
-        "INSERT INTO document_versions(id,document_id,version,sha256,size_bytes,ingested_at)
-         VALUES ($1,$2,3,'historical',4,'2020-01-01T00:00:00Z')",
-    )
+    sqlx::query(&format!(
+        "INSERT INTO {VERSIONS}(id,document_id,version,sha256,size_bytes,ingested_at)
+         VALUES (?,?,3,'historical',4,'2020-01-01T00:00:00Z')",
+    ))
     .bind(version_id)
     .bind(recorded)
     .execute(&mut *tx)
     .await?;
-    let migration =
-        include_str!("../../../../migrations/0111_an_uploaded_original_has_a_version.sql");
+    let migration = include_str!("../../../../migrations/0111_an_uploaded_original_has_a_version.sql")
+        .replace("documents", DOCS)
+        .replace("document_versions", VERSIONS);
+    // OB 没有 transaction_timestamp()：先取这一刻，补出来的版本记的是它之后
+    let started: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT now(6)")
+        .fetch_one(&mut *tx)
+        .await?;
     for _ in 0..2 {
-        sqlx::raw_sql(migration).execute(&mut *tx).await?;
+        sqlx::raw_sql(&migration).execute(&mut *tx).await?;
     }
-    let current_version: (i32, String, i64, Option<chrono::DateTime<Utc>>, bool) = sqlx::query_as(
-        "SELECT version,sha256,size_bytes,doc_time,ingested_at>=transaction_timestamp()
-         FROM document_versions WHERE document_id=$1",
-    )
+    let (version, sha256, size_bytes, doc_time, ingested_at): (
+        i32,
+        String,
+        i64,
+        Option<chrono::DateTime<Utc>>,
+        chrono::DateTime<Utc>,
+    ) = sqlx::query_as(&format!(
+        "SELECT version,sha256,size_bytes,doc_time,ingested_at
+         FROM {VERSIONS} WHERE document_id=?",
+    ))
     .bind(current)
     .fetch_one(&mut *tx)
     .await?;
     assert_eq!(
-        current_version,
-        (1, "current".into(), 7, Some(written), true)
+        (version, sha256.as_str(), size_bytes, doc_time),
+        (1, "current", 7, Some(written))
     );
-    let versions: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(
-        "SELECT id,document_id,version,sha256 FROM document_versions WHERE document_id<>$1",
-    )
+    assert!(ingested_at >= started, "补出来的版本记的是此刻");
+    let versions: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(&format!(
+        "SELECT id,document_id,version,sha256 FROM {VERSIONS} WHERE document_id<>?",
+    ))
     .bind(current)
     .fetch_all(&mut *tx)
     .await?;
@@ -80,35 +101,40 @@ async fn version_repair_records_only_unversioned_retained_originals() -> anyhow:
         versions,
         vec![(version_id, recorded, 3, "historical".into())]
     );
+    for table in [DOCS, VERSIONS] {
+        sqlx::query(&format!("DROP TEMPORARY TABLE IF EXISTS {table}"))
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.rollback().await?;
     Ok(())
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws, kb, src) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, ?)")
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, ?)")
         .bind(ws)
         .bind(org)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, ?)")
         .bind(kb)
         .bind(ws)
         .bind(ORG)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, '临时来源')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, '临时来源', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
@@ -121,8 +147,8 @@ async fn an_undated_document_has_no_date_from_any_writer() -> anyhow::Result<()>
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -243,7 +269,7 @@ async fn an_undated_document_has_no_date_from_any_writer() -> anyhow::Result<()>
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;

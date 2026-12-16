@@ -1,5 +1,5 @@
 //! 签名的陈述数和例句名额不随证据条数增长。
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{graph, phrase_bindings};
 use uuid::Uuid;
 
@@ -8,21 +8,21 @@ async fn multiple_evidence_does_not_multiply_statements_or_examples() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'signature-evidence')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'signature-evidence')")
         .bind(org)
         .execute(&pool)
         .await?;
     let result = async {
-        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'signature-evidence')")
+        sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'signature-evidence')")
             .bind(ws)
             .bind(org)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'signature-evidence')",
+            "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'signature-evidence')",
         )
         .bind(kb)
         .bind(ws)
@@ -77,13 +77,11 @@ async fn multiple_evidence_does_not_multiply_statements_or_examples() -> anyhow:
             } else {
                 "前言。甲向买方供货。后记"
             };
-            sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES($1,$2,$3,$3)")
-                .bind(doc)
-                .bind(kb)
-                .bind(doc.to_string())
+            sqlx::query("INSERT INTO documents(id,kb_id,filename,sha256) VALUES(?,?,?,?)")
+                .bind(doc).bind(kb).bind((doc.to_string()).clone()).bind((doc.to_string()).clone())
                 .execute(&pool)
                 .await?;
-            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,0,$4)")
+            sqlx::query("INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,0,?)")
                 .bind(chunk)
                 .bind(kb)
                 .bind(doc)
@@ -133,7 +131,7 @@ async fn multiple_evidence_does_not_multiply_statements_or_examples() -> anyhow:
                 "statements without evidence remain eligible"
             );
         }
-        sqlx::query("UPDATE facts SET invalidated_at=now() WHERE id=$1")
+        sqlx::query("UPDATE facts SET invalidated_at=now(6) WHERE id=?")
             .bind(statements[0])
             .execute(&pool)
             .await?;
@@ -143,7 +141,7 @@ async fn multiple_evidence_does_not_multiply_statements_or_examples() -> anyhow:
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

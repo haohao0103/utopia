@@ -12,7 +12,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ struct Fixture {
     reports_to: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, user, part_of, reports_to) = (
         Uuid::now_v7(),
@@ -35,17 +35,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'cycle-key-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'cycle-key-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'cycle-key-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'cycle-key-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'cycle-key-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'cycle-key-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -53,7 +53,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, password_hash, display_name)
-         VALUES ($1, $2, $3, '', 'Cycle Key Reviewer')",
+         VALUES (?, ?, ?, '', 'Cycle Key Reviewer')",
     )
     .bind(user)
     .bind(org)
@@ -61,20 +61,18 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal, is_transitive, is_asymmetric)
-         VALUES ($1, $2, 'part_of', 'part_of', 'state', TRUE, FALSE),
-                ($3, $2, 'reports_to', 'reports_to', 'state', FALSE, TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, is_transitive, is_asymmetric)
+         VALUES (?, ?, 'part_of', 'part_of', 'state', TRUE, FALSE),
+                (?, ?, 'reports_to', 'reports_to', 'state', FALSE, TRUE)",
     )
-    .bind(part_of)
-    .bind(kb)
-    .bind(reports_to)
+    .bind(part_of).bind((kb).clone()).bind(reports_to).bind((kb).clone())
     .execute(pool)
     .await?;
     Ok(Fixture {
@@ -87,10 +85,10 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -102,11 +100,11 @@ async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> 
 }
 
 /// 一条从此刻起一直成立的事实：大家同时成立，这里只问形状
-async fn fact(pool: &PgPool, f: &Fixture, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, f: &Fixture, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -120,12 +118,12 @@ async fn fact(pool: &PgPool, f: &Fixture, s: Uuid, p: Uuid, o: Uuid) -> anyhow::
 
 /// 环行：(id, path, status, resolution)，按 path 排
 async fn cycle_rows(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
-) -> anyhow::Result<Vec<(Uuid, Vec<Uuid>, String, Option<String>)>> {
+) -> anyhow::Result<Vec<(Uuid, sqlx::types::Json<Vec<Uuid>>, String, Option<String>)>> {
     Ok(sqlx::query_as(
         "SELECT id, path, status, resolution FROM axiom_violations
-          WHERE kb_id = $1 AND kind = 'cycle' ORDER BY path",
+          WHERE kb_id = ? AND kind = 'cycle' ORDER BY path",
     )
     .bind(f.kb)
     .fetch_all(pool)
@@ -137,7 +135,7 @@ async fn two_cycles_sharing_their_ends_are_two_rows() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
@@ -162,7 +160,7 @@ async fn two_cycles_sharing_their_ends_are_two_rows() -> anyhow::Result<()> {
         assert_eq!(first.found, 2);
         assert_eq!(first.inserted, 2, "两个环各插一行，不是一行被另一行覆盖");
         let rows = cycle_rows(&pool, &f).await?;
-        let paths: Vec<Vec<Uuid>> = rows.iter().map(|r| r.1.clone()).collect();
+        let paths: Vec<Vec<Uuid>> = rows.iter().map(|r| r.1 .0.clone()).collect();
         assert_eq!(paths, vec![via_c.clone(), via_d.clone()]);
         for _ in 0..3 {
             let again = reasoning::run(&pool, f.kb).await?;
@@ -186,7 +184,7 @@ async fn two_cycles_sharing_their_ends_are_two_rows() -> anyhow::Result<()> {
         assert_eq!(
             (
                 rows[0].0,
-                &rows[0].1,
+                &rows[0].1 .0,
                 rows[0].2.as_str(),
                 rows[0].3.as_deref()
             ),
@@ -215,7 +213,7 @@ async fn two_cycles_sharing_their_ends_are_two_rows() -> anyhow::Result<()> {
         assert_eq!(again.inserted, 0);
         let pair: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT left_fact, right_fact FROM axiom_violations
-              WHERE kb_id = $1 AND kind = 'asymmetry'",
+              WHERE kb_id = ? AND kind = 'asymmetry'",
         )
         .bind(f.kb)
         .fetch_all(&pool)
@@ -224,11 +222,11 @@ async fn two_cycles_sharing_their_ends_are_two_rows() -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

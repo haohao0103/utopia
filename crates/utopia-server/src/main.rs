@@ -128,10 +128,10 @@ async fn main() -> anyhow::Result<()> {
     let migration_url = cfg.migration_url().to_string();
     let separate_migration_role = cfg.migration_url.is_some();
     {
-        let mig_pool = utopia_store::db::connect(&migration_url, Some(2))
+        let mig_pool = utopia_store::db::connect_mysql(&migration_url, Some(2))
             .await
             .map_err(explain_db_error)?;
-        utopia_store::db::migrate(&mig_pool).await?;
+        utopia_store::db::migrate_mysql(&mig_pool).await?;
         mig_pool.close().await;
     }
     if separate_migration_role {
@@ -140,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("数据库迁移完成");
     }
 
-    let pool = utopia_store::db::connect(&cfg.database_url, cfg.db_max_connections)
+    let pool = utopia_store::db::connect_mysql(&cfg.database_url, cfg.db_max_connections)
         .await
         .map_err(explain_db_error)?;
 
@@ -370,7 +370,7 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// 失败只告警不阻断启动：检索退化成「暂时搜不到」，而整个服务起不来是更坏的
 /// 结果。日志里那一行说清了发生什么，下次重启还会再试。
-async fn reindex_if_empty(pool: &sqlx::PgPool, search: &SearchIndex, index_dir: &std::path::Path) {
+async fn reindex_if_empty(pool: &sqlx::MySqlPool, search: &SearchIndex, index_dir: &std::path::Path) {
     if !search.is_empty() {
         return;
     }

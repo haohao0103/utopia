@@ -5,7 +5,7 @@
 //! 公理的态度同一条线。
 
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -13,9 +13,9 @@ use uuid::Uuid;
 ///
 /// **按需建，不在建库时铺。** 一个从不写规则的库不该多出一个它看不懂的谓词
 /// ——与 #231 给 `metric` / `dimension` 做的选择一致。
-pub async fn ensure_is_a(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
+pub async fn ensure_is_a(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Uuid> {
     if let Some((id,)) =
-        sqlx::query_as::<_, (Uuid,)>("SELECT id FROM relation_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as::<_, (Uuid,)>("SELECT id FROM relation_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(IS_A)
             .fetch_optional(pool)
@@ -25,9 +25,9 @@ pub async fn ensure_is_a(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
     }
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, builtin, description)
-         VALUES ($1, $2, $3, 'is a', 'attribute', 'text', TRUE, $4)
-         ON CONFLICT (kb_id, key) DO NOTHING",
+        "INSERT IGNORE INTO relation_types (id, kb_id, `key`, label, kind, datatype, builtin, description)
+         VALUES (?, ?, ?, 'is a', 'attribute', 'text', TRUE, ?)
+         ",
     )
     .bind(id)
     .bind(kb_id)
@@ -37,7 +37,7 @@ pub async fn ensure_is_a(pool: &PgPool, kb_id: Uuid) -> AppResult<Uuid> {
     .await?;
     // ON CONFLICT 命中说明并发建过了，取回那一条
     let (id,): (Uuid,) =
-        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = $1 AND key = $2")
+        sqlx::query_as("SELECT id FROM relation_types WHERE kb_id = ? AND `key` = ?")
             .bind(kb_id)
             .bind(IS_A)
             .fetch_one(pool)
@@ -117,7 +117,7 @@ fn validate_name(name: &str) -> AppResult<&str> {
 /// 结论的两种形状各自完整——库里的 CHECK 是最后一道，报错信息却是给人看的。
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     name: &str,
     description: &str,
@@ -172,7 +172,7 @@ pub async fn create(
              (id, kb_id, name, description, subject_type_id, conclusion,
               conclude_type_id, conclude_predicate_id, conclude_value, conclude_expr,
               join_predicate_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -220,7 +220,7 @@ pub struct ConclusionInput {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     rule_id: Uuid,
     name: Option<&str>,
@@ -240,10 +240,10 @@ pub async fn update(
         let (old_conclusion, old_join) = sqlx::query_as::<_, (String, Option<Uuid>)>(
             "SELECT conclusion, join_predicate_id
                FROM attribute_rules
-              WHERE id = $2 AND kb_id = $1",
+              WHERE id = ? AND kb_id = ?",
         )
-        .bind(kb_id)
         .bind(rule_id)
+        .bind(kb_id)
         .fetch_optional(pool)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -268,36 +268,26 @@ pub async fn update(
         // 不够用：把 typing 改成 attribute 要把 conclude_type_id 置回 NULL，
         // 而 COALESCE 恰恰做不到「显式清空」
         "UPDATE attribute_rules
-            SET name = COALESCE($3, name),
-                description = COALESCE($4, description),
-                enabled = COALESCE($5, enabled),
-                conclusion = COALESCE($6, conclusion),
-                conclude_type_id      = CASE WHEN $6 IS NULL THEN conclude_type_id      ELSE $7 END,
-                conclude_predicate_id = CASE WHEN $6 IS NULL THEN conclude_predicate_id ELSE $8 END,
-                conclude_value        = CASE WHEN $6 IS NULL THEN conclude_value        ELSE $9 END,
-                conclude_expr         = CASE WHEN $6 IS NULL THEN conclude_expr         ELSE $10 END,
-                join_predicate_id     = CASE WHEN $6 IS NULL THEN join_predicate_id     ELSE $11 END,
-                updated_at = now()
-          WHERE id = $2 AND kb_id = $1",
+            SET name = COALESCE(?, name),
+                description = COALESCE(?, description),
+                enabled = COALESCE(?, enabled),
+                conclusion = COALESCE(?, conclusion),
+                conclude_type_id      = CASE WHEN ? IS NULL THEN conclude_type_id      ELSE ? END,
+                conclude_predicate_id = CASE WHEN ? IS NULL THEN conclude_predicate_id ELSE ? END,
+                conclude_value        = CASE WHEN ? IS NULL THEN conclude_value        ELSE ? END,
+                conclude_expr         = CASE WHEN ? IS NULL THEN conclude_expr         ELSE ? END,
+                join_predicate_id     = CASE WHEN ? IS NULL THEN join_predicate_id     ELSE ? END,
+                updated_at = now(6)
+          WHERE id = ? AND kb_id = ?",
     )
-    .bind(kb_id)
-    .bind(rule_id)
-    .bind(name)
-    .bind(description.map(str::trim))
-    .bind(enabled)
-    .bind(conclusion.map(|c| c.kind.as_str()))
-    .bind(conclusion.and_then(|c| c.type_id))
-    .bind(conclusion.and_then(|c| c.predicate_id))
-    .bind(conclusion.and_then(|c| c.value.clone()))
-    .bind(conclusion.and_then(|c| c.expr.clone()))
-    .bind(conclusion.and_then(|c| c.join_predicate_id))
+    .bind(name).bind(description.map(str::trim)).bind(enabled).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.and_then(|c| c.type_id)).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.and_then(|c| c.predicate_id)).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.and_then(|c| c.value.clone())).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.and_then(|c| c.expr.clone())).bind(conclusion.map(|c| c.kind.as_str())).bind(conclusion.and_then(|c| c.join_predicate_id)).bind(rule_id).bind(kb_id)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
     if let Some(cs) = conditions {
-        sqlx::query("DELETE FROM attribute_rule_conditions WHERE rule_id = $1")
+        sqlx::query("DELETE FROM attribute_rule_conditions WHERE rule_id = ?")
             .bind(rule_id)
             .execute(&mut *tx)
             .await?;
@@ -309,7 +299,7 @@ pub async fn update(
             "SELECT EXISTS (
                  SELECT 1 FROM attribute_rules r
                  JOIN attribute_rule_conditions c ON c.rule_id = r.id
-                 WHERE r.kb_id = $1 AND r.id = $2
+                 WHERE r.kb_id = ? AND r.id = ?
                    AND r.join_predicate_id IS NULL AND c.subject_side = 'y'
              )",
         )
@@ -335,37 +325,36 @@ pub async fn update(
 ///
 /// **与迁移 0076 里回填第 1 版的表达式一字不差**：版本变没变是拿这份 JSON 比出来的，
 /// 两处形状不一样就会把没改的规则也开成新版本
-const DEFINITION_SQL: &str = "jsonb_build_object(
-           'subject_type_id', r.subject_type_id,
+const DEFINITION_SQL: &str = "JSON_OBJECT(
+           'subject_type_id', BIN_TO_UUID(r.subject_type_id),
            'conclusion', r.conclusion,
-           'conclude_type_id', r.conclude_type_id,
-           'conclude_predicate_id', r.conclude_predicate_id,
+           'conclude_type_id', BIN_TO_UUID(r.conclude_type_id),
+           'conclude_predicate_id', BIN_TO_UUID(r.conclude_predicate_id),
            'conclude_value', r.conclude_value,
            'conclude_expr', r.conclude_expr,
-           'join_predicate_id', r.join_predicate_id,
-           'conditions', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'join_predicate_id', BIN_TO_UUID(r.join_predicate_id),
+           'conditions', COALESCE((SELECT CAST(CONCAT('[', GROUP_CONCAT(JSON_OBJECT(
                    'group', c.group_seq, 'seq', c.seq, 'side', c.subject_side,
-                   'predicate_id', c.predicate_id, 'op', c.op, 'operand', c.operand)
-                   ORDER BY c.group_seq, c.seq)
-               FROM attribute_rule_conditions c WHERE c.rule_id = r.id), '[]'::jsonb))";
+                   'predicate_id', BIN_TO_UUID(c.predicate_id), 'op', c.op, 'operand', c.operand) ORDER BY c.group_seq, c.seq SEPARATOR ','), ']') AS JSON)
+               FROM attribute_rule_conditions c WHERE c.rule_id = r.id), CAST('[]' AS JSON)))";
 
 /// 定义变了就开新版本：关掉当前的，序号加一。没变什么都不做。回当前版本的 id。
 ///
 /// 在写规则的同一个事务里跑：定义和它的版本要么一起落，要么一起不落
 async fn record_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     kb_id: Uuid,
     rule_id: Uuid,
 ) -> AppResult<Uuid> {
     let now: serde_json::Value = sqlx::query_scalar(&format!(
-        "SELECT {DEFINITION_SQL} FROM attribute_rules r WHERE r.id = $1"
+        "SELECT {DEFINITION_SQL} FROM attribute_rules r WHERE r.id = ?"
     ))
     .bind(rule_id)
     .fetch_one(&mut **tx)
     .await?;
     let current: Option<(Uuid, i32, serde_json::Value)> = sqlx::query_as(
         "SELECT id, seq, definition FROM attribute_rule_versions
-          WHERE rule_id = $1 AND superseded_at IS NULL",
+          WHERE rule_id = ? AND superseded_at IS NULL",
     )
     .bind(rule_id)
     .fetch_optional(&mut **tx)
@@ -373,7 +362,7 @@ async fn record_version(
     let seq = match current {
         Some((id, _, definition)) if definition == now => return Ok(id),
         Some((id, seq, _)) => {
-            sqlx::query("UPDATE attribute_rule_versions SET superseded_at = now() WHERE id = $1")
+            sqlx::query("UPDATE attribute_rule_versions SET superseded_at = now(6) WHERE id = ?")
                 .bind(id)
                 .execute(&mut **tx)
                 .await?;
@@ -384,7 +373,7 @@ async fn record_version(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO attribute_rule_versions (id, kb_id, rule_id, seq, definition)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb_id)
@@ -410,7 +399,7 @@ type VersionRow = (
 /// 结论条数，和定义里提到的类与谓词的标签——历史里的 id 可能已经改名甚至删掉，
 /// 标签按现在能查到的给，查不到的界面显示 id
 pub async fn versions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     rule_id: Uuid,
 ) -> AppResult<Vec<serde_json::Value>> {
@@ -419,7 +408,7 @@ pub async fn versions(
                 (SELECT count(*) FROM derived_facts d
                   WHERE d.attribute_rule_version_id = v.id AND d.invalidated_at IS NULL)
            FROM attribute_rule_versions v
-          WHERE v.kb_id = $1 AND v.rule_id = $2
+          WHERE v.kb_id = ? AND v.rule_id = ?
           ORDER BY v.seq DESC",
     )
     .bind(kb_id)
@@ -429,9 +418,8 @@ pub async fn versions(
     if rows.is_empty() {
         // 规则不存在，或不在这个库：两者对调用方都是 404
         let known: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM attribute_rules WHERE id = $2 AND kb_id = $1")
-                .bind(kb_id)
-                .bind(rule_id)
+            sqlx::query_scalar("SELECT id FROM attribute_rules WHERE id = ? AND kb_id = ?")
+                .bind(rule_id).bind(kb_id)
                 .fetch_optional(pool)
                 .await?;
         if known.is_none() {
@@ -462,8 +450,8 @@ pub async fn versions(
             continue;
         }
         let found: Vec<(Uuid, String)> =
-            sqlx::query_as(&format!("SELECT id, label FROM {table} WHERE id = ANY($1)"))
-                .bind(&ids)
+            sqlx::query_as(&format!("SELECT id, label FROM {table} WHERE id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)"))
+                .bind(crate::json_array(&&ids))
                 .fetch_all(pool)
                 .await?;
         for (id, label) in found {
@@ -490,10 +478,9 @@ pub async fn versions(
 
 /// 删一条规则。它推出来的派生行随 `ON DELETE CASCADE` 一起走——**规则没了，
 /// 凭它得出的结论就没有依据了**，留着无从解释。
-pub async fn delete(pool: &PgPool, kb_id: Uuid, rule_id: Uuid) -> AppResult<()> {
-    let res = sqlx::query("DELETE FROM attribute_rules WHERE id = $2 AND kb_id = $1")
-        .bind(kb_id)
-        .bind(rule_id)
+pub async fn delete(pool: &MySqlPool, kb_id: Uuid, rule_id: Uuid) -> AppResult<()> {
+    let res = sqlx::query("DELETE FROM attribute_rules WHERE id = ? AND kb_id = ?")
+        .bind(rule_id).bind(kb_id)
         .execute(pool)
         .await?;
     if res.rows_affected() == 0 {
@@ -503,7 +490,7 @@ pub async fn delete(pool: &PgPool, kb_id: Uuid, rule_id: Uuid) -> AppResult<()> 
 }
 
 /// 列出规则，连同条件与「现在推出了多少条」。
-pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<serde_json::Value>> {
+pub async fn list(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<serde_json::Value>> {
     let rules: Vec<RuleRow> = sqlx::query_as(
         "SELECT r.id, r.name, r.description, r.subject_type_id,
                 st.label AS subject_label,
@@ -522,7 +509,7 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<serde_json::Value
            LEFT JOIN entity_types ct ON ct.id = r.conclude_type_id
            LEFT JOIN relation_types cp ON cp.id = r.conclude_predicate_id
            LEFT JOIN relation_types jp ON jp.id = r.join_predicate_id
-          WHERE r.kb_id = $1
+          WHERE r.kb_id = ?
           ORDER BY r.created_at",
     )
     .bind(kb_id)
@@ -537,10 +524,10 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<serde_json::Value
                 c.subject_side
                FROM attribute_rule_conditions c
                JOIN relation_types p ON p.id = c.predicate_id
-              WHERE c.rule_id = ANY($1)
+              WHERE c.rule_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
               ORDER BY c.rule_id, c.group_seq, c.seq",
     )
-    .bind(&ids)
+    .bind(crate::json_array(&&ids))
     .fetch_all(pool)
     .await?;
 
@@ -590,7 +577,7 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<serde_json::Value
 /// shape/depth check, then resolve every leaf in one query scoped to this base.
 /// Invalid trees or unavailable attributes are reported as unavailable, not null.
 pub async fn describe_expressions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     expressions: &[&serde_json::Value],
 ) -> AppResult<Vec<Option<String>>> {
@@ -601,10 +588,9 @@ pub async fn describe_expressions(
     let mut names = std::collections::HashMap::new();
     if !ids.is_empty() {
         let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-            "SELECT id, key, label FROM relation_types WHERE kb_id=$1 AND id=ANY($2)",
+            "SELECT id, `key`, label FROM relation_types WHERE kb_id=? AND id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)",
         )
-        .bind(kb_id)
-        .bind(&ids)
+        .bind(kb_id).bind(crate::json_array(&&ids))
         .fetch_all(pool)
         .await?;
         for (id, key, label) in rows {
@@ -667,7 +653,8 @@ type MatchRow = (
     Option<chrono::DateTime<chrono::Utc>>,
     Option<String>,
     Option<String>,
-    Vec<String>,
+    // OB 上前提是 JSON 数组（PG 的 text[]），按 JSON 读回来
+    sqlx::types::Json<Vec<String>>,
 );
 
 /// 一条规则此刻标了哪些实体。
@@ -675,7 +662,7 @@ type MatchRow = (
 /// **规则卡片上那个数字要点得动**：二十个实体还能一个个点开看，两百个就只能
 /// 靠这份列表。前提也带回来——「凭哪几条读数」与结论本身同样是答案的一半。
 pub async fn matches(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     rule_id: Uuid,
     limit: i64,
@@ -683,7 +670,7 @@ pub async fn matches(
 ) -> AppResult<(Vec<serde_json::Value>, i64)> {
     let total: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM derived_facts d
-          WHERE d.kb_id = $1 AND d.attribute_rule_id = $2 AND d.invalidated_at IS NULL",
+          WHERE d.kb_id = ? AND d.attribute_rule_id = ? AND d.invalidated_at IS NULL",
     )
     .bind(kb_id)
     .bind(rule_id)
@@ -696,20 +683,20 @@ pub async fn matches(
         "SELECT d.id, e.id, e.canonical_name,
                 o.id, o.canonical_name,
                 COALESCE(ct.label,
-                         d.object_value #>> '{value}',
-                         d.object_value ->> 'class'),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                         (CAST(JSON_UNQUOTE(JSON_EXTRACT(d.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs)),
                 rp.label,
                 d.valid_from, d.valid_to, d.valid_from_precision, d.valid_to_precision,
                 COALESCE(
-                    (SELECT array_agg(
-                                COALESCE(pr.label, '?') || ' = '
-                                || COALESCE(fd.object_value #>> '{value}',
-                                            fd.object_value #>> '{class}', '?')
-                                ORDER BY fd.seq)
-                       FROM derivation_premises fd
-                       LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
-                      WHERE fd.derived_fact_id = d.id),
-                    ARRAY[]::text[]
+                    (SELECT JSON_ARRAYAGG(t.x)
+                       FROM (SELECT CONCAT(COALESCE(pr.label, '?'), ' = ',
+                                           COALESCE((CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                                                    (CAST(JSON_UNQUOTE(JSON_EXTRACT(fd.object_value, '$.class')) AS CHAR) COLLATE utf8mb4_0900_as_cs), '?')) AS x
+                               FROM derivation_premises fd
+                               LEFT JOIN relation_types pr ON pr.id = fd.predicate_id
+                              WHERE fd.derived_fact_id = d.id
+                              ORDER BY fd.seq LIMIT 1000000) t),
+                    JSON_ARRAY()
                 )
            FROM derived_facts d
            JOIN entities e ON e.id = d.subject_id
@@ -717,9 +704,9 @@ pub async fn matches(
            JOIN attribute_rules ar ON ar.id = d.attribute_rule_id
            LEFT JOIN entity_types ct ON ct.id = ar.conclude_type_id
            LEFT JOIN relation_types rp ON rp.id = d.predicate_id
-          WHERE d.kb_id = $1 AND d.attribute_rule_id = $2 AND d.invalidated_at IS NULL
+          WHERE d.kb_id = ? AND d.attribute_rule_id = ? AND d.invalidated_at IS NULL
           ORDER BY e.canonical_name, d.valid_from, d.id
-          LIMIT $3 OFFSET $4",
+          LIMIT ? OFFSET ?",
     )
     .bind(kb_id)
     .bind(rule_id)
@@ -767,7 +754,7 @@ pub async fn matches(
 }
 
 async fn insert_conditions(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     rule_id: Uuid,
     conditions: &[ConditionInput],
 ) -> AppResult<()> {
@@ -778,7 +765,7 @@ async fn insert_conditions(
         sqlx::query(
             "INSERT INTO attribute_rule_conditions
                 (id, rule_id, group_seq, seq, predicate_id, op, operand, subject_side)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(Uuid::now_v7())
         .bind(rule_id)
@@ -797,7 +784,7 @@ async fn insert_conditions(
 
 /// 结论的校验。**建与改共用这一份**——分成两处写，改一次就能绕过建时的判据，
 /// 而库里的 CHECK 只会回一个约束名，读的人无从知道错在哪一格。
-async fn validate_conclusion(pool: &PgPool, kb_id: Uuid, c: &ConclusionInput) -> AppResult<()> {
+async fn validate_conclusion(pool: &MySqlPool, kb_id: Uuid, c: &ConclusionInput) -> AppResult<()> {
     match c.kind.as_str() {
         "typing" => {
             let t = c.type_id.ok_or_else(|| {
@@ -894,7 +881,7 @@ fn validate_expr(raw: &serde_json::Value) -> AppResult<Vec<Uuid>> {
 
 /// 条件的校验。**报错要说人话**：库里的 CHECK 只会回一个约束名。
 async fn validate_conditions(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     conditions: &[ConditionInput],
     joined: bool,
@@ -972,11 +959,10 @@ async fn validate_conditions(
 
 /// 条件与属性结论只能落在 kind='attribute' 的谓词上——规则读的是这个实体
 /// 自己的字面值，关系（实体到实体）不参与（0021 决策 3）。
-async fn attribute_predicate(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
+async fn attribute_predicate(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
     let row: Option<(String,)> =
-        sqlx::query_as("SELECT kind FROM relation_types WHERE id = $2 AND kb_id = $1")
-            .bind(kb_id)
-            .bind(id)
+        sqlx::query_as("SELECT kind FROM relation_types WHERE id = ? AND kb_id = ?")
+            .bind(id).bind(kb_id)
             .fetch_optional(pool)
             .await?;
     match row.as_ref().map(|(k,)| k.as_str()) {
@@ -992,11 +978,10 @@ async fn attribute_predicate(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<
     }
 }
 
-async fn relation_predicate(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
+async fn relation_predicate(pool: &MySqlPool, kb_id: Uuid, id: Uuid) -> AppResult<()> {
     let row: Option<(String,)> =
-        sqlx::query_as("SELECT kind FROM relation_types WHERE id = $2 AND kb_id = $1")
-            .bind(kb_id)
-            .bind(id)
+        sqlx::query_as("SELECT kind FROM relation_types WHERE id = ? AND kb_id = ?")
+            .bind(id).bind(kb_id)
             .fetch_optional(pool)
             .await?;
     match row.as_ref().map(|(k,)| k.as_str()) {
@@ -1029,17 +1014,17 @@ fn validate_join_shape(kind: &str, join_predicate_id: Option<Uuid>) -> AppResult
 }
 
 async fn exists(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     table: &str,
     id: Uuid,
     code: &'static str,
     message: &'static str,
 ) -> AppResult<()> {
-    let sql = format!("SELECT 1 FROM {table} WHERE id = $2 AND kb_id = $1");
+    let sql = format!("SELECT 1 FROM {table} WHERE id = ? AND kb_id = ?");
     let row: Option<(i32,)> = sqlx::query_as(&sql)
-        .bind(kb_id)
         .bind(id)
+        .bind(kb_id)
         .fetch_optional(pool)
         .await?;
     row.map(|_| ())

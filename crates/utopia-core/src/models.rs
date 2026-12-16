@@ -109,7 +109,7 @@ pub struct Document {
     pub graph_error: Option<String>,
     pub text_len: i32,
     pub chunk_count: i32,
-    pub tags: Vec<String>,
+    pub tags: Tags,
     /// 来源内的逻辑身份（相对路径 / url / rss guid / api external_id）；上传为 NULL
     pub external_key: Option<String>,
     /// watch_folder 同步时发现源文件已消失（默认保留文档，仅标记）
@@ -578,6 +578,7 @@ pub struct EntityType {
     pub builtin: bool,
     /// subClassOf 层级（公理推理 P4 点亮，编辑器先维护数据）
     /// 全部父类（subClassOf 可以有多个：FOAF 的 Person 同时是 Agent 与 SpatialThing）
+    #[sqlx(json)]
     pub parents: Vec<Uuid>,
     /// 左栏画树时挂在哪一支下。不参与语义，只管展示
     pub primary_parent: Option<Uuid>,
@@ -606,11 +607,13 @@ pub struct EntityTypeView {
     pub shape: String,
     pub builtin: bool,
     /// 全部父类（subClassOf 可以有多个：FOAF 的 Person 同时是 Agent 与 SpatialThing）
+    #[sqlx(json)]
     pub parents: Vec<Uuid>,
     /// 左栏画树时挂在哪一支下。不参与语义，只管展示
     pub primary_parent: Option<Uuid>,
     /// 与这个类互斥的类：**声明「不可能同时是」**。一致性检查据此报出
     /// 不可满足的类——一个类继承了两个互斥的祖先，就永远不可能有实例（0002）
+    #[sqlx(json)]
     pub disjoint: Vec<Uuid>,
     pub description: String,
     pub usage: i64,
@@ -639,14 +642,17 @@ pub struct RelationTypeView {
     /// relation（宾语是实体）| attribute（宾语是字面值）
     pub kind: String,
     /// 可以当主语的类。attribute 至少一个；relation 可空（未声明 = 不限）
+    #[sqlx(json)]
     pub domains: Vec<Uuid>,
     /// 可以当宾语的类。**只对 relation 有意义**——attribute 的值域是字面量类型，
     /// 落在 datatype 上
+    #[sqlx(json)]
     pub ranges: Vec<Uuid>,
     /// 这条关系的边能带哪些属性（0037）：属性定义的 id。
     /// **本体接口一直没给这一格**——0037 第一刀把它加进了 `graph::relation_types`
     /// 与前端类型，却漏了这个视图，于是本体页点开一条关系时前端读到 undefined
     /// 直接抛（`rel.qualifiers.length`）。
+    #[sqlx(json)]
     pub qualifiers: Vec<Uuid>,
     /// attribute 专用：text | number | date | bool
     pub datatype: Option<String>,
@@ -738,8 +744,10 @@ pub struct RelationType {
     /// relation（宾语是实体）| attribute（宾语是字面值，走 facts.object_value）
     pub kind: String,
     /// 可以当主语的类（多值：OWL 里一个属性有多个 rdfs:domain 是常态）
+    #[sqlx(json)]
     pub domains: Vec<Uuid>,
     /// 可以当宾语的类。只对 relation 有意义
+    #[sqlx(json)]
     pub ranges: Vec<Uuid>,
     /// attribute 专用：text | number | date | bool
     pub datatype: Option<String>,
@@ -747,6 +755,7 @@ pub struct RelationType {
     /// **这条关系的边能带哪些属性**（0037）：指向 kind='attribute' 的行。
     /// `A invested B` 上的「金额」是边自己的属性，不是第二个宾语；金额的
     /// datatype / unit / 换算全复用属性定义，只是它的 domain 是一条关系而不是一个类
+    #[sqlx(json)]
     pub qualifiers: Vec<Uuid>,
 }
 
@@ -819,6 +828,7 @@ pub struct GraphEdge {
     /// **界面并边要靠它认准来源。** 只按「同一对节点」找，会把 `contains`
     /// 挂到恰好也连着那两点的 `allied_with` 上——那条说法属于 `part_of`，
     /// 挂错的结果看着完全正常，正是最难发现的那种
+    #[sqlx(json)]
     pub premises: Vec<Uuid>,
     pub valid_from: Option<DateTime<Utc>>,
     pub valid_to: Option<DateTime<Utc>>,
@@ -850,6 +860,7 @@ pub struct NameView {
     pub valid_from_precision: Option<String>,
     pub valid_to: Option<DateTime<Utc>>,
     pub valid_to_precision: Option<String>,
+    #[sqlx(json)]
     pub document_ids: Vec<Uuid>,
     pub evidence_count: i64,
 }
@@ -863,6 +874,7 @@ pub struct EntityFact {
     pub recorded_at: DateTime<Utc>,
     pub invalidated_at: Option<DateTime<Utc>>,
     pub supersedes: Option<Uuid>,
+    #[sqlx(json)]
     pub document_ids: Vec<Uuid>,
     /// out = 该实体为主语；in = 为宾语
     pub direction: String,
@@ -1171,6 +1183,74 @@ pub struct ChunkFull {
     pub anchor: Option<serde_json::Value>,
 }
 
+/// `knowledge_bases.data_questions`：探索拿不准、需要库的主人答的问题（JSON 字符串数组）。
+///
+/// OB 的 JSON 列给不了默认值（0047），所以没写这一列的行是 NULL，读出来按空数组答
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct DataQuestions(pub serde_json::Value);
+
+impl Default for DataQuestions {
+    fn default() -> Self {
+        Self(serde_json::json!([]))
+    }
+}
+
+impl sqlx::Type<sqlx::MySql> for DataQuestions {
+    fn type_info() -> sqlx::mysql::MySqlTypeInfo {
+        <serde_json::Value as sqlx::Type<sqlx::MySql>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::mysql::MySqlTypeInfo) -> bool {
+        <serde_json::Value as sqlx::Type<sqlx::MySql>>::compatible(ty)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::MySql> for DataQuestions {
+    fn decode(
+        value: sqlx::mysql::MySqlValueRef<'r>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use sqlx::ValueRef;
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        Ok(Self(<serde_json::Value as sqlx::Decode<sqlx::MySql>>::decode(
+            value,
+        )?))
+    }
+}
+
+/// `documents.tags`：文档的标签（JSON 字符串数组）。
+///
+/// OB 的 JSON 列给不了默认值（0047），所以没写这一列的行是 NULL，读出来按空数组答
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct Tags(pub Vec<String>);
+
+impl sqlx::Type<sqlx::MySql> for Tags {
+    fn type_info() -> sqlx::mysql::MySqlTypeInfo {
+        <sqlx::types::Json<Vec<String>> as sqlx::Type<sqlx::MySql>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::mysql::MySqlTypeInfo) -> bool {
+        <sqlx::types::Json<Vec<String>> as sqlx::Type<sqlx::MySql>>::compatible(ty)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::MySql> for Tags {
+    fn decode(
+        value: sqlx::mysql::MySqlValueRef<'r>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use sqlx::ValueRef;
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        Ok(Self(
+            <sqlx::types::Json<Vec<String>> as sqlx::Decode<sqlx::MySql>>::decode(value)?.0,
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct KnowledgeBase {
     pub id: Uuid,
@@ -1211,8 +1291,9 @@ pub struct KnowledgeBase {
     /// 探索从 schema 写的数据描述：一行是什么、键、单位、码值、时间轴、相似列。
     /// 只写 schema 说了的；每次探索重写
     pub data_description: Option<String>,
-    /// 探索拿不准、需要库的主人答的问题（JSON 字符串数组）
-    pub data_questions: serde_json::Value,
+    /// 探索拿不准、需要库的主人答的问题（JSON 字符串数组）。
+    /// OB 的 JSON 列给不了字面量默认值（0047）：行里是 NULL 时按空数组答
+    pub data_questions: DataQuestions,
     /// 人写的约定：「测试单不算数」「有效订单是 2/3/4」这类 schema 里没有的规则。
     /// 探索不碰它——量过：宽表语料上问数没有约定 2/18，有 14/18（#520）
     pub data_conventions: Option<String>,
@@ -1284,6 +1365,7 @@ pub struct ExplorationRun {
     pub id: Uuid,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    #[sqlx(json)]
     pub sources: Vec<String>,
     pub tables_scanned: i32,
     pub columns_scanned: i32,
@@ -1297,6 +1379,7 @@ pub struct ExplorationRun {
     /// `{"source": {"n": 12, "example": "…"}, …}`，键见
     /// `utopia_store::exploration_runs::drop_reason`
     pub dropped: serde_json::Value,
+    #[sqlx(json)]
     pub tables_covered: Vec<String>,
     /// 跑挂了的那一轮也留一行——失败与「跑了但什么都没提」不是一回事
     pub error: Option<String>,
@@ -1387,6 +1470,7 @@ pub struct OntologyDefect {
     /// 另一方：互斥的那个类
     pub other_label: Option<String>,
     /// 环上类的标签，按顺序
+    #[sqlx(json)]
     pub path_labels: Vec<String>,
     pub detected_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1424,6 +1508,7 @@ pub struct DerivedFactView {
     pub confidence: f32,
     pub derived_at: DateTime<Utc>,
     /// 直接前提，按推导顺序展开成三元组文本
+    #[sqlx(json)]
     pub premises: Vec<String>,
 }
 
@@ -1448,6 +1533,7 @@ pub struct BlockedDerivation {
     pub against_fact: Uuid,
     pub against_text: String,
     /// 前提事实 id，按推导顺序——证明链从这里展开
+    #[sqlx(json)]
     pub premises: Vec<Uuid>,
 }
 
@@ -1785,6 +1871,7 @@ pub struct TokenView {
     /// read | write。**上限不是授权**：有效权限 = 这个人的角色 ∩ 这个 scope
     pub scope: String,
     /// None = 这个人能进的全部库
+    #[sqlx(json(nullable))]
     pub kb_ids: Option<Vec<Uuid>>,
     pub expires_at: Option<DateTime<Utc>>,
     /// 「这把还在用吗」。撤之前要答得出，否则没人敢撤

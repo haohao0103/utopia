@@ -1,13 +1,13 @@
 //! 审计日志：谁在何时对什么做了什么。纯审计——只记录与展示，不承载回滚等衍生功能。
 //! 普通事件由调用方尽力记录；审核裁决用 `record_on` 与图修改一起提交。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::models::AuditEventView;
 use utopia_core::AppResult;
 use uuid::Uuid;
 
 pub async fn record(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Option<Uuid>,
     actor_id: Uuid,
     action: &str,
@@ -61,7 +61,7 @@ fn client_context() -> ClientContext {
 
 /// 无人类操作者的系统事件（如 AI 裁决自动合并）走这里：actor 为 NULL。
 pub async fn record_opt(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Option<Uuid>,
     actor_id: Option<Uuid>,
     action: &str,
@@ -84,7 +84,7 @@ pub async fn record_opt(
 
 /// Reviewed graph changes must not commit without their actor's decision.
 pub async fn record_on(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut sqlx::MySqlConnection,
     kb_id: Option<Uuid>,
     actor_id: Option<Uuid>,
     action: &str,
@@ -97,7 +97,7 @@ pub async fn record_on(
     // 只剩一串 UUID。此刻查是可靠的——操作正在发生，人还在。
     let actor_label: Option<String> = match actor_id {
         Some(id) => {
-            sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+            sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&mut *conn)
                 .await?
@@ -108,7 +108,7 @@ pub async fn record_on(
         "INSERT INTO audit_events
             (id, kb_id, actor_id, action, target_kind, target_id, detail,
              client_ip, user_agent, actor_label)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(kb_id)
@@ -127,18 +127,18 @@ pub async fn record_on(
 
 /// 审核决策台账：只取 review 域的动作（review./fact./conflict./merge.），服务端分页。
 pub async fn review_history(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<AuditEventView>, i64)> {
-    const COND: &str = "e.kb_id = $1 AND (e.action LIKE 'review.%' OR e.action LIKE 'fact.%'
+    const COND: &str = "e.kb_id = ? AND (e.action LIKE 'review.%' OR e.action LIKE 'fact.%'
                         OR e.action LIKE 'conflict.%' OR e.action LIKE 'merge.%')";
     let rows: Vec<AuditEventView> = sqlx::query_as(&format!(
         "SELECT e.id, e.action, e.target_kind, e.target_id, e.detail,
                 e.actor_id, u.display_name AS actor_name, e.created_at
          FROM audit_events e LEFT JOIN users u ON u.id = e.actor_id
-         WHERE {COND} ORDER BY e.created_at DESC, e.id DESC LIMIT $2 OFFSET $3"
+         WHERE {COND} ORDER BY e.created_at DESC, e.id DESC LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
     .bind(limit)
@@ -168,7 +168,7 @@ pub async fn review_history(
 /// 从前那个 100 的翻版。
 #[allow(clippy::too_many_arguments)]
 pub async fn list_for_kb(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     action: Option<&str>,
     actor: Option<Uuid>,
@@ -179,23 +179,28 @@ pub async fn list_for_kb(
 ) -> AppResult<(Vec<AuditEventView>, i64)> {
     // 四个筛选都写成「参数为空就不生效」，这样一条 SQL 覆盖全部组合——
     // 拼字符串会在这里长出十六个分支，而每个分支都是一次注入面
-    const WHERE: &str = "WHERE e.kb_id = $1
-           AND ($2::text IS NULL OR e.action LIKE $2 || '%')
-           AND ($3::uuid IS NULL OR e.actor_id = $3)
-           AND ($4::timestamptz IS NULL OR e.created_at >= $4)
-           AND ($5::timestamptz IS NULL OR e.created_at < $5)";
+    // MySQL 的 ? 是位置绑定：每个筛选参数出现两次就绑两次
+    const WHERE: &str = "WHERE e.kb_id = ?
+           AND (CAST(? AS CHAR) IS NULL OR e.action LIKE CONCAT(?, '%'))
+           AND (? IS NULL OR e.actor_id = ?)
+           AND (CAST(? AS DATETIME) IS NULL OR e.created_at >= ?)
+           AND (CAST(? AS DATETIME) IS NULL OR e.created_at < ?)";
 
     let rows: Vec<AuditEventView> = sqlx::query_as(&format!(
         "SELECT e.id, e.action, e.target_kind, e.target_id, e.detail,
                 e.actor_id, u.display_name AS actor_name, e.created_at
          FROM audit_events e LEFT JOIN users u ON u.id = e.actor_id
          {WHERE}
-         ORDER BY e.created_at DESC, e.id DESC LIMIT $6 OFFSET $7"
+         ORDER BY e.created_at DESC, e.id DESC LIMIT ? OFFSET ?"
     ))
     .bind(kb_id)
     .bind(action)
+    .bind(action)
+    .bind(actor)
     .bind(actor)
     .bind(since)
+    .bind(since)
+    .bind(until)
     .bind(until)
     .bind(limit)
     .bind(offset)
@@ -205,8 +210,12 @@ pub async fn list_for_kb(
     let (total,): (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM audit_events e {WHERE}"))
         .bind(kb_id)
         .bind(action)
+        .bind(action)
+        .bind(actor)
         .bind(actor)
         .bind(since)
+        .bind(since)
+        .bind(until)
         .bind(until)
         .fetch_one(pool)
         .await?;
@@ -215,9 +224,9 @@ pub async fn list_for_kb(
 
 /// 这个库的台账里出现过哪些动作。**筛选下拉要按实际有的填**——列一个
 /// 全部动作的硬编码清单，用户会看到一堆这个库从来没发生过的选项。
-pub async fn actions_for_kb(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<String>> {
+pub async fn actions_for_kb(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<String>> {
     Ok(
-        sqlx::query_scalar("SELECT DISTINCT action FROM audit_events WHERE kb_id = $1 ORDER BY 1")
+        sqlx::query_scalar("SELECT DISTINCT action FROM audit_events WHERE kb_id = ? ORDER BY 1")
             .bind(kb_id)
             .fetch_all(pool)
             .await?,

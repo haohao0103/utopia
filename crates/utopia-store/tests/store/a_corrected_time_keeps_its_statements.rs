@@ -17,7 +17,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, Validity};
 use utopia_store::materialize::{materialize, Outcome};
 use uuid::Uuid;
@@ -31,19 +31,19 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'corrected-time-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'corrected-time-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'corrected-time-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'corrected-time-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'corrected-time-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'corrected-time-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -54,19 +54,17 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
         let (person, project, leads) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         for (id, key) in [(person, "person"), (project, "project")] {
             sqlx::query(
-                "INSERT INTO entity_types (id, kb_id, key, label, color, shape)
-                 VALUES ($1, $2, $3, $3, '#7fd0ff', 'circle')",
+                "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape)
+                 VALUES (?, ?, ?, ?, '#7fd0ff', 'circle')",
             )
-            .bind(id)
-            .bind(kb)
-            .bind(key)
+            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
             .execute(&pool)
             .await?;
         }
         // 一个项目同时只有一个 lead：接任关上前任，与测量台的公理表一致
         sqlx::query(
-            "INSERT INTO relation_types (id, kb_id, key, label, temporal, inverse_functional)
-             VALUES ($1, $2, 'leads', 'leads', 'state', TRUE)",
+            "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, inverse_functional)
+             VALUES (?, ?, 'leads', 'leads', 'state', TRUE)",
         )
         .bind(leads)
         .bind(kb)
@@ -79,7 +77,7 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
             (aurora, project, "Aurora"),
         ] {
             sqlx::query(
-                "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
             )
             .bind(id)
             .bind(kb)
@@ -93,7 +91,7 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase, confidence,
                                     valid_from, valid_from_precision, valid_from_grade)
-                 VALUES ($1, $2, $3, $4, 'open', 'leads', 0.9, $5::date, 'day', 'A')",
+                 VALUES (?, ?, ?, ?, 'open', 'leads', 0.9, CAST(? AS DATE), 'day', 'A')",
             )
             .bind(id)
             .bind(kb)
@@ -106,8 +104,8 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO phrase_bindings
                  (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,
-                  relation_type_id, direction, status)
-             VALUES ($1, $2, 'leads', $3, $4, false, $5, 'forward', 'bound')",
+                  relation_type_id, direction, status, examples)
+             VALUES (?, ?, 'leads', ?, ?, false, ?, 'forward', 'bound', CAST('[]' AS JSON))",
         )
         .bind(Uuid::now_v7())
         .bind(kb)
@@ -120,10 +118,10 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
         // 两条陈述两行；物化后的对账把张三那一段关在李四接手那天
         let first = materialize(&pool, kb).await?;
         assert_eq!((first.added, first.corrected), (2, 1), "{first:?}");
-        let zhang_rows = |pool: PgPool| async move {
+        let zhang_rows = |pool: MySqlPool| async move {
             sqlx::query_as::<_, (Uuid, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
                 "SELECT id, valid_from, valid_to FROM facts
-                  WHERE kb_id = $1 AND layer = 'typed' AND subject_id = $2 AND invalidated_at IS NULL",
+                  WHERE kb_id = ? AND layer = 'typed' AND subject_id = ? AND invalidated_at IS NULL",
             )
             .bind(kb)
             .bind(zhang)
@@ -153,12 +151,12 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
 
         // 修正行仍是那条陈述算出来的
         let (from_statement,): (Option<Uuid>,) =
-            sqlx::query_as("SELECT from_statement_id FROM facts WHERE id = $1")
+            sqlx::query_as("SELECT from_statement_id FROM facts WHERE id = ?")
                 .bind(corrected)
                 .fetch_one(&pool)
                 .await?;
         let sources: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT statement_id FROM typed_fact_sources WHERE fact_id = $1",
+            "SELECT statement_id FROM typed_fact_sources WHERE fact_id = ?",
         )
         .bind(corrected)
         .fetch_all(&pool)
@@ -197,7 +195,7 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

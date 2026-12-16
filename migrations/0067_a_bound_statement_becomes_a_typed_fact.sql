@@ -9,10 +9,12 @@
 --
 -- 老的类型化路径写的行（#736 之前）没有 from_statement_id，不受这一套管。
 
-ALTER TABLE facts ADD COLUMN from_statement_id UUID REFERENCES facts(id) ON DELETE CASCADE;
+ALTER TABLE facts ADD COLUMN from_statement_id BINARY(16);
+
+ALTER TABLE facts ADD CONSTRAINT facts_from_statement_id_fkey FOREIGN KEY (from_statement_id) REFERENCES facts (id) ON DELETE CASCADE;
 
 -- 只有类型化行才从陈述算出来；开放陈述自己不指向别的陈述
 ALTER TABLE facts ADD CONSTRAINT facts_from_statement_is_typed
     CHECK (from_statement_id IS NULL OR layer = 'typed');
 
-CREATE INDEX facts_from_statement_idx ON facts (from_statement_id) WHERE from_statement_id IS NOT NULL;
+CREATE INDEX facts_from_statement_idx ON facts (from_statement_id);

@@ -16,7 +16,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过；设了地址却连不上、或建不了库——**失败**，
 //! 不是跳过：地址都给了还说「没库」是假话，那个绿色等于这条检查没跑过。
 
-use sqlx::{Acquire, PgPool};
+use sqlx::{Acquire, MySqlPool};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ fn admin_url() -> Option<String> {
 
 /// 按文件顺序跑 `after < version <= through` 的迁移，各自一个事务
 /// （与 sqlx::migrate 同一形状）
-async fn migrate_range(pool: &PgPool, after: i64, through: i64) -> anyhow::Result<()> {
+async fn migrate_range(pool: &MySqlPool, after: i64, through: i64) -> anyhow::Result<()> {
     let migrator = sqlx::migrate!("../../migrations");
     let mut conn = pool.acquire().await?;
     for m in migrator
@@ -42,12 +42,12 @@ async fn migrate_range(pool: &PgPool, after: i64, through: i64) -> anyhow::Resul
     Ok(())
 }
 
-async fn migrate_to(pool: &PgPool, through: i64) -> anyhow::Result<()> {
+async fn migrate_to(pool: &MySqlPool, through: i64) -> anyhow::Result<()> {
     migrate_range(pool, 0, through).await
 }
 
 /// 在 `search_path` 为 `path` 的事务里跑 `version` 那份迁移本体
-async fn migration_under(pool: &PgPool, version: i64, path: &str) -> Result<(), sqlx::Error> {
+async fn migration_under(pool: &MySqlPool, version: i64, path: &str) -> Result<(), sqlx::Error> {
     let migrator = sqlx::migrate!("../../migrations");
     let m = migrator
         .iter()
@@ -68,7 +68,7 @@ async fn migration_under(pool: &PgPool, version: i64, path: &str) -> Result<(), 
     }
 }
 
-async fn migration_70_under(pool: &PgPool, path: &str) -> Result<(), sqlx::Error> {
+async fn migration_70_under(pool: &MySqlPool, path: &str) -> Result<(), sqlx::Error> {
     migration_under(pool, 70, path).await
 }
 
@@ -76,11 +76,11 @@ async fn migration_70_under(pool: &PgPool, path: &str) -> Result<(), sqlx::Error
 /// 跳过只有一种情形：**根本没设** `UTOPIA_DATABASE_URL`。设了地址连不上、
 /// 建不了库、迁移链跑不动，全都以错误返回——给了地址却拿不到库，这次检查
 /// 就是没有执行过，不该被记成绿色
-async fn scratch(suffix: &str) -> anyhow::Result<Option<(String, PgPool)>> {
+async fn scratch(suffix: &str) -> anyhow::Result<Option<(String, MySqlPool)>> {
     let Some(admin) = admin_url() else {
         return Ok(None);
     };
-    let admin_pool = PgPool::connect(&admin).await?;
+    let admin_pool = utopia_store::test_db::pool(&admin).await?;
     let name = format!("xkb70sp_{}_{}", suffix, Uuid::now_v7().simple());
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin_pool)
@@ -91,7 +91,7 @@ async fn scratch(suffix: &str) -> anyhow::Result<Option<(String, PgPool)>> {
         return Ok(None);
     };
     let (head, _) = url.rsplit_once('/').expect("UTOPIA_DATABASE_URL 缺库名段");
-    let pool = PgPool::connect(&format!("{head}/{name}")).await?;
+    let pool = utopia_store::test_db::pool(&format!("{head}/{name}")).await?;
     if let Err(e) = migrate_to(&pool, 69).await {
         pool.close().await;
         drop_scratch(&name).await;
@@ -102,7 +102,7 @@ async fn scratch(suffix: &str) -> anyhow::Result<Option<(String, PgPool)>> {
 
 async fn drop_scratch(name: &str) {
     if let Some(admin) = admin_url() {
-        if let Ok(pool) = PgPool::connect(&admin).await {
+        if let Ok(pool) = utopia_store::test_db::pool(&admin).await {
             let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
                 .execute(&pool)
                 .await;
@@ -113,7 +113,7 @@ async fn drop_scratch(name: &str) {
 
 /// 在隔离库上跑 `f`——不管成功、失败还是断言 panic，库都清掉再走：
 /// 测失败的证据不许靠运维去捡烂尾库
-async fn with_scratch<Fut>(suffix: &str, f: impl FnOnce(PgPool) -> Fut) -> anyhow::Result<()>
+async fn with_scratch<Fut>(suffix: &str, f: impl FnOnce(MySqlPool) -> Fut) -> anyhow::Result<()>
 where
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
@@ -135,7 +135,7 @@ where
 /// 完备性守卫的隔离库:scratch 迁到 0069 之后,把链上剩下的全部跑完——
 /// 停在 0070 的守卫对后进的表结构性不可见,post-0070 的引用列要靠
 /// 「迁到当前链尾」才数得出来。
-async fn with_full_chain<Fut>(suffix: &str, f: impl FnOnce(PgPool) -> Fut) -> anyhow::Result<()>
+async fn with_full_chain<Fut>(suffix: &str, f: impl FnOnce(MySqlPool) -> Fut) -> anyhow::Result<()>
 where
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
@@ -148,7 +148,7 @@ where
 
 /// 装完 0070 之后把链推进到 0090,再在被测的 search_path 下装 0091。
 /// 中间段的 search_path 不属被测面,走默认路径与真实升级同序。
-async fn finish_chain_then_91_under(pool: &PgPool, path: &str) -> anyhow::Result<()> {
+async fn finish_chain_then_91_under(pool: &MySqlPool, path: &str) -> anyhow::Result<()> {
     migrate_range(pool, 70, 90).await?;
     migration_under(pool, 91, path).await?;
     Ok(())
@@ -158,7 +158,7 @@ async fn finish_chain_then_91_under(pool: &PgPool, path: &str) -> anyhow::Result
 /// 库不可过户 12 个触发器、支撑唯一约束 8 条，且所有新函数都在 public schema。
 /// 同表自指边的提交边界检查由 DEFERRABLE INITIALLY DEFERRED 复合外键承担
 /// （supersedes / from_statement_id / inverse_of / sub_property_of）
-async fn assert_installed(pool: &PgPool) -> anyhow::Result<()> {
+async fn assert_installed(pool: &MySqlPool) -> anyhow::Result<()> {
     let fns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
           WHERE n.nspname = 'public' AND p.proname IN (
@@ -247,7 +247,7 @@ async fn assert_installed(pool: &PgPool) -> anyhow::Result<()> {
 /// 0091 必须完成的装配:新触发器函数落 public、13 条新复合键、
 /// 3 个 `(kb_id,id)` 支撑唯一约束、5 个 kb 不可过户触发器 +
 /// implied_fact_sources 的归属推导触发器,一个都不能少。
-async fn assert_0091_installed(pool: &PgPool) -> anyhow::Result<()> {
+async fn assert_0091_installed(pool: &MySqlPool) -> anyhow::Result<()> {
     let fns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
           WHERE n.nspname = 'public' AND p.proname = 'implied_source_stays_inside_its_kb'",
@@ -487,7 +487,7 @@ impl RefEdge {
 
 /// 从 pg_catalog 现数 public schema 的全部外键列对——不读迁移源码,
 /// conkey/confkey 按序数对齐,不靠数组位置猜。
-async fn catalog_edges(pool: &PgPool) -> anyhow::Result<Vec<RefEdge>> {
+async fn catalog_edges(pool: &MySqlPool) -> anyhow::Result<Vec<RefEdge>> {
     let rows = sqlx::query_as::<_, (i64, String, String, String, String, String, bool, bool)>(
         "SELECT c.oid::bigint,
                 src.relname, sa.attname, tgt.relname, ta.attname,
@@ -532,14 +532,13 @@ async fn catalog_edges(pool: &PgPool) -> anyhow::Result<Vec<RefEdge>> {
 }
 
 /// 带 kb_id 列的表 = 有库归属的行。
-async fn kb_scoped_tables(pool: &PgPool) -> anyhow::Result<HashSet<String>> {
+async fn kb_scoped_tables(pool: &MySqlPool) -> anyhow::Result<HashSet<String>> {
     Ok(sqlx::query_scalar::<_, String>(
-        "SELECT c.relname FROM pg_class c
-           JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = 'public' AND c.relkind = 'r'
-            AND EXISTS (SELECT 1 FROM pg_attribute a
-                         WHERE a.attrelid = c.oid AND a.attname = 'kb_id'
-                           AND a.attnum > 0 AND NOT a.attisdropped)",
+        "SELECT c.TABLE_NAME FROM information_schema.TABLES c
+          WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_TYPE = 'BASE TABLE'
+            AND EXISTS (SELECT 1 FROM information_schema.COLUMNS a
+                         WHERE a.TABLE_SCHEMA = c.TABLE_SCHEMA
+                           AND a.TABLE_NAME = c.TABLE_NAME AND a.COLUMN_NAME = 'kb_id')",
     )
     .fetch_all(pool)
     .await?
@@ -549,7 +548,7 @@ async fn kb_scoped_tables(pool: &PgPool) -> anyhow::Result<HashSet<String>> {
 
 /// 用户触发器 -> 它 UPDATE OF 盯着的列名集合(tgattr)。
 async fn trigger_watch_lists(
-    pool: &PgPool,
+    pool: &MySqlPool,
 ) -> anyhow::Result<HashMap<(String, String), HashSet<String>>> {
     let rows = sqlx::query_as::<_, (String, String, Vec<String>)>(
         "SELECT cls.relname, t.tgname, COALESCE(w.cols, '{}'::text[])
@@ -574,18 +573,18 @@ async fn trigger_watch_lists(
 
 /// 身上装着 0070 机制的表(同库约束/触发器、不可过户触发器、支撑唯一约束)——
 /// 用来与 LEDGER_TABLES 互证:机制落在面外、或面内表什么机制都没有,都算漂移。
-async fn mechanism_tables(pool: &PgPool) -> anyhow::Result<HashSet<String>> {
+async fn mechanism_tables(pool: &MySqlPool) -> anyhow::Result<HashSet<String>> {
     Ok(sqlx::query_scalar::<_, String>(
         "SELECT cls.relname FROM pg_constraint c
            JOIN pg_class cls ON cls.oid = c.conrelid
            JOIN pg_namespace n ON n.oid = cls.relnamespace AND n.nspname = 'public'
-          WHERE c.conname::text ~ '(_same_kb|_kb_id_key)$'
+          WHERE REGEXP_LIKE(CAST(c.conname AS CHAR), '(_same_kb|_kb_id_key)$', 'c')
           UNION
          SELECT cls.relname FROM pg_trigger t
            JOIN pg_class cls ON cls.oid = t.tgrelid
            JOIN pg_namespace n ON n.oid = cls.relnamespace AND n.nspname = 'public'
           WHERE NOT t.tgisinternal
-            AND t.tgname::text ~ '(_same_kb|_keep_their_kb)$'",
+            AND REGEXP_LIKE(CAST(t.tgname AS CHAR), '(_same_kb|_keep_their_kb)$', 'c')",
     )
     .fetch_all(pool)
     .await?
@@ -957,7 +956,7 @@ fn edge_key(e: &RefEdge) -> EdgeKey {
     )
 }
 
-async fn classify_reference_edges(pool: &PgPool) -> anyhow::Result<Coverage> {
+async fn classify_reference_edges(pool: &MySqlPool) -> anyhow::Result<Coverage> {
     let (edges, kb_scoped, triggers, mechanism) = tokio::try_join!(
         catalog_edges(pool),
         kb_scoped_tables(pool),
@@ -1220,7 +1219,7 @@ async fn migration_91_refuses_a_ledger_with_cross_kb_sources() -> anyhow::Result
                 INSERT INTO entities (id, kb_id, canonical_name)
                 SELECT gen_random_uuid(), id, 'e' FROM kbs RETURNING id, kb_id
              ), rels AS (
-                INSERT INTO relation_types (id, kb_id, key, label)
+                INSERT INTO relation_types (id, kb_id, `key`, label)
                 SELECT gen_random_uuid(), id, 'r', 'r' FROM kbs RETURNING id, kb_id
              ), fcts AS (
                 INSERT INTO facts (id, kb_id, subject_id, object_id, confidence)
@@ -1228,7 +1227,7 @@ async fn migration_91_refuses_a_ledger_with_cross_kb_sources() -> anyhow::Result
                 RETURNING id, kb_id
              ), rules_ AS (
                 INSERT INTO implication_rules
-                    (id, kb_id, trigger, phrase, conclude_property_id, status)
+                    (id, kb_id, `trigger`, phrase, conclude_property_id, status)
                 SELECT gen_random_uuid(), r.kb_id, 'phrase', 'p', r.id, 'approved' FROM rels r
                 RETURNING id, kb_id
              )

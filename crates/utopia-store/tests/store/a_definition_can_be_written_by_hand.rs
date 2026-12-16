@@ -6,10 +6,10 @@
 //! 3. **探索盖不掉人写的**：`propose` 只刷新 `proposed` 的行——与它不刷回一条
 //!    拒绝是同一条规则。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
-async fn fixture(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+async fn fixture(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
     let (org, ws, kb, ent, user) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -17,33 +17,32 @@ async fn fixture(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'write-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'write-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'write-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'write-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'write-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'write-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'GMV')")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'GMV')")
         .bind(ent)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@w.test', 'w', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@w.test'), 'w', 'x')",
     )
-    .bind(user)
-    .bind(org)
+    .bind((user).clone()).bind(org).bind((user).clone())
     .execute(pool)
     .await?;
     Ok((kb, ent, user))
@@ -54,7 +53,7 @@ async fn a_written_definition_is_confirmed_and_signed() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (kb, ent, user) = fixture(&pool).await?;
 
     let run = async {
@@ -64,7 +63,7 @@ async fn a_written_definition_is_confirmed_and_signed() -> anyhow::Result<()> {
             ent,
             "warehouse",
             Some("dw.dwd_ord_dtl"),
-            Some("sum(amt_pay) FILTER (WHERE pay_st IN (1,2) AND is_test = 0) / 100.0"),
+            Some("sum(CASE WHEN pay_st IN (1,2) AND is_test = 0 THEN amt_pay END) / 100.0"),
             None,
             Some("CNY"),
             Some("paid, non-test, in yuan"),
@@ -125,7 +124,7 @@ async fn a_written_definition_is_confirmed_and_signed() -> anyhow::Result<()> {
         assert_eq!(confirmed[0].written_by, Some(user));
         // 探索自己提的那些 written_by 为空——页面靠这个分「人写」与「探索提的」
         let ent2 = Uuid::now_v7();
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'Orders')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'Orders')")
             .bind(ent2)
             .bind(kb)
             .execute(&pool)
@@ -151,7 +150,7 @@ async fn a_written_definition_is_confirmed_and_signed() -> anyhow::Result<()> {
     .await;
 
     // 只删知识库，不删 org/user——用户是软删除的，测试也不该造一个产品里不存在的动作
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

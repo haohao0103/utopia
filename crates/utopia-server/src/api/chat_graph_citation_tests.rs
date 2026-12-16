@@ -34,7 +34,7 @@ struct Seed {
 }
 
 /// 一个项目、三个人、四篇文档（一篇已删），外加一条对称规则推出来的事实
-async fn seed(pool: &sqlx::PgPool, kb: Uuid) -> anyhow::Result<Seed> {
+async fn seed(pool: &sqlx::MySqlPool, kb: Uuid) -> anyhow::Result<Seed> {
     let id = Uuid::now_v7;
     let (person, project, leads, advises, works_with, rule) = (id(), id(), id(), id(), id(), id());
     let (zhang, li, wang, aurora) = (id(), id(), id(), id());
@@ -44,45 +44,45 @@ async fn seed(pool: &sqlx::PgPool, kb: Uuid) -> anyhow::Result<Seed> {
     // 插进去的只有本地生成的 UUID 和写死的日期
     sqlx::raw_sql(&format!(
         r#"
-        INSERT INTO entity_types(id,kb_id,key,label) VALUES
-            ('{person}','{kb}','person','Person'), ('{project}','{kb}','project','Project');
-        INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES
-            ('{leads}','{kb}','leads','leads','state'),
-            ('{advises}','{kb}','advises','advises','state'),
-            ('{works_with}','{kb}','works_with','works with','state');
+        INSERT INTO entity_types(id,kb_id,`key`,label) VALUES
+            (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','Person'), (UUID_TO_BIN('{project}'),UUID_TO_BIN('{kb}'),'project','Project');
+        INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES
+            (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'),'leads','leads','state'),
+            (UUID_TO_BIN('{advises}'),UUID_TO_BIN('{kb}'),'advises','advises','state'),
+            (UUID_TO_BIN('{works_with}'),UUID_TO_BIN('{kb}'),'works_with','works with','state');
         INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at) VALUES
-            ('{zhang}','{kb}','{person}','Zhang San','2026-01-01'),
-            ('{li}','{kb}','{person}','Li Si','2026-01-01'),
-            ('{wang}','{kb}','{person}','Wang Wu','2026-01-01'),
-            ('{aurora}','{kb}','{project}','Project Aurora','2026-01-01');
+            (UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Zhang San','2026-01-01'),
+            (UUID_TO_BIN('{li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Li Si','2026-01-01'),
+            (UUID_TO_BIN('{wang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Wang Wu','2026-01-01'),
+            (UUID_TO_BIN('{aurora}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{project}'),'Project Aurora','2026-01-01');
         INSERT INTO documents(id,kb_id,filename,sha256,created_at,doc_time,deleted_at) VALUES
-            ('{d_charter}','{kb}','charter.md',repeat('1',64),'2026-01-01','2023-01-05',NULL),
-            ('{d_recap}','{kb}','recap.md',repeat('2',64),'2025-12-01','2025-01-01',NULL),
-            ('{d_handover}','{kb}','handover.md',repeat('3',64),'2026-01-01','2024-07-05',NULL),
-            ('{d_deleted}','{kb}','advisor-note.md',repeat('4',64),'2026-01-01','2023-03-02','2026-06-01');
+            (UUID_TO_BIN('{d_charter}'),UUID_TO_BIN('{kb}'),'charter.md',repeat('1',64),'2026-01-01','2023-01-05',NULL),
+            (UUID_TO_BIN('{d_recap}'),UUID_TO_BIN('{kb}'),'recap.md',repeat('2',64),'2025-12-01','2025-01-01',NULL),
+            (UUID_TO_BIN('{d_handover}'),UUID_TO_BIN('{kb}'),'handover.md',repeat('3',64),'2026-01-01','2024-07-05',NULL),
+            (UUID_TO_BIN('{d_deleted}'),UUID_TO_BIN('{kb}'),'advisor-note.md',repeat('4',64),'2026-01-01','2023-03-02','2026-06-01');
         INSERT INTO chunks(id,kb_id,document_id,seq,text,created_at) VALUES
-            ('{charter}','{kb}','{d_charter}',0,'Zhang San leads Project Aurora from 2023-01-10.','2026-01-01'),
-            ('{recap}','{kb}','{d_recap}',0,'Zhang San led Project Aurora until the handover.','2026-01-01'),
-            ('{handover}','{kb}','{d_handover}',0,'Li Si leads Project Aurora from 2024-07-05.','2026-01-01'),
-            ('{deleted}','{kb}','{d_deleted}',0,'Wang Wu advises Project Aurora.','2026-01-01');
+            (UUID_TO_BIN('{charter}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{d_charter}'),0,'Zhang San leads Project Aurora from 2023-01-10.','2026-01-01'),
+            (UUID_TO_BIN('{recap}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{d_recap}'),0,'Zhang San led Project Aurora until the handover.','2026-01-01'),
+            (UUID_TO_BIN('{handover}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{d_handover}'),0,'Li Si leads Project Aurora from 2024-07-05.','2026-01-01'),
+            (UUID_TO_BIN('{deleted}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{d_deleted}'),0,'Wang Wu advises Project Aurora.','2026-01-01');
         INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,valid_from,valid_from_precision,
                           valid_to,valid_to_precision,recorded_at,confidence) VALUES
-            ('{f_zhang}','{kb}','{zhang}','{leads}','{aurora}','2023-01-10','day','2024-07-05','day','2026-01-01',0.9),
-            ('{f_li}','{kb}','{li}','{leads}','{aurora}','2024-07-05','day',NULL,NULL,'2026-01-01',0.9),
-            ('{f_wang}','{kb}','{wang}','{advises}','{aurora}','2023-03-02','day',NULL,NULL,'2026-01-01',0.9),
-            ('{f_pair}','{kb}','{zhang}','{works_with}','{li}','2023-01-10','day',NULL,NULL,'2026-01-01',0.9);
+            (UUID_TO_BIN('{f_zhang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{leads}'),UUID_TO_BIN('{aurora}'),'2023-01-10','day','2024-07-05','day','2026-01-01',0.9),
+            (UUID_TO_BIN('{f_li}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{li}'),UUID_TO_BIN('{leads}'),UUID_TO_BIN('{aurora}'),'2024-07-05','day',NULL,NULL,'2026-01-01',0.9),
+            (UUID_TO_BIN('{f_wang}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{wang}'),UUID_TO_BIN('{advises}'),UUID_TO_BIN('{aurora}'),'2023-03-02','day',NULL,NULL,'2026-01-01',0.9),
+            (UUID_TO_BIN('{f_pair}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{works_with}'),UUID_TO_BIN('{li}'),'2023-01-10','day',NULL,NULL,'2026-01-01',0.9);
         -- 晚的那篇先插、也先入库：取哪条证据按文档自己的日期，不按插入或入库的先后
         INSERT INTO fact_evidence(fact_id,chunk_id,document_id,doc_version,quote) VALUES
-            ('{f_zhang}','{recap}','{d_recap}',1,'Zhang San led Project Aurora until the handover.'),
-            ('{f_zhang}','{charter}','{d_charter}',1,'Zhang San leads Project Aurora from 2023-01-10.'),
-            ('{f_li}','{handover}','{d_handover}',1,'Li Si leads Project Aurora from 2024-07-05.'),
-            ('{f_wang}','{deleted}','{d_deleted}',1,'Wang Wu advises Project Aurora.'),
-            ('{f_pair}','{charter}','{d_charter}',1,'Zhang San leads Project Aurora from 2023-01-10.');
-        INSERT INTO rules(id,kb_id,predicate_id,kind) VALUES ('{rule}','{kb}','{works_with}','symmetric');
+            (UUID_TO_BIN('{f_zhang}'),UUID_TO_BIN('{recap}'),UUID_TO_BIN('{d_recap}'),1,'Zhang San led Project Aurora until the handover.'),
+            (UUID_TO_BIN('{f_zhang}'),UUID_TO_BIN('{charter}'),UUID_TO_BIN('{d_charter}'),1,'Zhang San leads Project Aurora from 2023-01-10.'),
+            (UUID_TO_BIN('{f_li}'),UUID_TO_BIN('{handover}'),UUID_TO_BIN('{d_handover}'),1,'Li Si leads Project Aurora from 2024-07-05.'),
+            (UUID_TO_BIN('{f_wang}'),UUID_TO_BIN('{deleted}'),UUID_TO_BIN('{d_deleted}'),1,'Wang Wu advises Project Aurora.'),
+            (UUID_TO_BIN('{f_pair}'),UUID_TO_BIN('{charter}'),UUID_TO_BIN('{d_charter}'),1,'Zhang San leads Project Aurora from 2023-01-10.');
+        INSERT INTO rules(id,kb_id,predicate_id,kind) VALUES (UUID_TO_BIN('{rule}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{works_with}'),'symmetric');
         INSERT INTO derived_facts(id,kb_id,subject_id,predicate_id,object_id,rule_id,derived_at,
                                   valid_from,valid_from_precision) VALUES
-            ('{derived}','{kb}','{li}','{works_with}','{zhang}','{rule}','2026-01-01','2023-01-10','day');
-        INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq) VALUES ('{derived}','{f_pair}',0);
+            (UUID_TO_BIN('{derived}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{li}'),UUID_TO_BIN('{works_with}'),UUID_TO_BIN('{zhang}'),UUID_TO_BIN('{rule}'),'2026-01-01','2023-01-10','day');
+        INSERT INTO fact_derivations(derived_fact_id,premise_fact_id,seq) VALUES (UUID_TO_BIN('{derived}'),UUID_TO_BIN('{f_pair}'),0);
         "#
     ))
     .execute(pool)
@@ -314,7 +314,7 @@ async fn a_graph_answer_publishes_and_stores_its_sources() -> anyhow::Result<()>
         let stored: serde_json::Value = sqlx::query_scalar(
             "SELECT m.sources FROM conversation_messages m
                JOIN conversations c ON c.id = m.conversation_id
-              WHERE c.kb_id = $1 AND m.role = 'assistant'",
+              WHERE c.kb_id = ? AND m.role = 'assistant'",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -348,7 +348,7 @@ fn quotes_of(sink: &ToolSink, n: usize) -> Vec<String> {
 async fn index_seed(f: &Fx) -> anyhow::Result<()> {
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT c.document_id, c.id, c.text FROM chunks c JOIN documents d ON d.id = c.document_id
-          WHERE c.kb_id = $1 AND d.deleted_at IS NULL ORDER BY c.document_id, c.seq",
+          WHERE c.kb_id = ? AND d.deleted_at IS NULL ORDER BY c.document_id, c.seq",
     )
     .bind(f.kb)
     .fetch_all(&f.pool)
@@ -379,19 +379,18 @@ async fn a_graph_number_opens_the_sentence_it_was_read_from() -> anyhow::Result<
         let s = seed(&f.pool, f.kb).await?;
         let pair: Uuid = sqlx::query_scalar(
             "SELECT f.id FROM facts f JOIN relation_types r ON r.id = f.predicate_id
-              WHERE f.kb_id = $1 AND r.key = 'works_with'",
+              WHERE f.kb_id = ? AND r.key = 'works_with'",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
         .await?;
         // 章程那一块说了两句，张三的两条事实各从一句读出来
-        sqlx::query("UPDATE chunks SET text = $2 WHERE id = $1")
-            .bind(s.charter)
-            .bind("Zhang San leads Project Aurora from 2023-01-10. Zhang San works with Li Si.")
+        sqlx::query("UPDATE chunks SET text = ? WHERE id = ?")
+            .bind("Zhang San leads Project Aurora from 2023-01-10. Zhang San works with Li Si.").bind(s.charter)
             .execute(&f.pool)
             .await?;
         sqlx::query(
-            "UPDATE fact_evidence SET quote = 'Zhang San works with Li Si.' WHERE fact_id = $1",
+            "UPDATE fact_evidence SET quote = 'Zhang San works with Li Si.' WHERE fact_id = ?",
         )
         .bind(pair)
         .execute(&f.pool)
@@ -427,7 +426,7 @@ async fn a_graph_number_opens_the_sentence_it_was_read_from() -> anyhow::Result<
         );
 
         // 章程那一块被新版本取代：张三领 Aurora 那一条换成仍有效的回顾那一块、那一句
-        sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
+        sqlx::query("UPDATE chunks SET superseded_at = now(6) WHERE id = ?")
             .bind(s.charter)
             .execute(&f.pool)
             .await?;
@@ -611,7 +610,7 @@ async fn a_quote_added_to_a_search_hit_is_published() -> anyhow::Result<()> {
         let stored: serde_json::Value = sqlx::query_scalar(
             "SELECT m.sources FROM conversation_messages m
                JOIN conversations c ON c.id = m.conversation_id
-              WHERE c.kb_id = $1 AND m.role = 'assistant'",
+              WHERE c.kb_id = ? AND m.role = 'assistant'",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -637,10 +636,10 @@ async fn a_fact_line_says_when_a_date_is_not_the_passages() -> anyhow::Result<()
         let s = seed(&f.pool, f.kb).await?;
         let (leads, person, aurora): (Uuid, Uuid, Uuid) = sqlx::query_as(
             "SELECT r.id, t.id, e.id FROM relation_types r, entity_types t, entities e
-              WHERE r.kb_id = $1 AND r.key = 'leads' AND t.kb_id = $1 AND t.key = 'person'
-                AND e.kb_id = $1 AND e.canonical_name = 'Project Aurora'",
+              WHERE r.kb_id = ? AND r.key = 'leads' AND t.kb_id = ? AND t.key = 'person'
+                AND e.kb_id = ? AND e.canonical_name = 'Project Aurora'",
         )
-        .bind(f.kb)
+        .bind((f.kb).clone()).bind((f.kb).clone()).bind((f.kb).clone())
         .fetch_one(&f.pool)
         .await?;
         let row_of = |name: &'static str| {
@@ -649,7 +648,7 @@ async fn a_fact_line_says_when_a_date_is_not_the_passages() -> anyhow::Result<()
             async move {
                 sqlx::query_scalar::<_, Uuid>(
                     "SELECT f.id FROM facts f JOIN entities e ON e.id = f.subject_id
-                      WHERE f.kb_id = $1 AND e.canonical_name = $2 AND f.predicate_id = $3
+                      WHERE f.kb_id = ? AND e.canonical_name = ? AND f.predicate_id = ?
                         AND f.invalidated_at IS NULL",
                 )
                 .bind(kb)
@@ -666,17 +665,17 @@ async fn a_fact_line_says_when_a_date_is_not_the_passages() -> anyhow::Result<()
         sqlx::raw_sql(&format!(
             r#"
             INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at) VALUES
-                ('{zhou}','{kb}','{person}','Zhou Qi','2026-01-01');
+                (UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Zhou Qi','2026-01-01');
             INSERT INTO documents(id,kb_id,filename,sha256,created_at,doc_time) VALUES
-                ('{d_update}','{kb}','leadership-update.md',repeat('5',64),'2026-01-01','2025-09-01');
+                (UUID_TO_BIN('{d_update}'),UUID_TO_BIN('{kb}'),'leadership-update.md',repeat('5',64),'2026-01-01','2025-09-01');
             INSERT INTO chunks(id,kb_id,document_id,seq,text,created_at) VALUES
-                ('{update}','{kb}','{d_update}',0,'Zhou Qi leads Project Aurora from 2025-09-01.','2026-01-01');
+                (UUID_TO_BIN('{update}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{d_update}'),0,'Zhou Qi leads Project Aurora from 2025-09-01.','2026-01-01');
             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,valid_from,valid_from_precision,
                               recorded_at,confidence) VALUES
-                ('{zhou_fact}','{kb}','{zhou}','{leads}','{aurora}','2025-09-01','day','2026-01-01',0.9);
+                (UUID_TO_BIN('{zhou_fact}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{zhou}'),UUID_TO_BIN('{leads}'),UUID_TO_BIN('{aurora}'),'2025-09-01','day','2026-01-01',0.9);
             INSERT INTO fact_evidence(fact_id,chunk_id,document_id,doc_version,quote) VALUES
-                ('{zhou_fact}','{update}','{d_update}',1,'Zhou Qi leads Project Aurora from 2025-09-01.');
-            UPDATE relation_types SET inverse_functional = TRUE WHERE id = '{leads}';
+                (UUID_TO_BIN('{zhou_fact}'),UUID_TO_BIN('{update}'),UUID_TO_BIN('{d_update}'),1,'Zhou Qi leads Project Aurora from 2025-09-01.');
+            UPDATE relation_types SET inverse_functional = 1 WHERE id = UUID_TO_BIN('{leads}');
             "#,
             kb = f.kb
         ))
@@ -852,7 +851,7 @@ async fn a_fact_line_says_when_a_date_is_not_the_passages() -> anyhow::Result<()
 
         // 关上李四那段的那一行没有有效证据了（周七那篇删了，#986 的评审）：行上照旧写出是
         // 谁接手，只是不带号，清单里也不多一条；本行的号照旧打开交接那篇
-        sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1")
+        sqlx::query("UPDATE documents SET deleted_at = now(6) WHERE id = ?")
             .bind(d_update)
             .execute(&f.pool)
             .await?;

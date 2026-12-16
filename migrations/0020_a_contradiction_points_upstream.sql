@@ -11,24 +11,28 @@
 -- 派生之间互撞（两条规则加在一起产出互斥的结论）按规则对聚合进 `ontology_defects`，
 -- 一种 `rules_disagree`，`detail` 记规则对与几个例子。逐对进 Review 只会淹掉队列。
 
-ALTER TABLE axiom_violations
-    DROP CONSTRAINT axiom_violations_kind_check,
-    ADD CONSTRAINT axiom_violations_kind_check CHECK (kind IN (
+ALTER TABLE axiom_violations DROP CHECK axiom_violations_kind_check;
+
+ALTER TABLE axiom_violations ADD CONSTRAINT axiom_violations_kind_check CHECK (kind IN (
         'self_loop', 'asymmetry', 'cycle', 'functional', 'signature',
         'derived_contradiction'
-    )),
-    DROP CONSTRAINT axiom_violations_resolution_check,
-    ADD CONSTRAINT axiom_violations_resolution_check CHECK (resolution IN (
-        'fact_retracted', 'fact_closed', 'axiom_relaxed', 'accepted'
-    )),
-    ADD COLUMN detail JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ));
 
-ALTER TABLE ontology_defects
-    DROP CONSTRAINT ontology_defects_kind_check,
-    ADD CONSTRAINT ontology_defects_kind_check CHECK (kind IN (
+ALTER TABLE axiom_violations DROP CHECK axiom_violations_resolution_check;
+
+ALTER TABLE axiom_violations ADD CONSTRAINT axiom_violations_resolution_check CHECK (resolution IN (
+        'fact_retracted', 'fact_closed', 'axiom_relaxed', 'accepted'
+    ));
+
+ALTER TABLE axiom_violations ADD COLUMN detail JSON NOT NULL;
+
+ALTER TABLE ontology_defects DROP CHECK ontology_defects_kind_check;
+
+ALTER TABLE ontology_defects ADD CONSTRAINT ontology_defects_kind_check CHECK (kind IN (
         'symmetric_and_asymmetric', 'transitive_and_functional', 'subclass_cycle',
         'disjoint_with_ancestor', 'inherits_disjoint',
         'inverse_of_itself', 'inverse_not_mutual', 'sub_property_cycle',
         'rules_disagree'
-    )),
-    ADD COLUMN detail JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ));
+
+ALTER TABLE ontology_defects ADD COLUMN detail JSON NOT NULL;

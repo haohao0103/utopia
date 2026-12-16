@@ -1,7 +1,7 @@
 //! `existing_by_name`（#559）：一个没声明的主宾是不是库里已经有的东西。
 //! 不问类型，认别名，并掉的不算；没有就是没有。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -11,26 +11,26 @@ struct Fixture {
     merged: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (organization, acme, merged) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'lookup-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'lookup-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'lookup-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'lookup-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'lookup-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'lookup-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'organization', 'Organization')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'organization', 'Organization')")
         .bind(organization)
         .bind(kb)
         .execute(pool)
@@ -39,7 +39,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 别名是一条名字事实（0041），不再是 entities 上的一列
     sqlx::query(
         "INSERT INTO entities (id, kb_id, type_id, canonical_name)
-         VALUES ($1, $2, $3, 'Acme Corporation')",
+         VALUES (?, ?, ?, 'Acme Corporation')",
     )
     .bind(acme)
     .bind(kb)
@@ -49,7 +49,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     utopia_store::names::record(pool, kb, acme, "Acme Corporation", None, None).await?;
     utopia_store::names::record(pool, kb, acme, "ACME", None, None).await?;
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, canonical_name, merged_into) VALUES ($1, $2, 'Nova Labs', $3)",
+        "INSERT INTO entities (id, kb_id, canonical_name, merged_into) VALUES (?, ?, 'Nova Labs', ?)",
     )
     .bind(merged)
     .bind(kb)
@@ -64,12 +64,12 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn teardown(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn teardown(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -81,7 +81,7 @@ async fn a_known_name_is_found_by_any_spelling_and_an_unknown_one_is_not() -> an
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         let find = |name: &'static str| {
@@ -111,11 +111,11 @@ async fn markdown_mentions_recall_names_in_either_order() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
         // Open-graph extraction resolves names before they have an ontology type.
-        sqlx::query("UPDATE entities SET type_id = NULL WHERE id = $1")
+        sqlx::query("UPDATE entities SET type_id = NULL WHERE id = ?")
             .bind(f.acme)
             .execute(&pool)
             .await?;
@@ -148,7 +148,7 @@ async fn markdown_mentions_recall_names_in_either_order() -> anyhow::Result<()> 
             assert!(resolved.reviews.is_empty());
         }
         let canonical: String =
-            sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = ?")
                 .bind(f.acme)
                 .fetch_one(&pool)
                 .await?;
@@ -169,14 +169,14 @@ async fn markdown_mentions_recall_names_in_either_order() -> anyhow::Result<()> 
         .await?;
         assert!(created.created);
         let canonical: String =
-            sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = ?")
                 .bind(created.entity_id)
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(canonical, "Pump 2");
         let recorded: String = sqlx::query_scalar(
-            "SELECT object_value->>'value' FROM facts
-             WHERE subject_id = $1 AND predicate_id = $2",
+            "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) FROM facts
+             WHERE subject_id = ? AND predicate_id = ?",
         )
         .bind(created.entity_id)
         .bind(utopia_store::names::ensure_known_as(&pool, f.kb).await?)

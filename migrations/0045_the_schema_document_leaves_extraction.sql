@@ -12,23 +12,23 @@
 
 -- 流水线走到抽取那一步、发现来源不要抽取时，文档得有个状态说这件事。
 -- 留在 `none` 会让 Library 把它显示成「还没排到」，而它永远不会排到
-ALTER TABLE documents DROP CONSTRAINT IF EXISTS documents_graph_status_check;
-ALTER TABLE documents
-    ADD CONSTRAINT documents_graph_status_check
+ALTER TABLE documents DROP CHECK documents_graph_status_check;
+
+ALTER TABLE documents ADD CONSTRAINT documents_graph_status_check
     CHECK (graph_status IN ('none', 'queued', 'extracting', 'done', 'failed', 'skipped'));
 
 -- 已有的库里那个文件夹是 `sync_schema_doc` 用固定名字建的，补上标记。
 -- 这里按名字找是一次性回填，不是运行时规则
 UPDATE sources
-   SET config = config || '{"extract": false}'::jsonb
+   SET config = config || '{"extract": false}'
  WHERE kind = 'folder' AND name = 'Data schemas';
 
 -- 已有的库里这份文档可能早就排过抽取。没抽成的（还没排到、或者失败了）标成
 -- skipped：留着 `failed`，Library 的「重试失败」会把它原样送回抽取，而这正是
 -- 上面说了不做的事。抽完了的（`done`）不动——它抽出来的列名实体要靠重建清掉
-UPDATE documents d
-   SET graph_status = 'skipped', graph_error = NULL
-  FROM sources s
- WHERE s.id = d.source_id
-   AND s.config -> 'extract' = 'false'::jsonb
-   AND d.graph_status IN ('none', 'failed');
+-- [OB-TODO] UPDATE documents d
+-- [OB-TODO]    SET graph_status = 'skipped', graph_error = NULL
+-- [OB-TODO]   FROM sources s
+-- [OB-TODO]  WHERE s.id = d.source_id
+-- [OB-TODO]    AND s.config -> 'extract' = 'false'::jsonb
+-- [OB-TODO]    AND d.graph_status IN ('none', 'failed')

@@ -9,7 +9,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning;
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ struct Fixture {
     chunk_bc: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let part_of = Uuid::now_v7();
@@ -37,33 +37,33 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'proof-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'proof-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'proof-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'proof-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name, materialize_inferences)
-         VALUES ($1, $2, 'proof-test', TRUE)",
+         VALUES (?, ?, 'proof-test', TRUE)",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, is_transitive)
-         VALUES ($1, $2, 'part_of', 'part of', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, is_transitive)
+         VALUES (?, ?, 'part_of', 'part of', TRUE)",
     )
     .bind(part_of)
     .bind(kb)
@@ -71,7 +71,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(a, "FarmBeats"), (b, "Azure"), (c, "Microsoft")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -80,14 +80,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .execute(pool)
         .await?;
     }
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, 'proof-test')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, 'proof-test', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'press.md', 'proof', 'ready')",
+         VALUES (?, ?, ?, 'press.md', 'proof', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -99,7 +99,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (chunk_bc, 1i32, "Azure is part of Microsoft."),
     ] {
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -124,7 +124,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 
 /// 一条断言，带一句原文当证据
 async fn asserted(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     object: Uuid,
@@ -134,7 +134,7 @@ async fn asserted(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.9)",
+         VALUES (?, ?, ?, ?, ?, 0.9)",
     )
     .bind(id)
     .bind(f.kb)
@@ -145,7 +145,7 @@ async fn asserted(
     .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version)
-         VALUES ($1, $2, $3, 'part of', $4, 1)",
+         VALUES (?, ?, ?, 'part of', ?, 1)",
     )
     .bind(id)
     .bind(chunk)
@@ -161,7 +161,7 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -222,13 +222,13 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
             .is_none());
 
         // 3. 撤掉一条前提：派生失效，证明还在，且那一步打上标记
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(bc)
             .execute(&pool)
             .await?;
         reasoning::materialize(&pool, f.kb).await?;
         let (gone,): (bool,) =
-            sqlx::query_as("SELECT invalidated_at IS NOT NULL FROM derived_facts WHERE id = $1")
+            sqlx::query_as("SELECT invalidated_at IS NOT NULL FROM derived_facts WHERE id = ?")
                 .bind(ac.id)
                 .fetch_one(&pool)
                 .await?;
@@ -245,7 +245,7 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

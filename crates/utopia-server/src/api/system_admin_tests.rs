@@ -14,8 +14,8 @@ async fn only_a_system_admin_grants_the_flag_and_the_grant_is_audited() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let (org, admin, member) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let dir = tempfile::tempdir()?;
     let cfg = utopia_core::config::AppConfig {
@@ -32,10 +32,10 @@ async fn only_a_system_admin_grants_the_flag_and_the_grant_is_audited() -> anyho
     );
     let result = async {
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES('{org}','sysadmin-route-test');
+            "INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'sysadmin-route-test');
              INSERT INTO users(id,org_id,email,password_hash,display_name,is_admin) VALUES
-               ('{admin}','{org}','{admin}@example.test','unused','Admin',TRUE),
-               ('{member}','{org}','{member}@example.test','unused','Member',FALSE);"
+               (UUID_TO_BIN('{admin}'),UUID_TO_BIN('{org}'),'{admin}@example.test','unused','Admin',TRUE),
+               (UUID_TO_BIN('{member}'),UUID_TO_BIN('{org}'),'{member}@example.test','unused','Member',FALSE);"
         ))
         .execute(&pool)
         .await?;
@@ -59,13 +59,13 @@ async fn only_a_system_admin_grants_the_flag_and_the_grant_is_audited() -> anyho
         anyhow::ensure!(grant(member).await? == StatusCode::FORBIDDEN);
         anyhow::ensure!(grant(admin).await? == StatusCode::OK);
 
-        let flag: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+        let flag: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = ?")
             .bind(member)
             .fetch_one(&pool)
             .await?;
         let audited: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_events
-              WHERE actor_id = $1 AND action = 'user.admin_granted' AND target_id = $2",
+              WHERE actor_id = ? AND action = 'user.admin_granted' AND target_id = ?",
         )
         .bind(admin)
         .bind(member)
@@ -75,7 +75,7 @@ async fn only_a_system_admin_grants_the_flag_and_the_grant_is_audited() -> anyho
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

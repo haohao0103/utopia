@@ -11,7 +11,7 @@ use utopia_store::phrase_bindings;
 use uuid::Uuid;
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     app: axum::Router,
     org: Uuid,
     kb: Uuid,
@@ -27,8 +27,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let (org, ws, kb, other_kb, editor, viewer, subject, object, property, statement) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -43,22 +43,22 @@ impl Fx {
         );
         // Only locally generated UUIDs are interpolated into fixture SQL.
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','phrase-route-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','phrase-route-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'phrase-route-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'phrase-route-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES
-                 ('{editor}','{org}','{editor}@phrase.test','editor','unused'),
-                 ('{viewer}','{org}','{viewer}@phrase.test','viewer','unused');
+                 (UUID_TO_BIN('{editor}'),UUID_TO_BIN('{org}'),'{editor}@phrase.test','editor','unused'),
+                 (UUID_TO_BIN('{viewer}'),UUID_TO_BIN('{org}'),'{viewer}@phrase.test','viewer','unused');
              INSERT INTO knowledge_bases(id,workspace_id,name) VALUES
-                 ('{kb}','{ws}','phrases'), ('{other_kb}','{ws}','other');
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'phrases'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{ws}'),'other');
              INSERT INTO kb_members(kb_id,user_id,role) VALUES
-                 ('{kb}','{editor}','editor'), ('{kb}','{viewer}','viewer'),
-                 ('{other_kb}','{editor}','editor');
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{editor}'),'editor'), (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{viewer}'),'viewer'),
+                 (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{editor}'),'editor');
              INSERT INTO entities(id,kb_id,canonical_name) VALUES
-                 ('{subject}','{kb}','Acme'), ('{object}','{kb}','London');
-             INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES
-                 ('{property}','{kb}','based_in','based in','state');
+                 (UUID_TO_BIN('{subject}'),UUID_TO_BIN('{kb}'),'Acme'), (UUID_TO_BIN('{object}'),UUID_TO_BIN('{kb}'),'London');
+             INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES
+                 (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'based_in','based in','state');
              INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES
-                 ('{statement}','{kb}','{subject}','{object}','open','based in');"
+                 (UUID_TO_BIN('{statement}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{object}'),'open','based in');"
         ))
         .execute(&pool)
         .await?;
@@ -80,7 +80,7 @@ impl Fx {
             },
         )
         .await?;
-        let binding: Uuid = sqlx::query_scalar("SELECT id FROM phrase_bindings WHERE kb_id=$1")
+        let binding: Uuid = sqlx::query_scalar("SELECT id FROM phrase_bindings WHERE kb_id=?")
             .bind(kb)
             .fetch_one(&pool)
             .await?;
@@ -138,11 +138,11 @@ impl Fx {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -176,7 +176,7 @@ async fn a_phrase_decision_is_accepted_with_its_job() -> anyhow::Result<()> {
 
         // job 排着，载荷是这个库；绑定是人判的、bound
         let (kind, job_status, payload): (String, String, Value) =
-            sqlx::query_as("SELECT kind, status, payload FROM jobs WHERE id=$1")
+            sqlx::query_as("SELECT kind, status, payload FROM jobs WHERE id=?")
                 .bind(job_id)
                 .fetch_one(&f.pool)
                 .await?;
@@ -294,7 +294,7 @@ async fn a_phrase_decision_under_a_state_says_what_a_single_date_marks() -> anyh
             (b.decided_by.as_str(), b.marks.as_deref()),
             ("person", Some("start"))
         );
-        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE id=$1")
+        let votes: Value = sqlx::query_scalar("SELECT votes FROM phrase_bindings WHERE id=?")
             .bind(f.binding)
             .fetch_one(&f.pool)
             .await?;
@@ -303,8 +303,8 @@ async fn a_phrase_decision_under_a_state_says_what_a_single_date_marks() -> anyh
         assert_eq!(body["counts"]["alignment"], 0, "{body}");
 
         sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label,temporal)
-             VALUES ($1,$2,'acquired','acquired','event')",
+            "INSERT INTO relation_types(id,kb_id,`key`,label,temporal)
+             VALUES (?,?,'acquired','acquired','event')",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)
@@ -348,7 +348,7 @@ async fn a_rule_decision_is_accepted_with_its_job() -> anyhow::Result<()> {
     };
     let run = async {
         let property: Uuid =
-            sqlx::query_scalar("SELECT id FROM relation_types WHERE kb_id=$1 AND key='based_in'")
+            sqlx::query_scalar("SELECT id FROM relation_types WHERE kb_id=? AND `key`='based_in'")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
@@ -384,7 +384,7 @@ async fn a_rule_decision_is_accepted_with_its_job() -> anyhow::Result<()> {
             .await?;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let job_id = body["job_id"].as_i64().expect("job id");
-        let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id=$1")
+        let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id=?")
             .bind(job_id)
             .fetch_one(&f.pool)
             .await?;
@@ -433,24 +433,24 @@ async fn a_held_errata_action_is_decided_by_a_person() -> anyhow::Result<()> {
         );
         let (subject, property): (Uuid, Uuid) = sqlx::query_as(
             "SELECT e.id, r.id FROM entities e, relation_types r
-              WHERE e.kb_id=$1 AND e.canonical_name='Acme' AND r.kb_id=$1 AND r.key='based_in'",
+              WHERE e.kb_id=? AND e.canonical_name='Acme' AND r.kb_id=? AND r.key='based_in'",
         )
-        .bind(f.kb)
+        .bind((f.kb).clone()).bind((f.kb).clone())
         .fetch_one(&f.pool)
         .await?;
         let object: Uuid =
-            sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=$1 AND canonical_name='London'")
+            sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=? AND canonical_name='London'")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
         sqlx::raw_sql(&format!(
-            "INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{}','acme.txt','x');
-             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{chunk}','{}','{doc}',0,'Acme is based in London.');
+            "INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{}'),'acme.txt','x');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{}'),UUID_TO_BIN('{doc}'),0,'Acme is based in London.');
              INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer) VALUES
-                 ('{typed_fact}','{}','{subject}','{property}','{object}','typed');
-             INSERT INTO errata_runs(id,kb_id,document_id) VALUES ('{run_id}','{}','{doc}');
+                 (UUID_TO_BIN('{typed_fact}'),UUID_TO_BIN('{}'),UUID_TO_BIN('{subject}'),UUID_TO_BIN('{property}'),UUID_TO_BIN('{object}'),'typed');
+             INSERT INTO errata_runs(id,kb_id,document_id) VALUES (UUID_TO_BIN('{run_id}'),UUID_TO_BIN('{}'),UUID_TO_BIN('{doc}'));
              INSERT INTO errata_actions(id,kb_id,run_id,document_id,fact_id,predicate_id,action,reason,quote,proposed,status,detail)
-             VALUES ('{action}','{}','{run_id}','{doc}','{typed_fact}','{property}','retract','wrong','Acme is based in London',
+             VALUES (UUID_TO_BIN('{action}'),UUID_TO_BIN('{}'),UUID_TO_BIN('{run_id}'),UUID_TO_BIN('{doc}'),UUID_TO_BIN('{typed_fact}'),UUID_TO_BIN('{property}'),'retract','wrong','Acme is based in London',
                      '{{\"subject\":\"Acme\",\"property\":\"based_in\",\"object\":\"London\",\"subject_id\":\"{subject}\",\"predicate_id\":\"{property}\",\"object_id\":\"{object}\"}}',
                      'held','derived 1');",
             f.kb, f.kb, f.kb, f.kb, f.kb
@@ -479,7 +479,7 @@ async fn a_held_errata_action_is_decided_by_a_person() -> anyhow::Result<()> {
             .call(&f.editor, "POST", &path, Some(json!({ "approve": true })))
             .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let live: bool = sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=$1")
+        let live: bool = sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=?")
             .bind(typed_fact)
             .fetch_one(&f.pool)
             .await?;

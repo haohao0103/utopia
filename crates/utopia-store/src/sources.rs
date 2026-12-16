@@ -1,7 +1,7 @@
 //! 摄入来源仓储："来源即文件夹"——source 是容器，挂着它摄入的文档，可定时同步。
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{MySqlPool, MySql, Transaction};
 use utopia_core::models::{Role, Source, SourceKind, SourceView, SyncRun, SOURCE_SECRET_KEYS};
 use utopia_core::{secrets, AppError, AppResult};
 use uuid::Uuid;
@@ -127,15 +127,21 @@ fn cron_next_after(expr: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<SourceView>> {
+pub async fn list(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Vec<SourceView>> {
     // config 剔掉凭据：列表给 Viewer 看，哪一种连接器的密钥都不下发。
     // 键在 `SOURCE_SECRET_KEYS` 一张表上——从前这里只减 `auth_header`，五种连接器
     // 的密钥就这么漏出去的（#246）
     // 外层别名不能与 ENTRY_SELECT 的来源别名重名；来源和当前代谓词必须留在投影内部，
     // 否则 PostgreSQL 会先计算部署中的全部 observation，再丢弃与当前来源无关的行。
+    // OB 没有 jsonb 的 `-`：剔键改成 JSON_REMOVE，路径按同一张表逐个拼出来
+    let secret_paths = SOURCE_SECRET_KEYS
+        .iter()
+        .map(|key| format!("'$.\"{key}\"'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let rows: Vec<SourceView> = sqlx::query_as(&format!(
         "SELECT listed_source.id, listed_source.kind, listed_source.name,
-                listed_source.config - $2::text[] AS config, listed_source.icon,
+                JSON_REMOVE(listed_source.config, {secret_paths}) AS config, listed_source.icon,
                 listed_source.sync_interval_minutes, listed_source.sync_cron,
                 listed_source.last_sync_at, listed_source.last_sync_status,
                 listed_source.last_sync_error, listed_source.last_sync_added,
@@ -150,9 +156,10 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<SourceView>> {
                 -- 计数上写作 0，同一件事两套说法，而 `queued_count: 0` 读起来
                 -- 像「队列空着」。计数在块里仍然 COALESCE 成 0——这时候它真是
                 -- 「这一档现在没有」，不是「不适用」。
-                CASE WHEN listed_source.kind = 'rss' THEN jsonb_build_object(
+                CASE WHEN listed_source.kind = 'rss' THEN JSON_OBJECT(
                     'state', CASE
-                        WHEN listed_source.config->>'content_mode' IS DISTINCT FROM 'full_new_items'
+                        WHEN NOT ((CAST(JSON_UNQUOTE(JSON_EXTRACT(listed_source.config, '$.content_mode')) AS CHAR) COLLATE utf8mb4_0900_as_cs)
+                                  <=> 'full_new_items')
                             THEN 'disabled'
                         WHEN listed_source.rss_baselined_at IS NULL THEN 'pending'
                         ELSE 'active' END,
@@ -165,14 +172,12 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<SourceView>> {
          FROM sources listed_source
          LEFT JOIN LATERAL (
              SELECT
-                 (count(*) FILTER (WHERE projected.state = 'baseline'))::int AS baseline_count,
-                 count(*) FILTER (WHERE projected.state = 'pending') AS pending,
-                 count(*) FILTER (WHERE projected.state IN ('queued', 'hydrating')) AS queued,
-                 count(*) FILTER (WHERE projected.state = 'retry_wait') AS retrying,
-                 count(*) FILTER (WHERE projected.state = 'complete') AS complete,
-                 count(*) FILTER (
-                     WHERE projected.state IN ('terminal', 'deleted', 'superseded')
-                 ) AS terminal
+                 CAST(count(CASE WHEN projected.state = 'baseline' THEN 1 END) AS SIGNED) AS baseline_count,
+                 count(CASE WHEN projected.state = 'pending' THEN 1 END) AS pending,
+                 count(CASE WHEN projected.state IN ('queued', 'hydrating') THEN 1 END) AS queued,
+                 count(CASE WHEN projected.state = 'retry_wait' THEN 1 END) AS retrying,
+                 count(CASE WHEN projected.state = 'complete' THEN 1 END) AS complete,
+                 count(CASE WHEN projected.state IN ('terminal', 'deleted', 'superseded') THEN 1 END) AS terminal
              FROM (
                  {}
                  WHERE listed_source.kind = 'rss'
@@ -180,11 +185,10 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<SourceView>> {
                    AND e.activation_generation = listed_source.rss_generation
              ) projected
          ) hydration ON listed_source.kind = 'rss'
-         WHERE listed_source.kb_id = $1 ORDER BY listed_source.created_at",
+         WHERE listed_source.kb_id = ? ORDER BY listed_source.created_at",
         crate::rss_full_content::ENTRY_SELECT
     ))
     .bind(kb_id)
-    .bind(SOURCE_SECRET_KEYS)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -198,8 +202,8 @@ fn opened(mut s: Source) -> AppResult<Source> {
     Ok(s)
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Source> {
-    let row: Option<Source> = sqlx::query_as("SELECT * FROM sources WHERE id = $1")
+pub async fn get(pool: &MySqlPool, id: Uuid) -> AppResult<Source> {
+    let row: Option<Source> = sqlx::query_as("SELECT * FROM sources WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -208,7 +212,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Source> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb_id: Uuid,
     kind: &str,
     name: &str,
@@ -246,9 +250,10 @@ pub async fn create(
     let full_content = rss_full_content_enabled(kind, &config)?;
     let source_id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
-    let source: Source = sqlx::query_as(
+    // OB 没有 RETURNING：id 是客户端生成的，写完按主键回查
+    sqlx::query(
         "INSERT INTO sources (id, kb_id, kind, name, config, icon, sync_interval_minutes, sync_cron)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(source_id)
     .bind(kb_id)
@@ -258,8 +263,12 @@ pub async fn create(
     .bind(icon)
     .bind(interval)
     .bind(cron_norm)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await?;
+    let source: Source = sqlx::query_as("SELECT * FROM sources WHERE id = ?")
+        .bind(source_id)
+        .fetch_one(&mut *tx)
+        .await?;
     if full_content {
         crate::rss_full_content::initialize_source(&mut tx, source.id).await?;
     }
@@ -268,10 +277,9 @@ pub async fn create(
 }
 
 /// 设置 api 来源的推送密钥（创建 / 轮换时）。
-pub async fn set_ingest_token(pool: &PgPool, source_id: Uuid, token: &str) -> AppResult<()> {
-    let res = sqlx::query("UPDATE sources SET ingest_token = $2 WHERE id = $1")
-        .bind(source_id)
-        .bind(secrets::seal(token))
+pub async fn set_ingest_token(pool: &MySqlPool, source_id: Uuid, token: &str) -> AppResult<()> {
+    let res = sqlx::query("UPDATE sources SET ingest_token = ? WHERE id = ?")
+        .bind(secrets::seal(token)).bind(source_id)
         .execute(pool)
         .await?;
     if res.rows_affected() == 0 {
@@ -291,7 +299,7 @@ fn rss_feed_url(config: &serde_json::Value) -> Option<&str> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     name: Option<&str>,
     config: Option<&serde_json::Value>,
@@ -308,7 +316,7 @@ pub async fn update(
     };
 
     let mut tx = pool.begin().await?;
-    let previous: Source = sqlx::query_as("SELECT * FROM sources WHERE id = $1 FOR UPDATE")
+    let previous: Source = sqlx::query_as("SELECT * FROM sources WHERE id = ? FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -337,36 +345,41 @@ pub async fn update(
         && (previous.config["project"].as_str().map(str::trim)
             != next_config["project"].as_str().map(str::trim)
             || (!merge_requests(&previous.config) && merge_requests(&next_config)));
-    let source: Source = sqlx::query_as(
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里（tx 是调用方已经开好的）
+    sqlx::query(
         "UPDATE sources SET
-            name = COALESCE($2, name),
-            config = COALESCE($3, config),
-            icon = COALESCE($4, icon),
-            sync_interval_minutes = CASE WHEN $5 THEN $6 ELSE sync_interval_minutes END,
-            sync_cron = CASE WHEN $5 THEN $7 ELSE sync_cron END,
-            sync_checkpoint = CASE WHEN $8 THEN NULL ELSE sync_checkpoint END
-         WHERE id = $1 RETURNING *",
+            name = COALESCE(?, name),
+            config = COALESCE(?, config),
+            icon = COALESCE(?, icon),
+            sync_interval_minutes = CASE WHEN ? THEN ? ELSE sync_interval_minutes END,
+            sync_cron = CASE WHEN ? THEN ? ELSE sync_cron END,
+            sync_checkpoint = CASE WHEN ? THEN NULL ELSE sync_checkpoint END
+         WHERE id = ?",
     )
-    .bind(id)
     .bind(name)
     .bind(Some(next_config))
     .bind(icon)
     .bind(schedule.is_some())
     .bind(schedule.as_ref().and_then(|(i, _)| *i))
+    .bind(schedule.is_some())
     .bind(schedule.as_ref().and_then(|(_, c)| c.clone()))
     .bind(reread)
-    .fetch_one(&mut *tx)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
+    let source: Source = sqlx::query_as("SELECT * FROM sources WHERE id = ?")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     if reread {
         // 正在跑的那一轮是按旧配置列的，它要写下的 checkpoint 不作数。checkpoint 本来就空着时
         // （第一轮），上面的清空挡不住它：空对空，`finish_timestamp_sync` 照样提交。把那一轮
         // 记成失败，它只认 running 的轮次，于是 checkpoint 跟着一起回滚
         sqlx::query(
-            "UPDATE source_sync_runs SET finished_at = now(), status = 'failed', error = $2
-             WHERE source_id = $1 AND status = 'running'",
+            "UPDATE source_sync_runs SET finished_at = now(6), status = 'failed', error = ?
+             WHERE source_id = ? AND status = 'running'",
         )
-        .bind(id)
-        .bind("Source configuration changed during sync")
+        .bind("Source configuration changed during sync").bind(id)
         .execute(&mut *tx)
         .await?;
     }
@@ -384,30 +397,61 @@ pub async fn update(
 /// 只动配置里的几个键：`set` 里的写进去（密钥照样封印），`remove` 里的删掉，别的键原样。
 /// 一条语句完成，不先读后写——两个请求同时改不同的键时，谁也不会把对方刚写的盖掉
 pub async fn patch_config(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     set: &serde_json::Value,
     remove: &[&str],
 ) -> AppResult<Source> {
     let mut set = set.clone();
     secrets::seal_json_keys(&mut set, SOURCE_SECRET_KEYS);
-    let source = sqlx::query_as(
-        "UPDATE sources SET config =
-            (CASE WHEN jsonb_typeof(config) = 'object' THEN config ELSE '{}'::jsonb END - $3::text[]) || $2
-         WHERE id = $1 RETURNING *",
-    )
-    .bind(id)
-    .bind(set)
-    .bind(remove)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(AppError::NotFound)?;
+    // OB 没有 RETURNING、没有 jsonb 的 `-` 与 `||`：删键用 JSON_REMOVE、写键用 JSON_SET。
+    // 仍然是一条语句完成，不先读后写——两个请求同时改不同的键时，谁也不会把对方刚写的盖掉。
+    // 用 JSON_SET 而不是 JSON_MERGE_PATCH：后者会把值为 null 的键删掉，jsonb `||` 是留着的
+    let path = |key: &str| {
+        format!(
+            "'$.\"{}\"'",
+            key.replace('\\', "\\\\").replace('"', "\\\"").replace('\'', "''")
+        )
+    };
+    let mut expr = "CASE WHEN JSON_TYPE(config) = 'OBJECT' THEN config ELSE JSON_OBJECT() END"
+        .to_string();
+    if !remove.is_empty() {
+        let paths = remove.iter().map(|k| path(k)).collect::<Vec<_>>().join(", ");
+        expr = format!("JSON_REMOVE({expr}, {paths})");
+    }
+    let mut values: Vec<&serde_json::Value> = Vec::new();
+    if let Some(map) = set.as_object() {
+        if !map.is_empty() {
+            // 值必须 CAST 成 JSON 再进 JSON_SET：sqlx 把 `serde_json::Value` 编成**字符串**
+            // 参数，而 JSON_SET 的值参数是字符串时，MySQL / OB 会把它当 JSON 字符串存进去
+            // ——对象变成 `"{\"a\":1}"` 这种二次编码。PG 的 jsonb_set 吃的是 jsonb，没有这层。
+            let assigns = map
+                .keys()
+                .map(|k| format!("{}, CAST(? AS JSON)", path(k)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            expr = format!("JSON_SET({expr}, {assigns})");
+            values.extend(map.values());
+        }
+    }
+    let update_sql = format!("UPDATE sources SET config = {expr} WHERE id = ?");
+    let mut q = sqlx::query(&update_sql);
+    for value in values {
+        q = q.bind(value);
+    }
+    q.bind(id).execute(pool).await?;
+    // 不用 rows_affected 判断存不存在：配置没变时 OB 记 0 行受影响的更新，会被误读成 NotFound
+    let source = sqlx::query_as("SELECT * FROM sources WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
     opened(source)
 }
 
 /// 删除来源；其文档保留（source_id 置 NULL，落回 Uploads 组）。
-pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    let res = sqlx::query("DELETE FROM sources WHERE id = $1")
+pub async fn delete(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
+    let res = sqlx::query("DELETE FROM sources WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -419,13 +463,13 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
 
 /// 到期待同步的来源（调度器每分钟扫）。
 /// interval 型在 SQL 里判定；cron 型取回 Rust 侧求下一次触发时刻再过滤。
-pub async fn due_sources(pool: &PgPool) -> AppResult<Vec<Source>> {
+pub async fn due_sources(pool: &MySqlPool) -> AppResult<Vec<Source>> {
     let rows: Vec<Source> = sqlx::query_as(
         "SELECT * FROM sources
          WHERE last_sync_status NOT IN ('queued', 'running')
            AND ((sync_interval_minutes IS NOT NULL
                  AND (last_sync_at IS NULL
-                      OR last_sync_at + make_interval(mins => sync_interval_minutes) <= now()))
+                      OR last_sync_at + INTERVAL sync_interval_minutes MINUTE <= now(6)))
                 OR sync_cron IS NOT NULL)",
     )
     .fetch_all(pool)
@@ -450,7 +494,7 @@ pub async fn due_sources(pool: &PgPool) -> AppResult<Vec<Source>> {
 }
 
 /// 状态、任务和 worker 通知一起提交；已在队列/运行中则返回 false。
-pub async fn enqueue_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
+pub async fn enqueue_sync(pool: &MySqlPool, id: Uuid) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let queued = mark_queued_tx(&mut tx, id).await?;
     if queued {
@@ -468,7 +512,7 @@ pub async fn enqueue_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
 
 /// 换了 Drive 文件夹，即使旧同步正在运行，也要再排一次读取新配置。
 /// 配置由调用方先保存；这里只保证状态和后续任务一起提交。
-pub async fn enqueue_sync_after_config_change(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn enqueue_sync_after_config_change(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
     let mut tx = pool.begin().await?;
     mark_queued_tx(&mut tx, id).await?;
     crate::jobs::enqueue_with_max_attempts_tx(
@@ -482,10 +526,10 @@ pub async fn enqueue_sync_after_config_change(pool: &PgPool, id: Uuid) -> AppRes
     Ok(())
 }
 
-async fn mark_queued_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResult<bool> {
+async fn mark_queued_tx(tx: &mut Transaction<'_, MySql>, id: Uuid) -> AppResult<bool> {
     let res = sqlx::query(
         "UPDATE sources SET last_sync_status = 'queued'
-         WHERE id = $1 AND last_sync_status NOT IN ('queued', 'running')",
+         WHERE id = ? AND last_sync_status NOT IN ('queued', 'running')",
     )
     .bind(id)
     .execute(&mut **tx)
@@ -493,8 +537,8 @@ async fn mark_queued_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResu
     Ok(res.rows_affected() > 0)
 }
 
-pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE sources SET last_sync_status = 'running' WHERE id = $1")
+pub async fn mark_running(pool: &MySqlPool, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE sources SET last_sync_status = 'running' WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -506,23 +550,33 @@ pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<()> {
 ///
 /// 返回值是"记了没有"，调用方据此决定要不要推事件。
 pub async fn finish_sync(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     error: Option<&str>,
     added: i32,
 ) -> AppResult<bool> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "UPDATE sources SET last_sync_status = $2, last_sync_error = $3,
-                last_sync_added = $4, last_sync_at = now()
-         WHERE id = $1
-         RETURNING kb_id, name",
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE sources SET last_sync_status = ?, last_sync_error = ?,
+                last_sync_added = ?, last_sync_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
     .bind(if error.is_some() { "failed" } else { "ok" })
     .bind(error)
     .bind(added)
-    .fetch_optional(pool)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT kb_id, name FROM sources WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
     let Some((kb_id, name)) = row else {
         return Ok(false);
     };
@@ -549,10 +603,9 @@ pub async fn finish_sync(
 }
 
 /// 记录同步时刻（避免调度器在长同步过程中重复触发后又立刻到期）。
-pub async fn touch_sync_time(pool: &PgPool, id: Uuid, at: DateTime<Utc>) -> AppResult<()> {
-    sqlx::query("UPDATE sources SET last_sync_at = $2 WHERE id = $1")
-        .bind(id)
-        .bind(at)
+pub async fn touch_sync_time(pool: &MySqlPool, id: Uuid, at: DateTime<Utc>) -> AppResult<()> {
+    sqlx::query("UPDATE sources SET last_sync_at = ? WHERE id = ?")
+        .bind(at).bind(id)
         .execute(pool)
         .await?;
     Ok(())
@@ -563,8 +616,8 @@ pub async fn touch_sync_time(pool: &PgPool, id: Uuid, at: DateTime<Utc>) -> AppR
 // ---------------------------------------------------------------------------
 
 /// 工单来源的进度独立于只保留 50 条的审计历史；NULL 也不能回退到旧的 ok 行。
-pub async fn sync_checkpoint(pool: &PgPool, source_id: Uuid) -> AppResult<Option<DateTime<Utc>>> {
-    sqlx::query_scalar("SELECT sync_checkpoint FROM sources WHERE id = $1")
+pub async fn sync_checkpoint(pool: &MySqlPool, source_id: Uuid) -> AppResult<Option<DateTime<Utc>>> {
+    sqlx::query_scalar("SELECT sync_checkpoint FROM sources WHERE id = ?")
         .bind(source_id)
         .fetch_optional(pool)
         .await?
@@ -577,21 +630,32 @@ pub async fn sync_checkpoint(pool: &PgPool, source_id: Uuid) -> AppResult<Option
 /// `finish_sync` 把「记状态」和「发告警」绑在一起，于是每触顶一次就发一个
 /// source.sync_failed 告警——同一个来源天天报同一件事（#1212）。
 pub async fn finish_sync_quiet(
-    pool: &PgPool,
+    pool: &MySqlPool,
     id: Uuid,
     error: &str,
     added: i32,
 ) -> AppResult<bool> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "UPDATE sources SET last_sync_status = 'failed', last_sync_error = $2,
-                last_sync_added = $3, last_sync_at = now()
-         WHERE id = $1 RETURNING kb_id, name",
+    // OB 没有 RETURNING：UPDATE 与回查在同一个事务里
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE sources SET last_sync_status = 'failed', last_sync_error = ?,
+                last_sync_added = ?, last_sync_at = now(6)
+         WHERE id = ?",
     )
-    .bind(id)
     .bind(error)
     .bind(added)
-    .fetch_optional(pool)
+    .bind(id)
+    .execute(&mut *tx)
     .await?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT kb_id, name FROM sources WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
     Ok(row.is_some())
 }
 
@@ -606,7 +670,7 @@ pub async fn finish_sync_quiet(
 ///
 /// 两者对读端点都是同一句话：**下一轮的下界**。
 pub async fn finish_timestamp_sync(
-    pool: &PgPool,
+    pool: &MySqlPool,
     run_id: Uuid,
     source_id: Uuid,
     previous_checkpoint: Option<DateTime<Utc>>,
@@ -620,16 +684,16 @@ pub async fn finish_timestamp_sync(
         ));
     }
     let mut tx = pool.begin().await?;
+    // CAS 的旧值必须 CAST 成 DATETIME(6)：列是 datetime(6)，而 OB 的 CAST(x AS DATETIME)
+    // 会把小数秒截掉（实测 `2024-01-01 10:00:00.123456` → `10:00:00`），于是 `<=>` 永远
+    // 对不上，previous_checkpoint 非空时整条更新落空、游标永远推不动。
     let source = sqlx::query(
-        "UPDATE sources SET sync_checkpoint = $3, last_sync_status = 'ok',
-                last_sync_error = NULL, last_sync_added = $4, last_sync_at = now()
-         WHERE id = $1 AND kind IN ('github_issues', 'gitlab_issues', 'jira_issues', 'custom')
-           AND sync_checkpoint IS NOT DISTINCT FROM $2::timestamptz",
+        "UPDATE sources SET sync_checkpoint = ?, last_sync_status = 'ok',
+                last_sync_error = NULL, last_sync_added = ?, last_sync_at = now(6)
+         WHERE id = ? AND kind IN ('github_issues', 'gitlab_issues', 'jira_issues', 'custom')
+           AND (sync_checkpoint <=> CAST(? AS DATETIME(6)))",
     )
-    .bind(source_id)
-    .bind(previous_checkpoint)
-    .bind(checkpoint)
-    .bind(created_docs + updated_docs)
+    .bind(checkpoint).bind(created_docs + updated_docs).bind(source_id).bind(previous_checkpoint)
     .execute(&mut *tx)
     .await?;
     if source.rows_affected() != 1 {
@@ -638,14 +702,11 @@ pub async fn finish_timestamp_sync(
         ));
     }
     let run = sqlx::query(
-        "UPDATE source_sync_runs SET finished_at = now(), status = 'ok', error = NULL,
-                created_docs = $3, updated_docs = $4
-         WHERE id = $1 AND source_id = $2 AND status = 'running'",
+        "UPDATE source_sync_runs SET finished_at = now(6), status = 'ok', error = NULL,
+                created_docs = ?, updated_docs = ?
+         WHERE id = ? AND source_id = ? AND status = 'running'",
     )
-    .bind(run_id)
-    .bind(source_id)
-    .bind(created_docs)
-    .bind(updated_docs)
+    .bind(created_docs).bind(updated_docs).bind(run_id).bind(source_id)
     .execute(&mut *tx)
     .await?;
     if run.rows_affected() != 1 {
@@ -654,20 +715,20 @@ pub async fn finish_timestamp_sync(
         ));
     }
     sqlx::query(
-        "DELETE FROM source_sync_runs WHERE source_id = $1 AND id NOT IN
-         (SELECT id FROM source_sync_runs WHERE source_id = $1
+        "DELETE FROM source_sync_runs WHERE source_id = ? AND id NOT IN
+         (SELECT id FROM source_sync_runs WHERE source_id = ?
           ORDER BY started_at DESC LIMIT 50)",
     )
-    .bind(source_id)
+    .bind((source_id).clone()).bind((source_id).clone())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(())
 }
 
-pub async fn start_run(pool: &PgPool, source_id: Uuid) -> AppResult<Uuid> {
+pub async fn start_run(pool: &MySqlPool, source_id: Uuid) -> AppResult<Uuid> {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO source_sync_runs (id, source_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO source_sync_runs (id, source_id) VALUES (?, ?)")
         .bind(id)
         .bind(source_id)
         .execute(pool)
@@ -676,7 +737,7 @@ pub async fn start_run(pool: &PgPool, source_id: Uuid) -> AppResult<Uuid> {
 }
 
 pub async fn finish_run(
-    pool: &PgPool,
+    pool: &MySqlPool,
     run_id: Uuid,
     source_id: Uuid,
     error: Option<&str>,
@@ -684,34 +745,30 @@ pub async fn finish_run(
     updated_docs: i32,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE source_sync_runs SET finished_at = now(), status = $2, error = $3,
-                created_docs = $4, updated_docs = $5
-         WHERE id = $1",
+        "UPDATE source_sync_runs SET finished_at = now(6), status = ?, error = ?,
+                created_docs = ?, updated_docs = ?
+         WHERE id = ?",
     )
-    .bind(run_id)
-    .bind(if error.is_some() { "failed" } else { "ok" })
-    .bind(error)
-    .bind(created_docs)
-    .bind(updated_docs)
+    .bind(if error.is_some() { "failed" } else { "ok" }).bind(error).bind(created_docs).bind(updated_docs).bind(run_id)
     .execute(pool)
     .await?;
     // 每来源只留最近 50 条
     sqlx::query(
-        "DELETE FROM source_sync_runs WHERE source_id = $1 AND id NOT IN
-         (SELECT id FROM source_sync_runs WHERE source_id = $1
+        "DELETE FROM source_sync_runs WHERE source_id = ? AND id NOT IN
+         (SELECT id FROM source_sync_runs WHERE source_id = ?
           ORDER BY started_at DESC LIMIT 50)",
     )
-    .bind(source_id)
+    .bind((source_id).clone()).bind((source_id).clone())
     .execute(pool)
     .await?;
     Ok(())
 }
 
-pub async fn list_runs(pool: &PgPool, source_id: Uuid, limit: i64) -> AppResult<Vec<SyncRun>> {
+pub async fn list_runs(pool: &MySqlPool, source_id: Uuid, limit: i64) -> AppResult<Vec<SyncRun>> {
     let rows: Vec<SyncRun> = sqlx::query_as(
         "SELECT id, started_at, finished_at, status, created_docs, updated_docs, error
-         FROM source_sync_runs WHERE source_id = $1
-         ORDER BY started_at DESC LIMIT $2",
+         FROM source_sync_runs WHERE source_id = ?
+         ORDER BY started_at DESC LIMIT ?",
     )
     .bind(source_id)
     .bind(limit)

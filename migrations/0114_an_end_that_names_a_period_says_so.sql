@@ -13,7 +13,9 @@
 -- 名字换掉这条约束，去掉起点那一条（Rust 一侧同一句话在 `graph::period_mark_fits`）。
 --
 -- 约束先删再加，整份文件可以重放。
-ALTER TABLE facts ADD COLUMN IF NOT EXISTS end_after_period BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE facts DROP CONSTRAINT IF EXISTS facts_end_after_period_needs_a_stated_end;
+ALTER TABLE facts ADD COLUMN end_after_period TINYINT(1) NOT NULL DEFAULT 0;
+
+-- [OB] DROP CONSTRAINT IF EXISTS facts_end_after_period_needs_a_stated_end：此前未创建过，跳过
+
 ALTER TABLE facts ADD CONSTRAINT facts_end_after_period_needs_a_stated_end
-  CHECK (NOT end_after_period OR (valid_from IS NOT NULL AND valid_to IS NOT NULL AND NOT end_derived));
+  CHECK ((end_after_period = 0) OR (valid_from IS NOT NULL AND valid_to IS NOT NULL AND (end_derived = 0)));

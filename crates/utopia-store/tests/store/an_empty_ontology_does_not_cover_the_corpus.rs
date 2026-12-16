@@ -6,7 +6,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::ontology::{uncovered, Uncovered};
 use uuid::Uuid;
 
@@ -17,8 +17,8 @@ async fn kind_words_and_phrases_with_no_place_are_counted_per_base() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -31,9 +31,9 @@ async fn kind_words_and_phrases_with_no_place_are_counted_per_base() -> anyhow::
         Uuid::now_v7(),
     );
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','{ORG}');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','{ORG}');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','a'), ('{other}','{ws}','b');"
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'{ORG}');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'{ORG}');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'a'), (UUID_TO_BIN('{other}'),UUID_TO_BIN('{ws}'),'b');"
     ))
     .execute(&pool)
     .await?;
@@ -49,7 +49,7 @@ async fn kind_words_and_phrases_with_no_place_are_counted_per_base() -> anyhow::
         // 读过文档、一个类都没有：每个类别词都没着落
         for word in ["person", "project", "city"] {
             sqlx::query(
-                "INSERT INTO type_bindings (id, kb_id, kind_word, status) VALUES ($1, $2, $3, 'none')",
+                "INSERT INTO type_bindings (id, kb_id, kind_word, status, words) VALUES (?, ?, ?, 'none', CAST('[]' AS JSON))",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -60,18 +60,18 @@ async fn kind_words_and_phrases_with_no_place_are_counted_per_base() -> anyhow::
         assert_eq!(uncovered(&pool, kb).await?.kind_words, 3);
 
         // 加了一个类、一条属性：绑上的不算，判成 none 的和两票不一致的都算
-        sqlx::raw_sql(&format!(
-            "INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{person}','{kb}','person','person');
-             INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description)
-                 VALUES ('{leads}','{kb}','leads','leads','relation','state','');
-             UPDATE type_bindings SET status='bound', type_id='{person}'
-              WHERE kb_id='{kb}' AND kind_word='person';
-             UPDATE type_bindings SET status='undecided' WHERE kb_id='{kb}' AND kind_word='city';
-             INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status, relation_type_id, direction)
-                 VALUES ('{}','{kb}','负责','{person}','bound','{leads}','forward'),
-                        ('{}','{kb}','汇报给','{person}','none',NULL,NULL),
-                        ('{}','{kb}','调任','{person}','undecided',NULL,NULL);
-             INSERT INTO type_bindings (id, kb_id, kind_word, status) VALUES ('{}','{other}','supplier','none');",
+    sqlx::raw_sql(&format!(
+            "INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','person');
+             INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,description)
+                 VALUES (UUID_TO_BIN('{leads}'),UUID_TO_BIN('{kb}'),'leads','leads','relation','state','');
+             UPDATE type_bindings SET status='bound', type_id=UUID_TO_BIN('{person}')
+              WHERE kb_id=UUID_TO_BIN('{kb}') AND kind_word='person';
+             UPDATE type_bindings SET status='undecided' WHERE kb_id=UUID_TO_BIN('{kb}') AND kind_word='city';
+             INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status, relation_type_id, direction, examples)
+                 VALUES (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'负责',UUID_TO_BIN('{person}'),'bound',UUID_TO_BIN('{leads}'),'forward', CAST('[]' AS JSON)),
+                        (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'汇报给',UUID_TO_BIN('{person}'),'none',NULL,NULL, CAST('[]' AS JSON)),
+                        (UUID_TO_BIN('{}'),UUID_TO_BIN('{kb}'),'调任',UUID_TO_BIN('{person}'),'undecided',NULL,NULL, CAST('[]' AS JSON));
+             INSERT INTO type_bindings (id, kb_id, kind_word, status, words) VALUES (UUID_TO_BIN('{}'),UUID_TO_BIN('{other}'),'supplier','none', CAST('[]' AS JSON));",
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -90,7 +90,7 @@ async fn kind_words_and_phrases_with_no_place_are_counted_per_base() -> anyhow::
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

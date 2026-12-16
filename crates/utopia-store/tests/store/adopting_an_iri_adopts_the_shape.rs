@@ -10,7 +10,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -18,24 +18,24 @@ async fn adopting_an_iri_turns_the_class_square() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // 开跑前先扫地：断言 panic 会跳过 teardown，一次失败会给下一次留垃圾
     sqlx::query("DELETE FROM organizations WHERE name = 'adopt-shape-test'")
         .execute(&pool)
         .await?;
 
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'adopt-shape-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'adopt-shape-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'adopt-shape-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'adopt-shape-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'adopt-shape-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'adopt-shape-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -46,15 +46,15 @@ async fn adopting_an_iri_turns_the_class_square() -> anyhow::Result<()> {
         // 一个「语料里长出来的」类：没有 IRI，所以是圆的
         let grown = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label, color, shape)
-             VALUES ($1, $2, 'person', 'Person', '#7fd0ff', 'circle')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape)
+             VALUES (?, ?, 'person', 'Person', '#7fd0ff', 'circle')",
         )
         .bind(grown)
         .bind(kb)
         .execute(&pool)
         .await?;
 
-        let shape: String = sqlx::query_scalar("SELECT shape FROM entity_types WHERE id = $1")
+        let shape: String = sqlx::query_scalar("SELECT shape FROM entity_types WHERE id = ?")
             .bind(grown)
             .fetch_one(&pool)
             .await?;
@@ -71,7 +71,7 @@ async fn adopting_an_iri_turns_the_class_square() -> anyhow::Result<()> {
         assert_eq!(adopted, Some(grown), "该认到那个已有的类上");
 
         let (iri, shape, color): (Option<String>, String, String) =
-            sqlx::query_as("SELECT iri, shape, color FROM entity_types WHERE id = $1")
+            sqlx::query_as("SELECT iri, shape, color FROM entity_types WHERE id = ?")
                 .bind(grown)
                 .fetch_one(&pool)
                 .await?;
@@ -93,7 +93,7 @@ async fn adopting_an_iri_turns_the_class_square() -> anyhow::Result<()> {
         )
         .await?;
         assert_eq!(again, None, "已被认领的类不该被另一个词汇表抢走");
-        let iri2: Option<String> = sqlx::query_scalar("SELECT iri FROM entity_types WHERE id = $1")
+        let iri2: Option<String> = sqlx::query_scalar("SELECT iri FROM entity_types WHERE id = ?")
             .bind(grown)
             .fetch_one(&pool)
             .await?;

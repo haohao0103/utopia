@@ -9,4 +9,4 @@
 -- 从同一个快照里读。写判定时在同一事务里按当前的类重算，对不上就不收这份回复；worker 每轮
 -- 按当前的输入重算，对不上就是过期。NULL = 这一列出现之前的代理判定，各重判一次；人的
 -- 判定不带指纹，也不按指纹重判。
-ALTER TABLE type_bindings ADD COLUMN basis TEXT;
+ALTER TABLE type_bindings ADD COLUMN basis VARCHAR(255);

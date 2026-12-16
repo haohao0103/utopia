@@ -9,7 +9,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 struct Fixture {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     app: axum::Router,
     org: Uuid,
     kb: Uuid,
@@ -29,30 +29,30 @@ impl Fixture {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let id = Uuid::now_v7;
         let (org, ws, reader, kb, other_kb) = (id(), id(), id(), id(), id());
         let (person, knows, entity, peer, fact, doc) = (id(), id(), id(), id(), id(), id());
         // 插进去的只有本地生成的 UUID 和写死的日期
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','token-read-test');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','token-read-test');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'token-read-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'token-read-test');
              INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES
-                 ('{reader}','{org}','{reader}@token-read.test','Reader','unused');
+                 (UUID_TO_BIN('{reader}'),UUID_TO_BIN('{org}'),'{reader}@token-read.test','Reader','unused');
              INSERT INTO knowledge_bases(id,workspace_id,name) VALUES
-                 ('{kb}','{ws}','mirror'), ('{other_kb}','{ws}','other');
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'mirror'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{ws}'),'other');
              INSERT INTO kb_members(kb_id,user_id,role) VALUES
-                 ('{kb}','{reader}','viewer'), ('{other_kb}','{reader}','viewer');
-             INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{person}','{kb}','person','Person');
-             INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES
-                 ('{knows}','{kb}','knows','knows','state');
-             INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at) VALUES
-                 ('{entity}','{kb}','{person}','Zhang San','2026-01-01'),
-                 ('{peer}','{kb}','{person}','Li Si','2026-01-01');
+                 (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{reader}'),'viewer'), (UUID_TO_BIN('{other_kb}'),UUID_TO_BIN('{reader}'),'viewer');
+             INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','Person');
+             INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES
+                 (UUID_TO_BIN('{knows}'),UUID_TO_BIN('{kb}'),'knows','knows','state');
+             INSERT INTO entities(id,kb_id,type_id,canonical_name,created_at, attrs) VALUES
+                 (UUID_TO_BIN('{entity}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Zhang San','2026-01-01', CAST('{{}}' AS JSON)),
+                 (UUID_TO_BIN('{peer}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{person}'),'Li Si','2026-01-01', CAST('{{}}' AS JSON));
              INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,recorded_at,confidence)
-                 VALUES ('{fact}','{kb}','{entity}','{knows}','{peer}','2026-01-01',0.9);
-             INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','spec.md','x');"
+                 VALUES (UUID_TO_BIN('{fact}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{entity}'),UUID_TO_BIN('{knows}'),UUID_TO_BIN('{peer}'),'2026-01-01',0.9);
+             INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'spec.md','x');"
         ))
         .execute(&pool)
         .await?;
@@ -152,7 +152,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -211,7 +211,7 @@ async fn an_export_by_token_is_audited_under_its_owner_with_the_token_id() -> an
         anyhow::ensure!(status == StatusCode::OK, "{path}: {status}");
 
         let audited: (Option<Uuid>, serde_json::Value) = sqlx::query_as(
-            "SELECT actor_id, detail FROM audit_events WHERE kb_id = $1 AND action = 'kb.exported'",
+            "SELECT actor_id, detail FROM audit_events WHERE kb_id = ? AND action = 'kb.exported'",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -256,9 +256,9 @@ async fn seed_pushed_and_foreign_sources(
     let (pushed, custom, foreign) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (kb, other_kb) = (f.kb, f.other_kb);
     sqlx::raw_sql(&format!(
-        "INSERT INTO sources(id,kb_id,kind,name) VALUES
-             ('{pushed}','{kb}','api','ci'), ('{custom}','{kb}','custom','poll'),
-             ('{foreign}','{other_kb}','api','ci');"
+        "INSERT INTO sources(id,kb_id,kind,name, config) VALUES
+             (UUID_TO_BIN('{pushed}'),UUID_TO_BIN('{kb}'),'api','ci', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{custom}'),UUID_TO_BIN('{kb}'),'custom','poll', CAST('{{}}' AS JSON)),
+             (UUID_TO_BIN('{foreign}'),UUID_TO_BIN('{other_kb}'),'api','ci', CAST('{{}}' AS JSON));"
     ))
     .execute(&f.pool)
     .await?;
@@ -266,17 +266,13 @@ async fn seed_pushed_and_foreign_sources(
         let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO documents(id,kb_id,source_id,external_key,filename,sha256)
-             VALUES($1,$2,$3,$4,$5,$5)",
+             VALUES(?,?,?,?,?,?)",
         )
-        .bind(doc)
-        .bind(kb)
-        .bind(pushed)
-        .bind(format!("api:{identity}"))
-        .bind(identity)
+        .bind(doc).bind(kb).bind(pushed).bind(format!("api:{identity}")).bind((identity).clone()).bind((identity).clone())
         .execute(&f.pool)
         .await?;
         sqlx::query(
-            "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES($1,$2,$3,0,'harvest notes')",
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES(?,?,?,0,'harvest notes')",
         )
         .bind(chunk)
         .bind(kb)
@@ -410,8 +406,8 @@ async fn an_exact_name_search_by_a_read_token_returns_only_that_entity() -> anyh
     };
     let result = async {
         sqlx::query(
-            "INSERT INTO entities(id,kb_id,type_id,canonical_name)
-             VALUES ($1,$2,$3,'Zhang San Jr')",
+            "INSERT INTO entities(id,kb_id,type_id,canonical_name, attrs)
+             VALUES (?,?,?,'Zhang San Jr', CAST('{}' AS JSON))",
         )
         .bind(Uuid::now_v7())
         .bind(f.kb)

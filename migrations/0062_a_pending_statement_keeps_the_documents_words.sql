@@ -9,17 +9,16 @@
 -- 全部可空、纯增量：老的带本体形状的行一列不动。`phrase` 非空就是开放陈述，其余
 -- 四列只在它非空时有意义。时间词照抄、从不是日期（0045）；偏移由服务端搜文本算出，
 -- 从不取模型报的数。
-ALTER TABLE pending_facts
-    -- 文档自己的关系短语（开放陈述）；老的带本体形状为 NULL
-    ADD COLUMN phrase      TEXT,
-    -- [{"role": "amount", "value": "$2 million"} | {"role": "to", "entity_id": "<uuid>"}]
-    ADD COLUMN qualifiers  JSONB,
-    -- [{"text": "March 4, 2011", "char_start": 143}]  照抄的字，永远不是日期
-    ADD COLUMN time_words  JSONB,
-    -- 引文在 chunks.text 里的字符偏移（不是字节），服务端算出；NULL = 没定位到
-    ADD COLUMN quote_start INT,
-    ADD COLUMN quote_end   INT;
+ALTER TABLE pending_facts ADD COLUMN phrase VARCHAR(255) ;
+
+ALTER TABLE pending_facts ADD COLUMN qualifiers JSON ;
+
+ALTER TABLE pending_facts ADD COLUMN time_words JSON ;
+
+ALTER TABLE pending_facts ADD COLUMN quote_start INT ;
+
+ALTER TABLE pending_facts ADD COLUMN quote_end INT;
 
 -- 拒绝过的开放陈述按 (主语, 短语, 宾语) 挡，不按 (主语, 谓词, 宾语)：
 -- 同一对实体之间换一个短语是另一句话，不该被上一句的拒绝连累
-ALTER TABLE rejected_facts ADD COLUMN phrase TEXT;
+ALTER TABLE rejected_facts ADD COLUMN phrase VARCHAR(255);

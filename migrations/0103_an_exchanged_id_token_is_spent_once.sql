@@ -5,8 +5,8 @@
 -- 不记 `jti`——不是每个身份提供方都发；整个令牌的哈希一定有。
 -- 行只活到令牌本身不再被接受的那一刻，之后每次换会话时顺手扫掉。
 CREATE TABLE oidc_exchanges (
-    token_hash TEXT PRIMARY KEY,
-    expires_at TIMESTAMPTZ NOT NULL
-);
+    token_hash VARCHAR(128) PRIMARY KEY,
+    expires_at DATETIME(6) NOT NULL
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE INDEX oidc_exchanges_expiry_idx ON oidc_exchanges (expires_at);

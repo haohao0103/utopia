@@ -13,12 +13,12 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::documents;
 use uuid::Uuid;
 
 struct Fx {
-    pool: PgPool,
+    pool: MySqlPool,
     org: Uuid,
     ws: Uuid,
     kb: Uuid,
@@ -29,13 +29,13 @@ async fn seed() -> anyhow::Result<Option<Fx>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'purge-blobs-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'purge-blobs-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'purge-blobs-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'purge-blobs-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
@@ -52,10 +52,10 @@ async fn seed() -> anyhow::Result<Option<Fx>> {
     }))
 }
 
-async fn base(pool: &PgPool, ws: Uuid) -> anyhow::Result<Uuid> {
+async fn base(pool: &MySqlPool, ws: Uuid) -> anyhow::Result<Uuid> {
     let kb = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'purge-blobs-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'purge-blobs-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -73,7 +73,7 @@ impl Fx {
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status)
-             VALUES ($1, $2, $3, $4, 'ready')",
+             VALUES (?, ?, ?, ?, 'ready')",
         )
         .bind(id)
         .bind(kb)
@@ -86,7 +86,7 @@ impl Fx {
 
     async fn version(&self, doc: Uuid, version: i32, sha: &str) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO document_versions (id, document_id, version, sha256) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO document_versions (id, document_id, version, sha256) VALUES (?, ?, ?, ?)",
         )
         .bind(Uuid::now_v7())
         .bind(doc)
@@ -107,10 +107,10 @@ impl Fx {
         let mut out = Vec::new();
         for s in shas {
             let (referenced,): (bool,) = sqlx::query_as(
-                "SELECT EXISTS (SELECT 1 FROM documents WHERE sha256 = $1 AND purged_at IS NULL)
-                     OR EXISTS (SELECT 1 FROM document_versions WHERE sha256 = $1)",
+                "SELECT EXISTS (SELECT 1 FROM documents WHERE sha256 = ? AND purged_at IS NULL)
+                     OR EXISTS (SELECT 1 FROM document_versions WHERE sha256 = ?)",
             )
-            .bind(s)
+            .bind((s).clone()).bind((s).clone())
             .fetch_one(&self.pool)
             .await?;
             if !referenced {
@@ -121,7 +121,7 @@ impl Fx {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -246,10 +246,10 @@ async fn the_batched_answer_equals_the_one_by_one_answer() -> anyhow::Result<()>
     );
 
     let shas: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT sha256 FROM document_versions WHERE document_id = $1
-         UNION SELECT sha256 FROM documents WHERE id = $1",
+        "SELECT DISTINCT sha256 FROM document_versions WHERE document_id = ?
+         UNION SELECT sha256 FROM documents WHERE id = ?",
     )
-    .bind(a)
+    .bind((a).clone()).bind((a).clone())
     .fetch_all(&f.pool)
     .await?;
     let mut batched = f.purge(f.kb, a).await?;

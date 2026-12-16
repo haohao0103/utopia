@@ -13,7 +13,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fixture {
@@ -26,7 +26,7 @@ struct Fixture {
     mute: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let etype = Uuid::now_v7();
     let (subject, object) = (Uuid::now_v7(), Uuid::now_v7());
@@ -38,30 +38,30 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     );
     let (surfaced, mute) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'no-predicate-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'no-predicate-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'no-predicate-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'no-predicate-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'no-predicate-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'no-predicate-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'org', '组织')")
+    sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'org', '组织')")
         .bind(etype)
         .bind(kb)
         .execute(pool)
         .await?;
     for (id, name) in [(subject, "Acme"), (object, "Beta")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -71,14 +71,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
 
-    sqlx::query("INSERT INTO sources (id, kb_id, name) VALUES ($1, $2, '临时来源')")
+    sqlx::query("INSERT INTO sources (id, kb_id, name, config) VALUES (?, ?, '临时来源', CAST('{}' AS JSON))")
         .bind(src)
         .bind(kb)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-         VALUES ($1, $2, $3, 'note.md', 'nopredicate', 'ready')",
+         VALUES (?, ?, ?, 'note.md', 'nopredicate', 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -90,7 +90,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (chunk_b, 1i32, "Acme acquired Beta again."),
     ] {
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -109,7 +109,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                 valid_from, valid_from_precision, confidence)
-             VALUES ($1, $2, $3, NULL, $4, $5, 'day', 0.9)",
+             VALUES (?, ?, ?, NULL, ?, ?, 'day', 0.9)",
         )
         .bind(id)
         .bind(kb)
@@ -130,9 +130,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (mute, chunk_a, None),
     ] {
         sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, document_id, proposed_predicate, quote)
-             VALUES ($1, $2, $3, $4, 'Acme acquired Beta.')
-             ON CONFLICT DO NOTHING",
+            "INSERT IGNORE INTO fact_evidence (fact_id, chunk_id, document_id, proposed_predicate, quote)
+             VALUES (?, ?, ?, ?, 'Acme acquired Beta.')
+             ",
         )
         .bind(fact)
         .bind(chunk)
@@ -156,7 +156,7 @@ async fn a_fact_without_a_predicate_is_still_visible_everywhere() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     // **开跑前先扫地。** 断言 panic 会跳过下面的 teardown（它只接住 Err 那条路），
     // 于是一次失败的跑会给下一次留下垃圾。清干净比把每条断言改成返回 Err 便宜
     sqlx::query("DELETE FROM organizations WHERE name = 'no-predicate-test'")
@@ -166,13 +166,13 @@ async fn a_fact_without_a_predicate_is_still_visible_everywhere() -> anyhow::Res
 
     let run = async {
         // 1. 显示口径：众数胜出，且不是随机的那一个
-        let word: Option<String> = sqlx::query_scalar("SELECT fact_surface_predicate($1)")
+        let word: Option<String> = sqlx::query_scalar("SELECT fact_surface_predicate(?)")
             .bind(f.surfaced)
             .fetch_one(&pool)
             .await?;
         assert_eq!(word.as_deref(), Some("acquired"), "该取出现最多的说法");
 
-        let none: Option<String> = sqlx::query_scalar("SELECT fact_surface_predicate($1)")
+        let none: Option<String> = sqlx::query_scalar("SELECT fact_surface_predicate(?)")
             .bind(f.mute)
             .fetch_one(&pool)
             .await?;
@@ -224,7 +224,7 @@ async fn a_fact_without_a_predicate_is_still_visible_everywhere() -> anyhow::Res
         let valued = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, layer, phrase, object_value, confidence)
-             VALUES ($1, $2, $3, 'open', 'known as', jsonb_build_object('value', 'Acme Inc.'), 0.9)",
+             VALUES (?, ?, ?, 'open', 'known as', JSON_OBJECT('value', 'Acme Inc.'), 0.9)",
         )
         .bind(valued)
         .bind(f.kb)
@@ -233,7 +233,7 @@ async fn a_fact_without_a_predicate_is_still_visible_everywhere() -> anyhow::Res
         .await?;
         sqlx::query(
             "INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
-             SELECT $1, chunk_id, document_id, 'Acme Inc.' FROM fact_evidence WHERE fact_id = $2 LIMIT 1",
+             SELECT ?, chunk_id, document_id, 'Acme Inc.' FROM fact_evidence WHERE fact_id = ? LIMIT 1",
         )
         .bind(valued)
         .bind(f.surfaced)
@@ -280,7 +280,7 @@ async fn a_fact_without_a_predicate_is_still_visible_everywhere() -> anyhow::Res
         // 随之退场。所以这里改守更强的那条性质：**建库路径上不存在任何
         // 代码硬塞的关系**，`builtin` 那一列在新库里恒为空。
         let seeded: Vec<String> =
-            sqlx::query_scalar("SELECT key FROM relation_types WHERE kb_id = $1 AND builtin")
+            sqlx::query_scalar("SELECT `key` FROM relation_types WHERE kb_id = ? AND builtin")
                 .bind(f.kb)
                 .fetch_all(&pool)
                 .await?;

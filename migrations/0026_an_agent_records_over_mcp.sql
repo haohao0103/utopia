@@ -8,5 +8,6 @@
 -- 令牌撤销是**痕迹**不是删除（0014），行还在，所以这一列平时不会变空；
 -- ON DELETE SET NULL 是为了人被删除时连带删掉令牌的那条路——待确认的事实
 -- 不该跟着消失，它已经等在那里了。
-ALTER TABLE pending_facts
-    ADD COLUMN proposed_token UUID REFERENCES personal_tokens(id) ON DELETE SET NULL;
+ALTER TABLE pending_facts ADD COLUMN proposed_token BINARY(16);
+
+ALTER TABLE pending_facts ADD CONSTRAINT pending_facts_proposed_token_fkey FOREIGN KEY (proposed_token) REFERENCES personal_tokens (id) ON DELETE SET NULL;

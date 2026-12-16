@@ -6,11 +6,14 @@
 //!
 //! 两种都是坏行，触发器与导出侧一律拒。
 //!
-//! 坏行靠 `SET LOCAL session_replication_role='replica'` 造——只关本事务的
-//! 触发器（含 FK 强制），提交即恢复；这同时允许造出「指着的行已不在」的
-//! 悬空引用，正是从 0070 之前的备份恢复进来的形态。
+//! 坏行靠 `SET FOREIGN_KEY_CHECKS = 0` 造——OB 没有 PG 的
+//! `session_replication_role`，外键检查关掉也管不住触发器，所以写入侧的
+//! `kbguard_*` 守卫要先整体摘掉、造完再整份重放 0138 装回去（见
+//! [`drop_write_guards`]）。这同时允许造出「指着的行已不在」的悬空引用，
+//! 正是从 0070 之前的备份恢复进来的形态。
 
-use sqlx::{Acquire, PgPool};
+use crate::write_guards::{drop_write_guards, restore_write_guards, DB_SERIAL};
+use sqlx::{Acquire, MySqlPool};
 use uuid::Uuid;
 
 struct Fixture {
@@ -45,7 +48,7 @@ struct Fixture {
 }
 
 /// 两库，每库一套能被引用的零件：文档/段落/实体/事实/谓词/类/公理规则/业务规则/派生
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, a, b) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -66,18 +69,18 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     let (erun_a, erun_b) = (Uuid::now_v7(), Uuid::now_v7());
     let eact_a = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'xkb-ref-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'xkb-ref-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'xkb-ref-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'xkb-ref-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     for kb in [a, b] {
         sqlx::query(
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'xkb-ref-test')",
+            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'xkb-ref-test')",
         )
         .bind(kb)
         .bind(ws)
@@ -86,7 +89,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-         VALUES ($1, $2, 'a.md', 'sha-a', 'ready', 'file:///a.md')",
+         VALUES (?, ?, 'a.md', 'sha-a', 'ready', 'file:///a.md')",
     )
     .bind(doc_a)
     .bind(a)
@@ -94,14 +97,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status, external_key)
-         VALUES ($1, $2, 'b.md', 'sha-b', 'ready', 'file:///b.md')",
+         VALUES (?, ?, 'b.md', 'sha-b', 'ready', 'file:///b.md')",
     )
     .bind(doc_b)
     .bind(b)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'x')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'x')",
     )
     .bind(chunk_a)
     .bind(a)
@@ -109,7 +112,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'x')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'x')",
     )
     .bind(chunk_b)
     .bind(b)
@@ -117,7 +120,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     for (id, kb) in [(ent_a, a), (ent_b, b)] {
-        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, 'e')")
+        sqlx::query("INSERT INTO entities (id, kb_id, canonical_name, attrs) VALUES (?, ?, 'e', CAST('{}' AS JSON))")
             .bind(id)
             .bind(kb)
             .execute(pool)
@@ -126,7 +129,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     for (id, kb, s, o) in [(fact_a, a, ent_a, ent_a), (fact_b, b, ent_b, ent_b)] {
         sqlx::query(
             "INSERT INTO facts (id, kb_id, subject_id, object_id, confidence)
-             VALUES ($1, $2, $3, $4, 0.9)",
+             VALUES (?, ?, ?, ?, 0.9)",
         )
         .bind(id)
         .bind(kb)
@@ -136,7 +139,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     for (id, kb) in [(rel_a, a), (rel_b, b)] {
-        sqlx::query("INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, $3, 'r')")
+        sqlx::query("INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, ?, 'r')")
             .bind(id)
             .bind(kb)
             .bind(format!("r-{id}"))
@@ -144,7 +147,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
             .await?;
     }
     for (id, kb) in [(cls_a, a), (cls_b, b)] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, 'c')")
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, 'c')")
             .bind(id)
             .bind(kb)
             .bind(format!("c-{id}"))
@@ -153,7 +156,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     for (id, kb, pred) in [(rule_a, a, rel_a), (rule_b, b, rel_b)] {
         sqlx::query(
-            "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+            "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
         )
         .bind(id)
         .bind(kb)
@@ -165,7 +168,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         sqlx::query(
             "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                          conclude_predicate_id, conclude_value)
-             VALUES ($1, $2, $3, $4, 'attribute', $5, '42'::jsonb)",
+             VALUES (?, ?, ?, ?, 'attribute', ?, CAST('42' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -181,7 +184,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -196,9 +199,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     // 每库一套,供越库断言取用
     for (id, kb, pred) in [(irule_a, a, rel_a), (irule_b, b, rel_b)] {
         sqlx::query(
-            "INSERT INTO implication_rules (id, kb_id, trigger, phrase,
-                                           conclude_property_id, status)
-             VALUES ($1, $2, 'phrase', 'p', $3, 'approved')",
+            "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase,
+                                           conclude_property_id, status, examples)
+             VALUES (?, ?, 'phrase', 'p', ?, 'approved', CAST('[]' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -209,7 +212,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     for (id, kb, rule) in [(arv_a, a, arule_a), (arv_b, b, arule_b)] {
         sqlx::query(
             "INSERT INTO attribute_rule_versions (id, kb_id, rule_id, seq, definition)
-             VALUES ($1, $2, $3, 1, '{}'::jsonb)",
+             VALUES (?, ?, ?, 1, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -218,7 +221,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
     for (id, kb, doc) in [(erun_a, a, doc_a), (erun_b, b, doc_b)] {
-        sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES (?, ?, ?)")
             .bind(id)
             .bind(kb)
             .bind(doc)
@@ -227,8 +230,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     for (id, kb, run, doc) in [(eact_a, a, erun_a, doc_a)] {
         sqlx::query(
-            "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, status)
-             VALUES ($1, $2, $3, $4, 'keep', 'held')",
+            "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, reason, status)
+             VALUES (?, ?, ?, ?, 'keep', 'sampled', 'held')",
         )
         .bind(id)
         .bind(kb)
@@ -241,7 +244,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     for (kb, ent) in [(a, ent_a), (b, ent_b)] {
         sqlx::query(
             "INSERT INTO phrase_readings (kb_id, reading, phrase, entity_id)
-             VALUES ($1, 'nationality', 'r', $2)",
+             VALUES (?, 'nationality', 'r', ?)",
         )
         .bind(kb)
         .bind(ent)
@@ -280,14 +283,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
     for kb in [f.a, f.b] {
-        sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
             .bind(kb)
             .execute(pool)
             .await?;
     }
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(pool)
         .await?;
@@ -300,8 +303,9 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     // —— 派生的前提：两种前提，两种越库形态
@@ -311,7 +315,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     ] {
         let err = sqlx::query(
             "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, premise_derived_id, seq)
-             VALUES ($1, $2, $3, 0)",
+             VALUES (?, ?, ?, 0)",
         )
         .bind(f.der_a)
         .bind(premise_fact)
@@ -324,7 +328,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // —— 边上的属性：别库类型会被词汇表静默跳过，别库实体会被铸进本库 IRI
     let err = sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, value)
-         VALUES ($1, $2, '\"lit\"'::jsonb)",
+         VALUES (?, ?, CAST('\"lit\"' AS JSON))",
     )
     .bind(f.fact_a)
     .bind(f.rel_b)
@@ -333,7 +337,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "qualifier.type→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.rel_a)
@@ -352,7 +356,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         ("from_statement_id", f.fact_b, "fact.from_statement"),
     ] {
         let err = sqlx::query(&format!(
-            "INSERT INTO facts (id, kb_id, subject_id, {col}) VALUES ($1, $2, $3, $4)"
+            "INSERT INTO facts (id, kb_id, subject_id, {col}) VALUES (?, ?, ?, ?)"
         ))
         .bind(Uuid::now_v7())
         .bind(f.a)
@@ -369,7 +373,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
 
     // —— 陈述来源（typed_fact_sources，0068）：行自己没有 kb 列，归属按所属
     //    fact 的库判——A 的事实吃 B 的陈述，序列化会铸出指着别库陈述的边
-    let err = sqlx::query("INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)")
+    let err = sqlx::query("INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES (?, ?)")
         .bind(f.fact_a)
         .bind(f.fact_b)
         .execute(&pool)
@@ -380,7 +384,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     //    所属 fact 的库判；别库的实体值会被铸进本库 IRI
     let err = sqlx::query(
         "INSERT INTO statement_qualifiers (fact_id, role, entity_id, chunk_id)
-         VALUES ($1, 'as', $2, $3)",
+         VALUES (?, 'as', ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.ent_b)
@@ -391,7 +395,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // 角色词记在别库的块上（0070 决定 1）
     let err = sqlx::query(
         "INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
-         VALUES ($1, 'lines', '\"1\"'::jsonb, $2)",
+         VALUES (?, 'lines', CAST('\"1\"' AS JSON), ?)",
     )
     .bind(f.fact_a)
     .bind(f.chunk_b)
@@ -402,7 +406,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // —— 时间提及（0061/0064）：提及自己的 kb 必须与它指的事实、段落同属一库
     let err = sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start)
-         VALUES ($1, $2, $3, $4, '去年', 0)",
+         VALUES (?, ?, ?, ?, '去年', 0)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -413,7 +417,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "timemention.fact→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start)
-         VALUES ($1, $2, $3, $4, '去年', 0)",
+         VALUES (?, ?, ?, ?, '去年', 0)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -425,8 +429,8 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
 
     // —— 类型与短语绑定（0065/0066）：绑定的类/属性以绑定行自己的库为准
     let err = sqlx::query(
-        "INSERT INTO type_bindings (id, kb_id, kind_word, status, type_id)
-         VALUES ($1, $2, 'corp', 'bound', $3)",
+        "INSERT INTO type_bindings (id, kb_id, kind_word, status, type_id, words)
+         VALUES (?, ?, 'corp', 'bound', ?, CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -435,8 +439,8 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await;
     assert!(err.is_err(), "binding.type→foreign 必须被拒");
     let err = sqlx::query(
-        "INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status)
-         VALUES ($1, $2, 'runs', $3, 'none')",
+        "INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status, examples)
+         VALUES (?, ?, 'runs', ?, 'none', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -446,8 +450,8 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "pbinding.subject_type→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO phrase_bindings (id, kb_id, phrase, relation_type_id,
-                                     direction, status)
-         VALUES ($1, $2, 'runs', $3, 'forward', 'bound')",
+                                     direction, status, examples)
+         VALUES (?, ?, 'runs', ?, 'forward', 'bound', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -468,7 +472,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         let err = if col == "attribute_rule_id" {
             sqlx::query(
                 "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, attribute_rule_id)
-                 VALUES ($1, $2, $3, $4, $5)",
+                 VALUES (?, ?, ?, ?, ?)",
             )
             .bind(Uuid::now_v7())
             .bind(f.a)
@@ -480,7 +484,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         } else {
             sqlx::query(&format!(
                 "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, rule_id, {col})
-                 VALUES ($1, $2, $3, $4, $5, $6)"
+                 VALUES (?, ?, ?, ?, ?, ?)"
             ))
             .bind(Uuid::now_v7())
             .bind(f.a)
@@ -504,7 +508,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
 
     // —— 实体的类、类层级、互斥、domain/range
     let err = sqlx::query(
-        "INSERT INTO entities (id, kb_id, canonical_name, type_id) VALUES ($1, $2, 'e', $3)",
+        "INSERT INTO entities (id, kb_id, canonical_name, type_id, attrs) VALUES (?, ?, 'e', ?, CAST('{}' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -513,7 +517,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await;
     assert!(err.is_err(), "entity.type→foreign 必须被拒");
 
-    let err = sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+    let err = sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
         .bind(f.cls_a)
         .bind(f.cls_b)
         .execute(&pool)
@@ -521,7 +525,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "class.parent→foreign 必须被拒");
 
     let err =
-        sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES (?, ?, ?)")
             .bind(f.a)
             .bind(f.cls_a)
             .bind(f.cls_b)
@@ -534,7 +538,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         ("relation_type_ranges", "relation.range"),
     ] {
         let err = sqlx::query(&format!(
-            "INSERT INTO {table} (relation_type_id, entity_type_id) VALUES ($1, $2)"
+            "INSERT INTO {table} (relation_type_id, entity_type_id) VALUES (?, ?)"
         ))
         .bind(f.rel_a)
         .bind(f.cls_b)
@@ -546,7 +550,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // —— 关系的同表自指与边属性声明：owl:inverseOf /
     //    rdfs:subPropertyOf 与 qualifier 列表都是语义，别库的不许进来
     let err = sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, inverse_of) VALUES ($1, $2, 'inv', 'inv', $3)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, inverse_of) VALUES (?, ?, 'inv', 'inv', ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -555,7 +559,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await;
     assert!(err.is_err(), "relation.inverse→foreign 必须被拒");
     let err = sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, sub_property_of) VALUES ($1, $2, 'sub', 'sub', $3)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, sub_property_of) VALUES (?, ?, 'sub', 'sub', ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -564,7 +568,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await;
     assert!(err.is_err(), "relation.sub_property→foreign 必须被拒");
     let err = sqlx::query(
-        "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id) VALUES (?, ?)",
     )
     .bind(f.rel_a)
     .bind(f.rel_b)
@@ -575,7 +579,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // —— 规则本体：公理编在哪个谓词上、业务规则看什么类得什么结论，
     //    现在都在导出里——它们的引用同样不许跨库
     let err = sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -588,7 +592,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                       conclude_predicate_id, conclude_value)
-         VALUES ($1, $2, 'ar', $3, 'attribute', $4, '42'::jsonb)",
+         VALUES (?, ?, 'ar', ?, 'attribute', ?, CAST('42' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -600,7 +604,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                       conclude_type_id)
-         VALUES ($1, $2, 'ar', $3, 'typing', $4)",
+         VALUES (?, ?, 'ar', ?, 'typing', ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -612,7 +616,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                       conclude_predicate_id, conclude_value)
-         VALUES ($1, $2, 'ar', $3, 'attribute', $4, '42'::jsonb)",
+         VALUES (?, ?, 'ar', ?, 'attribute', ?, CAST('42' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -629,9 +633,9 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         ("object_type_id", f.cls_b, "irule.object_type"),
     ] {
         let err = sqlx::query(&format!(
-            "INSERT INTO implication_rules (id, kb_id, trigger, phrase,
-                                           conclude_property_id, status, {col})
-             VALUES ($1, $2, 'phrase', 'p', $3, 'approved', $4)",
+            "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase,
+                                           conclude_property_id, status, {col}, examples)
+             VALUES (?, ?, 'phrase', 'p', ?, 'approved', ?, CAST('[]' AS JSON))",
         ))
         .bind(Uuid::now_v7())
         .bind(f.a)
@@ -642,9 +646,9 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         assert!(err.is_err(), "{what}→foreign 必须被拒");
     }
     let err = sqlx::query(
-        "INSERT INTO implication_rules (id, kb_id, trigger, phrase,
-                                       conclude_property_id, status)
-         VALUES ($1, $2, 'phrase', 'p', $3, 'approved')",
+        "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase,
+                                       conclude_property_id, status, examples)
+         VALUES (?, ?, 'phrase', 'p', ?, 'approved', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -656,7 +660,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // 读数缓存答出的实体（复合外键）；UPDATE 路径同样拦
     let err = sqlx::query(
         "INSERT INTO phrase_readings (kb_id, reading, phrase, entity_id)
-         VALUES ($1, 'nationality', 'x', $2)",
+         VALUES (?, 'nationality', 'x', ?)",
     )
     .bind(f.a)
     .bind(f.ent_b)
@@ -664,7 +668,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await;
     assert!(err.is_err(), "reading.entity→foreign 必须被拒");
     let err =
-        sqlx::query("UPDATE phrase_readings SET entity_id = $1 WHERE kb_id = $2 AND phrase = 'r'")
+        sqlx::query("UPDATE phrase_readings SET entity_id = ? WHERE kb_id = ? AND phrase = 'r'")
             .bind(f.ent_b)
             .bind(f.a)
             .execute(&pool)
@@ -675,7 +679,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // 都按所属 fact 的库判；CHECK 要求 statement/entity 恰好一个非空
     let err = sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.irule_b)
@@ -685,7 +689,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "implied.rule→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.irule_a)
@@ -695,7 +699,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "implied.statement→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.irule_a)
@@ -706,14 +710,14 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // UPDATE 路径：先落合法行，再把 rule 改成别库的——UPDATE OF 盯得住
     sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_b)
     .bind(f.irule_b)
     .bind(f.ent_b)
     .execute(&pool)
     .await?;
-    let err = sqlx::query("UPDATE implied_fact_sources SET rule_id = $1 WHERE fact_id = $2")
+    let err = sqlx::query("UPDATE implied_fact_sources SET rule_id = ? WHERE fact_id = ?")
         .bind(f.irule_a)
         .bind(f.fact_b)
         .execute(&pool)
@@ -721,7 +725,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "implied.rule 改成别库也必须被拒");
 
     // 勘误账：run 盯的文档、action 上的六个引用列全是复合外键
-    let err = sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES ($1, $2, $3)")
+    let err = sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES (?, ?, ?)")
         .bind(Uuid::now_v7())
         .bind(f.a)
         .bind(f.doc_b)
@@ -735,8 +739,8 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         ("new_fact_id", f.fact_b, "errata.new_fact"),
     ] {
         let err = sqlx::query(&format!(
-            "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, status, {col})
-             VALUES ($1, $2, $3, $4, 'keep', 'held', $5)",
+            "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, reason, status, {col})
+             VALUES (?, ?, ?, ?, 'keep', 'sampled', 'held', ?)",
         ))
         .bind(Uuid::now_v7())
         .bind(f.a)
@@ -754,7 +758,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
         ("document_id", f.doc_b, "errata.document"),
     ] {
         let err = sqlx::query(&format!(
-            "UPDATE errata_actions SET {col} = $1 WHERE id = $2",
+            "UPDATE errata_actions SET {col} = ? WHERE id = ?",
         ))
         .bind(foreign_id)
         .bind(f.eact_a)
@@ -769,7 +773,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO attribute_rule_versions (id, kb_id, rule_id, seq, definition,
                                               superseded_at)
-         VALUES ($1, $2, $3, 9, '{}'::jsonb, now())",
+         VALUES (?, ?, ?, 9, CAST('{}' AS JSON), now(6))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -782,7 +786,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_value,
                                     attribute_rule_id, attribute_rule_version_id)
-         VALUES ($1, $2, $3, $4, '\"v\"'::jsonb, $5, $6)",
+         VALUES (?, ?, ?, ?, CAST('\"v\"' AS JSON), ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -801,7 +805,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     let err = sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                       conclude_predicate_id, join_predicate_id)
-         VALUES ($1, $2, 'ar-r', $3, 'relation', $4, $5)",
+         VALUES (?, ?, 'ar-r', ?, 'relation', ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -813,11 +817,12 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     assert!(err.is_err(), "arule.join_predicate→foreign 必须被拒");
     let err = sqlx::query(
         "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-         VALUES ($1, $2, $3, '[0]'::vector)",
+         VALUES (?, ?, ?, ?)",
     )
     .bind(f.fact_b)
     .bind(f.a)
     .bind(f.ent_a)
+    .bind(utopia_store::test_db::padded_vector(&[0.0_f32]))
     .execute(&pool)
     .await;
     assert!(err.is_err(), "namevector.fact→foreign 必须被拒");
@@ -839,16 +844,16 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
             "attribute_rule_versions.kb_id",
         ),
     ] {
-        let err = sqlx::query(&format!("UPDATE {table} SET kb_id = $2 WHERE id = $1"))
-            .bind(id)
+        let err = sqlx::query(&format!("UPDATE {table} SET kb_id = ? WHERE id = ?"))
             .bind(f.b)
+            .bind(id)
             .execute(&pool)
             .await;
         assert!(err.is_err(), "{what} 过户必须被拒");
     }
     // 读数缓存的键不是 id——按 (kb_id, reading, phrase) 挪库同样不许
     let err =
-        sqlx::query("UPDATE phrase_readings SET kb_id = $1 WHERE kb_id = $2 AND phrase = 'r'")
+        sqlx::query("UPDATE phrase_readings SET kb_id = ? WHERE kb_id = ? AND phrase = 'r'")
             .bind(f.b)
             .bind(f.a)
             .execute(&pool)
@@ -858,7 +863,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // —— 防误伤：同库的合法写入照常
     sqlx::query(
         "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq)
-         VALUES ($1, $2, 0)",
+         VALUES (?, ?, 0)",
     )
     .bind(f.der_a)
     .bind(f.fact_a)
@@ -866,7 +871,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await?;
     sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.rel_a)
@@ -876,7 +881,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     // 新家族同库写入也要照常：出处、读数、勘误、定义史、名字向量
     sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.irule_a)
@@ -885,7 +890,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await?;
     sqlx::query(
         "INSERT INTO phrase_readings (kb_id, reading, phrase, entity_id)
-         VALUES ($1, 'nationality', 'y', $2)",
+         VALUES (?, 'nationality', 'y', ?)",
     )
     .bind(f.a)
     .bind(f.ent_a)
@@ -894,8 +899,8 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     sqlx::query(
         "INSERT INTO errata_actions (id, kb_id, run_id, document_id, fact_id,
                                      statement_id, predicate_id, new_fact_id,
-                                     action, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'revise', 'held')",
+                                     action, reason, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'revise', 'sampled', 'held')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -910,7 +915,7 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_value,
                                     attribute_rule_id, attribute_rule_version_id)
-         VALUES ($1, $2, $3, $4, '\"ok\"'::jsonb, $5, $6)",
+         VALUES (?, ?, ?, ?, CAST('\"ok\"' AS JSON), ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -922,37 +927,30 @@ async fn new_cross_kb_writes_are_rejected_on_every_exported_edge() -> anyhow::Re
     .await?;
     sqlx::query(
         "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-         VALUES ($1, $2, $3, '[0]'::vector)",
+         VALUES (?, ?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.a)
     .bind(f.ent_a)
+    .bind(utopia_store::test_db::padded_vector(&[0.0_f32]))
     .execute(&pool)
     .await?;
 
     cleanup(&pool, &f).await
 }
 
-/// 存量坏行：体检报出正确的边，对应的页读取同样拒
-#[tokio::test]
-async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> {
-    let Some(url) = utopia_store::test_db::url() else {
-        return Ok(());
-    };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
-    let f = seed(&pool).await?;
-
+/// 造一批存量坏行：每条导出边留一条越库或悬空的引用（调用前守卫已被摘掉）。
+async fn manufacture_legacy_bad_rows(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
         .execute(&mut *tx)
         .await?;
 
     // 每条边造一行坏行——全部落在库 A 身上
     sqlx::query(
         "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq)
-         VALUES ($1, $2, 0)",
+         VALUES (?, ?, 0)",
     )
     .bind(f.der_a)
     .bind(f.fact_b)
@@ -960,7 +958,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO fact_derivations (derived_fact_id, premise_derived_id, seq)
-         VALUES ($1, $2, 1)",
+         VALUES (?, ?, 1)",
     )
     .bind(f.der_a)
     .bind(f.der_b)
@@ -968,7 +966,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, value)
-         VALUES ($1, $2, '\"lit\"'::jsonb)",
+         VALUES (?, ?, CAST('\"lit\"' AS JSON))",
     )
     .bind(f.fact_a)
     .bind(f.rel_b)
@@ -976,7 +974,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO fact_qualifiers (fact_id, qualifier_type_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.rel_a)
@@ -984,26 +982,24 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     // 事实的 supersedes 指向别库事实
-    sqlx::query("UPDATE facts SET supersedes = $2 WHERE id = $1")
-        .bind(f.fact_a)
-        .bind(f.fact_b)
+    sqlx::query("UPDATE facts SET supersedes = ? WHERE id = ?")
+        .bind(f.fact_b).bind(f.fact_a)
         .execute(&mut *tx)
         .await?;
     // 陈述来源指着别库陈述（typed_fact_sources 与 from_statement_id 两条路）
-    sqlx::query("INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES (?, ?)")
         .bind(f.fact_a)
         .bind(f.fact_b)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE facts SET from_statement_id = $2 WHERE id = $1")
-        .bind(f.fact_a)
-        .bind(f.fact_b)
+    sqlx::query("UPDATE facts SET from_statement_id = ? WHERE id = ?")
+        .bind(f.fact_b).bind(f.fact_a)
         .execute(&mut *tx)
         .await?;
     // 开放陈述的属性值指着别库实体；另一个角色词记在别库的块上
     sqlx::query(
         "INSERT INTO statement_qualifiers (fact_id, role, entity_id, chunk_id)
-         VALUES ($1, 'as', $2, $3)",
+         VALUES (?, 'as', ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.ent_b)
@@ -1012,7 +1008,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
-         VALUES ($1, 'lines', '\"1\"'::jsonb, $2)",
+         VALUES (?, 'lines', CAST('\"1\"' AS JSON), ?)",
     )
     .bind(f.fact_a)
     .bind(f.chunk_b)
@@ -1022,7 +1018,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // kb 计数）；归属在 B 却挂在 A 的事实上（按事实取回时，页校验拦它）
     sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start)
-         VALUES ($1, $2, $3, $4, '去年', 0)",
+         VALUES (?, ?, ?, ?, '去年', 0)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1032,7 +1028,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start)
-         VALUES ($1, $2, $3, $4, '前年', 2)",
+         VALUES (?, ?, ?, ?, '前年', 2)",
     )
     .bind(Uuid::now_v7())
     .bind(f.b)
@@ -1042,8 +1038,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     // 类型绑定指着别库的类
     sqlx::query(
-        "INSERT INTO type_bindings (id, kb_id, kind_word, status, type_id)
-         VALUES ($1, $2, 'corp', 'bound', $3)",
+        "INSERT INTO type_bindings (id, kb_id, kind_word, status, type_id, words)
+         VALUES (?, ?, 'corp', 'bound', ?, CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1053,8 +1049,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // 短语绑定指着别库的属性
     sqlx::query(
         "INSERT INTO phrase_bindings (id, kb_id, phrase, relation_type_id,
-                                     direction, status)
-         VALUES ($1, $2, 'runs', $3, 'forward', 'bound')",
+                                     direction, status, examples)
+         VALUES (?, ?, 'runs', ?, 'forward', 'bound', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1062,25 +1058,23 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     // 派生的公理规则换库
-    sqlx::query("UPDATE derived_facts SET rule_id = $2 WHERE id = $1")
-        .bind(f.der_a)
-        .bind(f.rule_b)
+    sqlx::query("UPDATE derived_facts SET rule_id = ? WHERE id = ?")
+        .bind(f.rule_b).bind(f.der_a)
         .execute(&mut *tx)
         .await?;
     // 实体的类换库
-    sqlx::query("UPDATE entities SET type_id = $2 WHERE id = $1")
-        .bind(f.ent_a)
-        .bind(f.cls_b)
+    sqlx::query("UPDATE entities SET type_id = ? WHERE id = ?")
+        .bind(f.cls_b).bind(f.ent_a)
         .execute(&mut *tx)
         .await?;
     // 类层级与 domain/range
-    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
         .bind(f.cls_a)
         .bind(f.cls_b)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO relation_type_domains (relation_type_id, entity_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_domains (relation_type_id, entity_type_id) VALUES (?, ?)",
     )
     .bind(f.rel_a)
     .bind(f.cls_b)
@@ -1089,12 +1083,12 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
 
     // —— 体检现在覆盖 0070 保护的全部结构边:剩下每条边也各造一行坏行 ——
     // 证据的段落指针与冗余文档指针
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES (?, ?)")
         .bind(f.fact_a)
         .bind(f.chunk_b)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES (?, ?, ?)")
         .bind(f.fact_a)
         .bind(f.chunk_a)
         .bind(f.doc_b)
@@ -1102,7 +1096,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
         .await?;
     // 段落挂在别库文档下
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 9, 'x')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 9, 'x')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1111,25 +1105,21 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     // 事实本体的主语/宾语/谓词
     sqlx::query(
-        "UPDATE facts SET subject_id = $2, object_id = $2, predicate_id = $3 WHERE id = $1",
+        "UPDATE facts SET subject_id = ?, object_id = ?, predicate_id = ? WHERE id = ?",
     )
-    .bind(f.fact_a)
-    .bind(f.ent_b)
-    .bind(f.rel_b)
+    .bind((f.ent_b).clone()).bind((f.ent_b).clone()).bind(f.rel_b).bind(f.fact_a)
     .execute(&mut *tx)
     .await?;
     // 派生本体的主语/宾语/谓词;另一条派生走业务规则——attribute_rule 别库
     sqlx::query(
-        "UPDATE derived_facts SET subject_id = $2, object_id = $2, predicate_id = $3 WHERE id = $1",
+        "UPDATE derived_facts SET subject_id = ?, object_id = ?, predicate_id = ? WHERE id = ?",
     )
-    .bind(f.der_a)
-    .bind(f.ent_b)
-    .bind(f.rel_b)
+    .bind((f.ent_b).clone()).bind((f.ent_b).clone()).bind(f.rel_b).bind(f.der_a)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, attribute_rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1141,13 +1131,13 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     // 类互斥的两个引用列是两条结构边、共用一个报错 label——
     // a_id 别库一行、b_id 别库一行(CHECK 不许 a_id = b_id)
-    sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES (?, ?, ?)")
         .bind(f.a)
         .bind(f.cls_b)
         .bind(f.cls_a)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO entity_type_disjoint (kb_id, a_id, b_id) VALUES (?, ?, ?)")
         .bind(f.a)
         .bind(f.cls_a)
         .bind(f.cls_b)
@@ -1155,43 +1145,39 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
         .await?;
     // range 与关系声明的边属性
     sqlx::query(
-        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_ranges (relation_type_id, entity_type_id) VALUES (?, ?)",
     )
     .bind(f.rel_a)
     .bind(f.cls_b)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id) VALUES ($1, $2)",
+        "INSERT INTO relation_type_qualifiers (relation_type_id, qualifier_type_id) VALUES (?, ?)",
     )
     .bind(f.rel_a)
     .bind(f.rel_b)
     .execute(&mut *tx)
     .await?;
     // 关系的同表自指
-    sqlx::query("UPDATE relation_types SET inverse_of = $2, sub_property_of = $2 WHERE id = $1")
-        .bind(f.rel_a)
-        .bind(f.rel_b)
+    sqlx::query("UPDATE relation_types SET inverse_of = ?, sub_property_of = ? WHERE id = ?")
+        .bind((f.rel_b).clone()).bind((f.rel_b).clone()).bind(f.rel_a)
         .execute(&mut *tx)
         .await?;
     // 公理的谓词
-    sqlx::query("UPDATE rules SET predicate_id = $2 WHERE id = $1")
-        .bind(f.rule_a)
-        .bind(f.rel_b)
+    sqlx::query("UPDATE rules SET predicate_id = ? WHERE id = ?")
+        .bind(f.rel_b).bind(f.rule_a)
         .execute(&mut *tx)
         .await?;
     // 业务规则的两个引用列、typing 结论的类、条件的谓词
     sqlx::query(
-        "UPDATE attribute_rules SET subject_type_id = $2, conclude_predicate_id = $3 WHERE id = $1",
+        "UPDATE attribute_rules SET subject_type_id = ?, conclude_predicate_id = ? WHERE id = ?",
     )
-    .bind(f.arule_a)
-    .bind(f.cls_b)
-    .bind(f.rel_b)
+    .bind(f.cls_b).bind(f.rel_b).bind(f.arule_a)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion, conclude_type_id)
-         VALUES ($1, $2, 'ar-t', $3, 'typing', $4)",
+         VALUES (?, ?, 'ar-t', ?, 'typing', ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1201,7 +1187,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO attribute_rule_conditions (id, rule_id, seq, predicate_id, op)
-         VALUES ($1, $2, 0, $3, 'present')",
+         VALUES (?, ?, 0, ?, 'present')",
     )
     .bind(Uuid::now_v7())
     .bind(f.arule_a)
@@ -1211,7 +1197,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // 时间提及指着别库事实(段落同库)——timemention.fact 这一条单独验
     sqlx::query(
         "INSERT INTO time_mentions (id, kb_id, fact_id, chunk_id, text, char_start)
-         VALUES ($1, $2, $3, $4, '明年', 4)",
+         VALUES (?, ?, ?, ?, '明年', 4)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1221,8 +1207,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     // 短语绑定的两个类型引用列
     sqlx::query(
-        "INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status)
-         VALUES ($1, $2, 'runs-sub', $3, 'none')",
+        "INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, status, examples)
+         VALUES (?, ?, 'runs-sub', ?, 'none', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1230,8 +1216,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO phrase_bindings (id, kb_id, phrase, object_type_id, status)
-         VALUES ($1, $2, 'runs-obj', $3, 'none')",
+        "INSERT INTO phrase_bindings (id, kb_id, phrase, object_type_id, status, examples)
+         VALUES (?, ?, 'runs-obj', ?, 'none', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1243,9 +1229,9 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     //    却一直没人登记体检的边(join_predicate、name_vectors) ——
     // 蕴含规则本体的三个引用列
     sqlx::query(
-        "INSERT INTO implication_rules (id, kb_id, trigger, phrase, conclude_property_id,
-                                        status, subject_type_id)
-         VALUES ($1, $2, 'phrase', 'p', $3, 'approved', $4)",
+        "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase, conclude_property_id,
+                                        status, subject_type_id, examples)
+         VALUES (?, ?, 'phrase', 'p', ?, 'approved', ?, CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1254,9 +1240,9 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO implication_rules (id, kb_id, trigger, phrase, conclude_property_id,
-                                        status, object_type_id)
-         VALUES ($1, $2, 'phrase', 'p', $3, 'approved', $4)",
+        "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase, conclude_property_id,
+                                        status, object_type_id, examples)
+         VALUES (?, ?, 'phrase', 'p', ?, 'approved', ?, CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1265,9 +1251,9 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO implication_rules (id, kb_id, trigger, phrase, conclude_property_id,
-                                        status)
-         VALUES ($1, $2, 'phrase', 'p', $3, 'approved')",
+        "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase, conclude_property_id,
+                                        status, examples)
+         VALUES (?, ?, 'phrase', 'p', ?, 'approved', CAST('[]' AS JSON))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1277,7 +1263,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // 读数缓存答了别库的实体
     sqlx::query(
         "INSERT INTO phrase_readings (kb_id, reading, phrase, entity_id)
-         VALUES ($1, 'nationality', 'bad', $2)",
+         VALUES (?, 'nationality', 'bad', ?)",
     )
     .bind(f.a)
     .bind(f.ent_b)
@@ -1287,15 +1273,13 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // 主键是 (fact_id, rule_id),再落一条同库事实把三行错开)
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, object_id, confidence)
-         VALUES ($1, $2, $3, $3, 0.9)",
+         VALUES (?, ?, ?, ?, 0.9)",
     )
-    .bind(Uuid::now_v7())
-    .bind(f.a)
-    .bind(f.ent_a)
+    .bind(Uuid::now_v7()).bind(f.a).bind((f.ent_a).clone()).bind((f.ent_a).clone())
     .execute(&mut *tx)
     .await?;
     let fact_a2: Uuid = sqlx::query_scalar(
-        "SELECT id FROM facts WHERE kb_id = $1 AND id <> $2 ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM facts WHERE kb_id = ? AND id <> ? ORDER BY id DESC LIMIT 1",
     )
     .bind(f.a)
     .bind(f.fact_a)
@@ -1304,9 +1288,9 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     // 再落一条本库规则:三行各占一个 (fact_id, rule_id) 主键
     let irule_a2 = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO implication_rules (id, kb_id, trigger, phrase,
-                                        conclude_property_id, status)
-         VALUES ($1, $2, 'phrase', 'q', $3, 'approved')",
+        "INSERT INTO implication_rules (id, kb_id, `trigger`, phrase,
+                                        conclude_property_id, status, examples)
+         VALUES (?, ?, 'phrase', 'q', ?, 'approved', CAST('[]' AS JSON))",
     )
     .bind(irule_a2)
     .bind(f.a)
@@ -1315,7 +1299,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.irule_b)
@@ -1324,7 +1308,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(fact_a2)
     .bind(f.irule_a)
@@ -1333,7 +1317,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO implied_fact_sources (fact_id, rule_id, entity_id)
-         VALUES ($1, $2, $3)",
+         VALUES (?, ?, ?)",
     )
     .bind(fact_a2)
     .bind(irule_a2)
@@ -1345,7 +1329,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     sqlx::query(
         "INSERT INTO attribute_rule_versions (id, kb_id, rule_id, seq, definition,
                                               superseded_at)
-         VALUES ($1, $2, $3, 9, '{}'::jsonb, now())",
+         VALUES (?, ?, ?, 9, CAST('{}' AS JSON), now(6))",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1355,7 +1339,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_value,
                                     attribute_rule_id, attribute_rule_version_id)
-         VALUES ($1, $2, $3, $4, '\"bad\"'::jsonb, $5, $6)",
+         VALUES (?, ?, ?, ?, CAST('\"bad\"' AS JSON), ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1367,15 +1351,15 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     // 勘误账:run 盯别库文档一行;action 上的 run/document 各坏一行,
     // 其余四列塞进同一行
-    sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO errata_runs (id, kb_id, document_id) VALUES (?, ?, ?)")
         .bind(Uuid::now_v7())
         .bind(f.a)
         .bind(f.doc_b)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, status)
-         VALUES ($1, $2, $3, $4, 'keep', 'held')",
+        "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, reason, status)
+         VALUES (?, ?, ?, ?, 'keep', 'sampled', 'held')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1384,8 +1368,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, status)
-         VALUES ($1, $2, $3, $4, 'keep', 'held')",
+        "INSERT INTO errata_actions (id, kb_id, run_id, document_id, action, reason, status)
+         VALUES (?, ?, ?, ?, 'keep', 'sampled', 'held')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1396,8 +1380,8 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     sqlx::query(
         "INSERT INTO errata_actions (id, kb_id, run_id, document_id, fact_id,
                                      statement_id, predicate_id, new_fact_id,
-                                     action, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'revise', 'held')",
+                                     action, reason, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'revise', 'sampled', 'held')",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1413,7 +1397,7 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     sqlx::query(
         "INSERT INTO attribute_rules (id, kb_id, name, subject_type_id, conclusion,
                                       conclude_predicate_id, join_predicate_id)
-         VALUES ($1, $2, 'ar-j', $3, 'relation', $4, $5)",
+         VALUES (?, ?, 'ar-j', ?, 'relation', ?, ?)",
     )
     .bind(Uuid::now_v7())
     .bind(f.a)
@@ -1424,24 +1408,51 @@ async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> 
     .await?;
     sqlx::query(
         "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-         VALUES ($1, $2, $3, '[0]'::vector)",
+         VALUES (?, ?, ?, ?)",
     )
     .bind(f.fact_b)
     .bind(f.a)
     .bind(f.ent_a)
+    .bind(utopia_store::test_db::padded_vector(&[0.0_f32]))
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-         VALUES ($1, $2, $3, '[0]'::vector)",
+         VALUES (?, ?, ?, ?)",
     )
     .bind(f.fact_a)
     .bind(f.a)
     .bind(f.ent_b)
+    .bind(utopia_store::test_db::padded_vector(&[0.0_f32]))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await?;
     drop(conn);
+    Ok(())
+}
+
+/// 存量坏行：体检报出正确的边，对应的页读取同样拒
+#[tokio::test]
+async fn malformed_rows_fail_every_exported_edge_closed() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
+    let f = seed(&pool).await?;
+
+    // 造存量坏行得先把写入侧守卫摘掉：OB 没有 PG 的 session_replication_role，
+    // SET FOREIGN_KEY_CHECKS = 0 只管外键、管不住触发器（0138 的 kbguard_* 会
+    // 当场拒掉这些越库写入）。造完再整份重放 0138 装回去——中途失败也要装回，
+    // 否则迁移记录里 0138 已经打过勾，共享库上的守卫会一直缺着。
+    drop_write_guards(&pool).await?;
+    let made = manufacture_legacy_bad_rows(&pool, &f).await;
+    restore_write_guards(&pool).await?;
+    made?;
 
     let err = utopia_store::export::provenance_integrity(&mut pool.begin().await?, f.a).await;
     let msg = format!("{err:?}");
@@ -1548,12 +1559,13 @@ async fn retained_row_validation_survives_dangling_and_late_state() -> anyhow::R
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let _serial = DB_SERIAL.lock().await;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let f = seed(&pool).await?;
 
     // 合法证据先行
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, document_id) VALUES (?, ?, ?)")
         .bind(f.fact_a)
         .bind(f.chunk_a)
         .bind(f.doc_a)
@@ -1564,14 +1576,17 @@ async fn retained_row_validation_survives_dangling_and_late_state() -> anyhow::R
     // 绕过触发器把文档删掉：evidence 行还指着它——悬空不是「不存在所以跳过」
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM documents WHERE id = $1")
+    sqlx::query("DELETE FROM documents WHERE id = ?")
         .bind(f.doc_a)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await?;
     drop(conn);
 
     let err = utopia_store::export::facts_page(&mut pool.begin().await?, f.a, None).await;
@@ -1585,7 +1600,7 @@ async fn retained_row_validation_survives_dangling_and_late_state() -> anyhow::R
     // 同理：前提行被删，derived 的前提数组仍留着死指针——逐页校验要拦
     sqlx::query(
         "INSERT INTO fact_derivations (derived_fact_id, premise_fact_id, seq)
-         VALUES ($1, $2, 0)",
+         VALUES (?, ?, 0)",
     )
     .bind(f.der_a)
     .bind(f.fact_a)
@@ -1593,14 +1608,17 @@ async fn retained_row_validation_survives_dangling_and_late_state() -> anyhow::R
     .await?;
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM facts WHERE id = $1")
+    sqlx::query("DELETE FROM facts WHERE id = ?")
         .bind(f.fact_a)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await?;
     drop(conn);
 
     let err = utopia_store::export::derived_page(&mut pool.begin().await?, f.a, None).await;

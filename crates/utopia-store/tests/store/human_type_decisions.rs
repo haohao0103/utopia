@@ -13,7 +13,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 struct Fx {
@@ -25,33 +25,31 @@ struct Fx {
 
 /// 造一个刚好能触发「第三种取材条件」的本体：`organization` 有子类 `startup`。
 /// 人把实体定成 `organization` 之后，正是这个子类让它够格被重判。
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (org_type, sub_type) = (Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'p4a-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'p4a-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'p4a-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'p4a-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'p4a-test')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'p4a-test')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
     for (id, key) in [(org_type, "organization"), (sub_type, "startup")] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $3)")
-            .bind(id)
-            .bind(kb)
-            .bind(key)
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
             .execute(pool)
             .await?;
     }
-    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
         .bind(sub_type)
         .bind(org_type)
         .execute(pool)
@@ -65,7 +63,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
 }
 
 async fn entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fx,
     name: &str,
     type_id: Option<Uuid>,
@@ -74,7 +72,7 @@ async fn entity(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO entities (id, kb_id, type_id, canonical_name, type_source)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -86,9 +84,9 @@ async fn entity(
     Ok(id)
 }
 
-async fn source_of(pool: &PgPool, id: Uuid) -> anyhow::Result<String> {
+async fn source_of(pool: &MySqlPool, id: Uuid) -> anyhow::Result<String> {
     Ok(
-        sqlx::query_scalar("SELECT type_source FROM entities WHERE id = $1")
+        sqlx::query_scalar("SELECT type_source FROM entities WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?,
@@ -101,7 +99,7 @@ async fn type_resolution_leaves_human_decisions_alone() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -124,7 +122,7 @@ async fn type_resolution_leaves_human_decisions_alone() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -141,7 +139,7 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -152,13 +150,13 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
 
         // **升格分支要画像相似度才走得到**：ctx 为空时 best 是 None，整段被跳过。
         // 第一版就是这么写的，撤掉守卫也没有测试失败——测试没测到它要测的东西
-        let ctx: Vec<f32> = vec![1.0, 0.0, 0.0];
+        let ctx: Vec<f32> = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
         for id in [decided, pending] {
             sqlx::query(
-                "UPDATE entities SET profile_embedding = $2::vector, profile_n = 1 WHERE id = $1",
+                "UPDATE entities SET profile_embedding = ?, profile_n = 1 WHERE id = ?",
             )
+            .bind(utopia_store::test_db::padded_vector(&[1.0, 0.0, 0.0]))
             .bind(id)
-            .bind("[1,0,0]")
             .execute(&pool)
             .await?;
         }
@@ -166,7 +164,7 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
         // 抽取再次遇到同名 mention，判出 organization。余弦 = 1.0，远高于 SIM_ATTACH
         for id in [decided, pending] {
             let name: String =
-                sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = $1")
+                sqlx::query_scalar("SELECT canonical_name FROM entities WHERE id = ?")
                     .bind(id)
                     .fetch_one(&pool)
                     .await?;
@@ -185,7 +183,7 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
 
         // 对照：没有人拍过板的那个**应该**被升格，否则这个测试证明不了守卫在起作用
         let after_pending: Option<Uuid> =
-            sqlx::query_scalar("SELECT type_id FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT type_id FROM entities WHERE id = ?")
                 .bind(pending)
                 .fetch_one(&pool)
                 .await?;
@@ -196,7 +194,7 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
         );
 
         let after_decided: Option<Uuid> =
-            sqlx::query_scalar("SELECT type_id FROM entities WHERE id = $1")
+            sqlx::query_scalar("SELECT type_id FROM entities WHERE id = ?")
                 .bind(decided)
                 .fetch_one(&pool)
                 .await?;
@@ -209,7 +207,7 @@ async fn extraction_does_not_fill_in_a_type_a_human_left_empty() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -223,15 +221,14 @@ async fn who_approved_a_retype_decides_whether_it_is_protected() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let actor = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $1 || '@p4a.test', 'p4a', 'x')",
+         VALUES (?, ?, CONCAT(BIN_TO_UUID(?), '@p4a.test'), 'p4a', 'x')",
     )
-    .bind(actor)
-    .bind(f.org)
+    .bind((actor).clone()).bind(f.org).bind((actor).clone())
     .execute(&pool)
     .await?;
 
@@ -249,11 +246,11 @@ async fn who_approved_a_retype_decides_whether_it_is_protected() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(actor)
         .execute(&pool)
         .await?;
@@ -274,14 +271,14 @@ async fn an_engine_retype_does_not_lock_the_entity_out_of_the_next_round() -> an
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
         let e = entity(&pool, &f, "Initech", Some(f.org_type), "extracted").await?;
         // 留一个 specific_type:让它在「取材条件」上始终够格,这样落选与否
         // 只取决于 type_source——否则改成叶子类之后它本来就该落选,测不出东西
-        sqlx::query("UPDATE entities SET specific_type = 'startup company' WHERE id = $1")
+        sqlx::query("UPDATE entities SET specific_type = 'startup company' WHERE id = ?")
             .bind(e)
             .execute(&pool)
             .await?;
@@ -308,7 +305,7 @@ async fn an_engine_retype_does_not_lock_the_entity_out_of_the_next_round() -> an
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;

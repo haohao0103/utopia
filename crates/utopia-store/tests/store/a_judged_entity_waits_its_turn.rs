@@ -11,7 +11,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::{jobs, resolution};
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ struct Fx {
     thing: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
     let (org, ws, kb, thing, sub) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -29,17 +29,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'judged-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'judged-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'judged-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'judged-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'judged-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'judged-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -47,20 +47,20 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .await?;
     // 一个有子类的类：现类还有子类，是候选查询的第三种条件
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(thing)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'gadget', 'Gadget')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'gadget', 'Gadget')",
     )
     .bind(sub)
     .bind(kb)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
         .bind(sub)
         .bind(thing)
         .execute(pool)
@@ -68,11 +68,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     Ok(Fx { org, kb, thing })
 }
 
-async fn entity(pool: &PgPool, f: &Fx, name: &str, source: &str) -> anyhow::Result<Uuid> {
+async fn entity(pool: &MySqlPool, f: &Fx, name: &str, source: &str) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO entities (id, kb_id, type_id, canonical_name, type_source)
-         VALUES ($1, $2, $3, $4, $5)",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(f.kb)
@@ -84,7 +84,7 @@ async fn entity(pool: &PgPool, f: &Fx, name: &str, source: &str) -> anyhow::Resu
     Ok(id)
 }
 
-async fn candidates(pool: &PgPool, f: &Fx, unattended: bool) -> anyhow::Result<Vec<Uuid>> {
+async fn candidates(pool: &MySqlPool, f: &Fx, unattended: bool) -> anyhow::Result<Vec<Uuid>> {
     Ok(
         resolution::entities_for_type_resolution(pool, f.kb, 50, unattended)
             .await?
@@ -99,7 +99,7 @@ async fn a_judged_entity_waits_its_turn() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let mut job_ids: Vec<i64> = Vec::new();
 
@@ -129,7 +129,7 @@ async fn a_judged_entity_waits_its_turn() -> anyhow::Result<()> {
         job_ids.extend(first);
         let second = jobs::enqueue_unless_queued(&pool, "resolve_types", payload.clone()).await?;
         assert!(second.is_none(), "one queued job per base is enough");
-        sqlx::query("UPDATE jobs SET status = 'done' WHERE id = $1")
+        sqlx::query("UPDATE jobs SET status = 'done' WHERE id = ?")
             .bind(first.unwrap())
             .execute(&pool)
             .await?;
@@ -140,15 +140,15 @@ async fn a_judged_entity_waits_its_turn() -> anyhow::Result<()> {
     }
     .await;
 
-    let _ = sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
-        .bind(&job_ids)
+    let _ = sqlx::query("DELETE FROM jobs WHERE id IN (SELECT _j.v FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v BIGINT PATH '$')) _j)")
+        .bind(utopia_store::json_array(&&job_ids))
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await;
-    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await;

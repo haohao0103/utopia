@@ -520,8 +520,8 @@ mod tests {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(());
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -554,10 +554,10 @@ mod tests {
         let endpoint = server.uri();
         let result = async {
             sqlx::raw_sql(&format!(
-                "INSERT INTO organizations(id,name) VALUES ('{org}','permit-test');
-                 INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','permit-test');
-                 INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{workspace}','permit-test');
-                 INSERT INTO entities(id,kb_id,canonical_name) VALUES ('{left}','{kb}','Alex Lee'),('{right}','{kb}','Alex Lee');"
+                "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'permit-test');
+                 INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{workspace}'),UUID_TO_BIN('{org}'),'permit-test');
+                 INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{workspace}'),'permit-test');
+                 INSERT INTO entities(id,kb_id,canonical_name) VALUES (UUID_TO_BIN('{left}'),UUID_TO_BIN('{kb}'),'Alex Lee'),(UUID_TO_BIN('{right}'),UUID_TO_BIN('{kb}'),'Alex Lee');"
             )).execute(&pool).await?;
             utopia_store::resolution::create_review(
                 &pool, kb, left, right, 0.7, "ambiguous_name|0.7",
@@ -585,7 +585,7 @@ mod tests {
             assert!(!requests[0].body_json::<Value>()?["tools"].is_array());
             assert!(requests[1].body_json::<Value>()?["tools"].is_array());
             let decision: (String, String, String, i32) = sqlx::query_as(
-                "SELECT action, status, question, calls FROM agent_decisions WHERE kb_id=$1",
+                "SELECT action, status, question, calls FROM agent_decisions WHERE kb_id=?",
             ).bind(kb).fetch_one(&pool).await?;
             assert_eq!(decision, (
                 "unsure".into(), "proposed".into(),
@@ -594,7 +594,7 @@ mod tests {
             Ok(())
         }.await;
         utopia_store::model_limits::set(&pool, &endpoint, "permit-test", None).await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(org)
             .execute(&pool)
             .await?;

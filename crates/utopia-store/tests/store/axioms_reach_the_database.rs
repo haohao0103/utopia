@@ -13,22 +13,22 @@
 //! `cargo check` 看不见这种错(类型全对),单元测试也看不见(它在 SQL 字符串里)。
 //! 只有把一行真的写进去再读回来才行。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use uuid::Uuid;
 
 /// 造一个最小的库:公理落库跟本体大小无关,一条就够。
-async fn kb(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid)> {
+async fn kb(pool: &MySqlPool) -> anyhow::Result<(Uuid, Uuid)> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'ax-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'ax-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'ax-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'ax-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'ax-test')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'ax-test')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
@@ -41,7 +41,7 @@ async fn every_axiom_survives_the_bulk_insert() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (kb_id, org) = kb(&pool).await?;
 
     let run = async {
@@ -74,9 +74,9 @@ async fn every_axiom_survives_the_bulk_insert() -> anyhow::Result<()> {
         .await?;
 
         let got: Vec<(String, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
-            "SELECT key, functional, inverse_functional,
+            "SELECT `key`, functional, inverse_functional,
                     is_transitive, is_symmetric, is_asymmetric, is_irreflexive
-             FROM relation_types WHERE kb_id = $1 ORDER BY key",
+             FROM relation_types WHERE kb_id = ? ORDER BY `key`",
         )
         .bind(kb_id)
         .fetch_all(&pool)
@@ -102,7 +102,7 @@ async fn every_axiom_survives_the_bulk_insert() -> anyhow::Result<()> {
     }
     .await;
 
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

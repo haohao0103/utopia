@@ -8,19 +8,18 @@
 --
 -- 两列二选一而不是加一个 kind 列：外键在两边都留着，删哪一侧都跟得上；
 -- `seq` 仍然是**跨两种前提的一个序**——证明读起来是一个顺序，不是两段。
-ALTER TABLE fact_derivations ALTER COLUMN premise_fact_id DROP NOT NULL;
+ALTER TABLE fact_derivations MODIFY COLUMN premise_fact_id BINARY(16) NULL;
 
-ALTER TABLE fact_derivations
-    ADD COLUMN premise_derived_id UUID REFERENCES derived_facts(id) ON DELETE CASCADE;
+ALTER TABLE fact_derivations ADD COLUMN premise_derived_id BINARY(16);
 
-ALTER TABLE fact_derivations
-    ADD CONSTRAINT fact_derivations_one_premise
+ALTER TABLE fact_derivations ADD CONSTRAINT fact_derivations_premise_derived_id_fkey FOREIGN KEY (premise_derived_id) REFERENCES derived_facts (id) ON DELETE CASCADE;
+
+ALTER TABLE fact_derivations ADD CONSTRAINT fact_derivations_one_premise
     CHECK ((premise_fact_id IS NOT NULL) <> (premise_derived_id IS NOT NULL));
 
 -- 「这条派生被作废了，哪些派生站在它上面」——与 `fact_derivations_premise_idx`
 -- 同一件事，只是另一侧
-CREATE INDEX fact_derivations_derived_premise_idx
-    ON fact_derivations (premise_derived_id);
+CREATE INDEX fact_derivations_derived_premise_idx ON fact_derivations (premise_derived_id);
 
 -- 一条派生的直接前提，两种前提长成同一副样子。
 --

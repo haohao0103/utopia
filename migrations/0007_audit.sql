@@ -9,30 +9,30 @@
 -- 这也是哈希链的前提：链要求记录只增不删，级联删除会在链中间挖掉一段，
 -- 让它断得「合法」而无从分辨。
 CREATE TABLE audit_events (
-    id          UUID PRIMARY KEY,
-    kb_id       UUID,
-    actor_id    UUID,
-    action      TEXT NOT NULL,
-    target_kind TEXT NOT NULL,
-    target_id   UUID,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16),
+    actor_id BINARY(16),
+    action VARCHAR(255) NOT NULL,
+    target_kind VARCHAR(255) NOT NULL,
+    target_id BINARY(16),
     -- 变更要点，按 action 语义自定
-    detail      JSONB NOT NULL DEFAULT '{}',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    detail JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     -- 从哪里做的。ISO 27001 A.8.15 要求日志覆盖 Where / How，即请求的来源；
     -- 没有它，一个账号被盗用后的所有活动看起来与本人操作毫无差别。
     -- 两列都可空：后台任务（攒批裁决、定时同步）没有客户端，本就该是空
-    client_ip   TEXT,
-    user_agent  TEXT,
+    client_ip VARCHAR(64),
+    user_agent VARCHAR(255),
     -- 操作者的身份快照。actor_id 没有外键，用户停用时行会留下，但 LEFT JOIN
     -- users 取不到名字，界面只剩一串 UUID。把当时的邮箱与显示名一并写进记录，
     -- 台账才真正自包含
-    actor_label TEXT
-);
-CREATE INDEX audit_events_kb_time_idx ON audit_events (kb_id, created_at DESC);
+    actor_label VARCHAR(255)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE INDEX audit_events_kb_time_idx ON audit_events (kb_id, created_at);
 
 -- 按 IP 排查（同一来源的登录失败、异常时段的活动）需要这条索引
-CREATE INDEX audit_events_client_ip_idx ON audit_events (client_ip, created_at DESC)
-    WHERE client_ip IS NOT NULL;
+CREATE INDEX audit_events_client_ip_idx ON audit_events (client_ip, created_at);
 
 -- 台账只增不改。应用本就只 INSERT，这道触发器挡的是绕过应用的那条路：
 -- 运维直连数据库、一次手滑的 UPDATE、或者有人回头想抹掉自己的痕迹。
@@ -45,18 +45,18 @@ CREATE INDEX audit_events_client_ip_idx ON audit_events (client_ip, created_at D
 -- 刻意不留应用层的绕过开关。审计不可变性一旦有开关，就等于没有。将来若要做
 -- 保留期清理，那是特权运维动作，应显式 DROP TRIGGER、清理、再重建，全过程
 -- 留在 DDL 记录里。
-CREATE FUNCTION audit_events_immutable() RETURNS trigger AS $$
-BEGIN
-    RAISE EXCEPTION 'audit_events is append-only (attempted %)', TG_OP
-        USING HINT = 'Audit records cannot be modified or deleted.';
-END;
-$$ LANGUAGE plpgsql;
+-- [OB-TODO] CREATE FUNCTION audit_events_immutable() RETURNS trigger AS $$
+-- [OB-TODO] BEGIN
+-- [OB-TODO]     RAISE EXCEPTION 'audit_events is append-only (attempted %)', TG_OP
+-- [OB-TODO]         USING HINT = 'Audit records cannot be modified or deleted.';
+-- [OB-TODO] END;
+-- [OB-TODO] $$ LANGUAGE plpgsql
 
-CREATE TRIGGER audit_events_no_update_delete
-    BEFORE UPDATE OR DELETE ON audit_events
-    FOR EACH ROW EXECUTE FUNCTION audit_events_immutable();
+-- [OB-TODO] CREATE TRIGGER audit_events_no_update_delete
+-- [OB-TODO]     BEFORE UPDATE OR DELETE ON audit_events
+-- [OB-TODO]     FOR EACH ROW EXECUTE FUNCTION audit_events_immutable()
 
 -- TRUNCATE 不触发行级触发器，单独挡一道，否则一句 TRUNCATE 就绕过了上面全部。
-CREATE TRIGGER audit_events_no_truncate
-    BEFORE TRUNCATE ON audit_events
-    FOR EACH STATEMENT EXECUTE FUNCTION audit_events_immutable();
+-- [OB-TODO] CREATE TRIGGER audit_events_no_truncate
+-- [OB-TODO]     BEFORE TRUNCATE ON audit_events
+-- [OB-TODO]     FOR EACH STATEMENT EXECUTE FUNCTION audit_events_immutable()

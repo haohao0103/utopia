@@ -33,45 +33,71 @@
 --
 -- 纯增量，不回填解释。已有的提及全记成 role = 'when'：0061 记 when 与 ended 时没分槽，
 -- 分不回去了；没有已发布的版本，不留遗留层。
-ALTER TABLE time_mentions
-    -- 来自陈述的哪个槽
-    ADD COLUMN role TEXT NOT NULL DEFAULT 'when' CHECK (role IN ('when', 'ended')),
-    -- 模型的解释：照存
-    ADD COLUMN shape       TEXT,
-    ADD COLUMN reference   JSONB,
-    ADD COLUMN granularity TEXT,
-    -- 代码的解算
-    ADD COLUMN grade                   CHAR(1) CHECK (grade IN ('A', 'B', 'C')),
-    ADD COLUMN resolved_from           TIMESTAMPTZ,
-    ADD COLUMN resolved_from_precision TEXT,
-    ADD COLUMN resolved_to             TIMESTAMPTZ,
-    ADD COLUMN resolved_to_precision   TEXT,
-    ADD COLUMN resolved_at             TIMESTAMPTZ,
-    -- 三值逻辑的坑同 0033：每个分支先写 IS NOT NULL
+ALTER TABLE time_mentions ADD COLUMN role VARCHAR(64) NOT NULL DEFAULT 'when';
+
+ALTER TABLE time_mentions ADD COLUMN shape VARCHAR(255) ;
+
+ALTER TABLE time_mentions ADD COLUMN reference JSON ;
+
+ALTER TABLE time_mentions ADD COLUMN granularity VARCHAR(255) ;
+
+ALTER TABLE time_mentions ADD COLUMN grade CHAR(1) ;
+
+ALTER TABLE time_mentions ADD COLUMN resolved_from DATETIME(6) ;
+
+ALTER TABLE time_mentions ADD COLUMN resolved_from_precision VARCHAR(255) ;
+
+ALTER TABLE time_mentions ADD COLUMN resolved_to DATETIME(6) ;
+
+ALTER TABLE time_mentions ADD COLUMN resolved_to_precision VARCHAR(255) ;
+
+ALTER TABLE time_mentions ADD COLUMN resolved_at DATETIME(6) ;
+
+ALTER TABLE time_mentions -- 三值逻辑的坑同 0033：每个分支先写 IS NOT NULL
     ADD CONSTRAINT time_mentions_from_precision_matches_date CHECK (
         (resolved_from IS NULL AND resolved_from_precision IS NULL)
         OR (resolved_from IS NOT NULL
             AND resolved_from_precision IS NOT NULL
             AND resolved_from_precision IN ('year', 'month', 'day', 'hour', 'minute', 'second')
-            AND resolved_from = date_trunc(resolved_from_precision, resolved_from, 'UTC'))),
-    ADD CONSTRAINT time_mentions_to_precision_matches_date CHECK (
+            AND resolved_from = CASE resolved_from_precision
+    WHEN 'year' THEN DATE_FORMAT(resolved_from, '%Y-01-01 00:00:00')
+    WHEN 'month' THEN DATE_FORMAT(resolved_from, '%Y-%m-01 00:00:00')
+    WHEN 'day' THEN DATE_FORMAT(resolved_from, '%Y-%m-%d 00:00:00')
+    WHEN 'hour' THEN DATE_FORMAT(resolved_from, '%Y-%m-%d %H:00:00')
+    WHEN 'minute' THEN DATE_FORMAT(resolved_from, '%Y-%m-%d %H:%i:00')
+    WHEN 'second' THEN DATE_FORMAT(resolved_from, '%Y-%m-%d %H:%i:%s')
+  END));
+
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_to_precision_matches_date CHECK (
         (resolved_to IS NOT NULL
             AND resolved_to_precision IS NOT NULL
             AND resolved_to_precision IN ('year', 'month', 'day', 'hour', 'minute', 'second')
-            AND resolved_to = date_trunc(resolved_to_precision, resolved_to, 'UTC'))
+            AND resolved_to = CASE resolved_to_precision
+    WHEN 'year' THEN DATE_FORMAT(resolved_to, '%Y-01-01 00:00:00')
+    WHEN 'month' THEN DATE_FORMAT(resolved_to, '%Y-%m-01 00:00:00')
+    WHEN 'day' THEN DATE_FORMAT(resolved_to, '%Y-%m-%d 00:00:00')
+    WHEN 'hour' THEN DATE_FORMAT(resolved_to, '%Y-%m-%d %H:00:00')
+    WHEN 'minute' THEN DATE_FORMAT(resolved_to, '%Y-%m-%d %H:%i:00')
+    WHEN 'second' THEN DATE_FORMAT(resolved_to, '%Y-%m-%d %H:%i:%s')
+  END)
         OR (resolved_to IS NULL
             AND (resolved_to_precision IS NULL OR resolved_to_precision = 'unknown')));
 
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_role_check CHECK (role IN ('when', 'ended'));
+
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_grade_check CHECK (grade IN ('A', 'B', 'C'));
+
 -- 同一处字在起与止各一条
-ALTER TABLE time_mentions
-    DROP CONSTRAINT time_mentions_fact_id_chunk_id_char_start_key,
-    ADD CONSTRAINT time_mentions_fact_id_chunk_id_char_start_role_key
+ALTER TABLE time_mentions DROP INDEX time_mentions_fact_id_chunk_id_char_start_key;
+
+ALTER TABLE time_mentions ADD CONSTRAINT time_mentions_fact_id_chunk_id_char_start_role_key
         UNIQUE (fact_id, chunk_id, char_start, role);
 
-ALTER TABLE documents
-    ADD COLUMN time_context    JSONB,
-    ADD COLUMN time_context_at TIMESTAMPTZ,
-    ALTER COLUMN doc_time_source SET DEFAULT 'none';
+ALTER TABLE documents ADD COLUMN time_context JSON ;
+
+ALTER TABLE documents ADD COLUMN time_context_at DATETIME(6) ;
+
+ALTER TABLE documents ALTER COLUMN doc_time_source SET DEFAULT 'none';
 
 -- 上传时刻与文件修改时刻都不是文档的日期
 UPDATE documents SET doc_time = NULL, doc_time_source = 'none'

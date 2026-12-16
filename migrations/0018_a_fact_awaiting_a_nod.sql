@@ -21,33 +21,38 @@
 -- 让人逐条确认是不可能的；那条路仍旧乐观写入 + 事后审阅。而 `remember`
 -- 一次一句、人就在对话里，确认成本最低的那一刻恰好就在眼前。
 CREATE TABLE pending_facts (
-    id           UUID PRIMARY KEY,
-    kb_id        UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    subject_id   UUID NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    id BINARY(16) PRIMARY KEY,
+    kb_id BINARY(16) NOT NULL,
+    subject_id BINARY(16) NOT NULL,
     -- 可空，与 `facts.predicate_id` 一致：本体里没有对应关系时留空（0010）。
     -- **而人要看见的正是这个空** —— 那条实测里空谓词就是该被拒的理由
-    predicate_id UUID REFERENCES relation_types(id) ON DELETE SET NULL,
-    object_id    UUID REFERENCES entities(id) ON DELETE CASCADE,
-    object_value JSONB,
+    predicate_id BINARY(16),
+    object_id BINARY(16),
+    object_value JSON,
     -- 模型原话里的说法。谓词落空时，人靠它判断「本体该不该长出这条关系」
-    proposed_predicate TEXT,
-
-    valid_from   TIMESTAMPTZ,
-    valid_from_precision TEXT,
-    valid_to     TIMESTAMPTZ,
-    valid_to_precision   TEXT,
-    confidence   REAL NOT NULL DEFAULT 0.5,
-
+    proposed_predicate VARCHAR(255),
+    valid_from DATETIME(6),
+    valid_from_precision VARCHAR(255),
+    valid_to DATETIME(6),
+    valid_to_precision VARCHAR(255),
+    confidence FLOAT NOT NULL DEFAULT 0.5,
     -- 出自哪一句记忆。**确认界面要把原句和三元组并排显示**——
     -- 只列三元组等于要人凭空判断它对不对
-    chunk_id     UUID NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    chunk_id BINARY(16) NOT NULL,
     -- 谁的话。`remember` 今天不记这个，一并补上（0015 点名的缺口）
-    proposed_by  UUID REFERENCES users(id),
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+    proposed_by BINARY(16),
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT pending_facts_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT pending_facts_subject_id_fkey FOREIGN KEY (subject_id) REFERENCES entities (id) ON DELETE CASCADE,
+    CONSTRAINT pending_facts_predicate_id_fkey FOREIGN KEY (predicate_id) REFERENCES relation_types (id) ON DELETE SET NULL,
+    CONSTRAINT pending_facts_object_id_fkey FOREIGN KEY (object_id) REFERENCES entities (id) ON DELETE CASCADE,
+    CONSTRAINT pending_facts_chunk_id_fkey FOREIGN KEY (chunk_id) REFERENCES chunks (id) ON DELETE CASCADE,
+    CONSTRAINT pending_facts_proposed_by_fkey FOREIGN KEY (proposed_by) REFERENCES users (id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 待确认队列按库捞，还要数个数
-CREATE INDEX pending_facts_kb_idx ON pending_facts (kb_id, created_at DESC);
+CREATE INDEX pending_facts_kb_idx ON pending_facts (kb_id, created_at);
+
 -- 一句记忆抽出的若干条要一起显示
 CREATE INDEX pending_facts_chunk_idx ON pending_facts (chunk_id);
 
@@ -58,13 +63,18 @@ CREATE INDEX pending_facts_chunk_idx ON pending_facts (chunk_id);
 -- 混进已经看过的会让计数说谎。所以另开一张，只记「这个三元组在这个库里
 -- 被拒过」。
 CREATE TABLE rejected_facts (
-    kb_id        UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    subject_id   UUID NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    kb_id BINARY(16) NOT NULL,
+    subject_id BINARY(16) NOT NULL,
     -- 谓词可空，所以进不了主键；用 COALESCE 过的表达式索引来查重
-    predicate_id UUID REFERENCES relation_types(id) ON DELETE SET NULL,
-    object_id    UUID REFERENCES entities(id) ON DELETE CASCADE,
-    rejected_by  UUID REFERENCES users(id),
-    rejected_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX rejected_facts_lookup_idx
-    ON rejected_facts (kb_id, subject_id, object_id);
+    predicate_id BINARY(16),
+    object_id BINARY(16),
+    rejected_by BINARY(16),
+    rejected_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT rejected_facts_kb_id_fkey FOREIGN KEY (kb_id) REFERENCES knowledge_bases (id) ON DELETE CASCADE,
+    CONSTRAINT rejected_facts_subject_id_fkey FOREIGN KEY (subject_id) REFERENCES entities (id) ON DELETE CASCADE,
+    CONSTRAINT rejected_facts_predicate_id_fkey FOREIGN KEY (predicate_id) REFERENCES relation_types (id) ON DELETE SET NULL,
+    CONSTRAINT rejected_facts_object_id_fkey FOREIGN KEY (object_id) REFERENCES entities (id) ON DELETE CASCADE,
+    CONSTRAINT rejected_facts_rejected_by_fkey FOREIGN KEY (rejected_by) REFERENCES users (id)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE INDEX rejected_facts_lookup_idx ON rejected_facts (kb_id, subject_id, object_id);

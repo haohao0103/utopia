@@ -5,9 +5,11 @@ pub mod error;
 pub mod models;
 pub mod secrets;
 pub mod text;
+pub mod vector;
 
 pub use error::{is_deferred, is_terminal, AppError, AppResult, Deferred, Terminal};
 pub use text::without_nul;
+pub use vector::Vector;
 
 /// 审核对的 `reason` 里，召回通道留下的记号。名字向量召回（0041 第 2 刀通道 2）提的是两个
 /// **不同的字符串**，和同名家族（`shared_name|`、`ambiguous_name|`、`namesake_tie|`）是两种

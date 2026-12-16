@@ -8,7 +8,7 @@
 //!
 //! 什么都不牵动的一对，闸门不拦：把握够就照旧自动
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::execution_gate::{hold, impact_of, Hold};
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ struct Fixture {
     c2: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (user, company) = (Uuid::now_v7(), Uuid::now_v7());
     let (ceo_of, part_of) = (Uuid::now_v7(), Uuid::now_v7());
@@ -35,17 +35,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         Uuid::now_v7(),
     );
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'gate-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'gate-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'gate-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'gate-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'gate-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'gate-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -53,7 +53,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     sqlx::query(
         "INSERT INTO users (id, org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, 'Asker', 'x')",
+         VALUES (?, ?, ?, 'Asker', 'x')",
     )
     .bind(user)
     .bind(org)
@@ -61,22 +61,22 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'company', 'Company')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'company', 'Company')",
     )
     .bind(company)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, functional)
-         VALUES ($1, $2, 'ceo_of', 'CEO of', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, functional)
+         VALUES (?, ?, 'ceo_of', 'CEO of', TRUE)",
     )
     .bind(ceo_of)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'part_of', 'part of')",
+        "INSERT INTO relation_types (id, kb_id, `key`, label) VALUES (?, ?, 'part_of', 'part of')",
     )
     .bind(part_of)
     .bind(kb)
@@ -84,7 +84,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .await?;
     for (id, name) in [(a, "Acme"), (b, "Acme Corp"), (c1, "Alice"), (c2, "Bob")] {
         sqlx::query(
-            "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO entities (id, kb_id, type_id, canonical_name, attrs) VALUES (?, ?, ?, ?, CAST('{}' AS JSON))",
         )
         .bind(id)
         .bind(kb)
@@ -106,11 +106,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn fact(pool: &PgPool, kb: Uuid, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
+async fn fact(pool: &MySqlPool, kb: Uuid, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, attested_from)
-         VALUES ($1, $2, $3, $4, $5, NULL)",
+         VALUES (?, ?, ?, ?, ?, NULL)",
     )
     .bind(id)
     .bind(kb)
@@ -127,7 +127,7 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     // 什么都没有：不拦
@@ -145,7 +145,7 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     assert_eq!(hold(&i), Some(Hold::Contradiction("CEO of".into())));
 
     // 撤掉 b 的那条：矛盾没了。再给 b 一条指向同一个 Alice 的：同一个值不是矛盾
-    sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
         .bind(clash)
         .execute(&pool)
         .await?;
@@ -157,7 +157,7 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     // 派生：一条靠着 a 推出来的还成立的派生
     let rule = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES ($1, $2, $3, 'transitive')",
+        "INSERT INTO rules (id, kb_id, predicate_id, kind) VALUES (?, ?, ?, 'transitive')",
     )
     .bind(rule)
     .bind(f.kb)
@@ -167,7 +167,7 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     let derived = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO derived_facts (id, kb_id, subject_id, predicate_id, object_id, rule_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(derived)
     .bind(f.kb)
@@ -180,7 +180,7 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     let i = impact_of(&pool, f.kb, f.a, f.b).await?;
     assert_eq!(i.derived, 1);
     assert_eq!(hold(&i), Some(Hold::Derived(1)));
-    sqlx::query("UPDATE derived_facts SET invalidated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE derived_facts SET invalidated_at = now(6) WHERE id = ?")
         .bind(derived)
         .execute(&pool)
         .await?;
@@ -191,8 +191,10 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     );
 
     // 回答：b 在一轮回答里被认过。人的那一轮与认了别人的那一轮都不算
+    // title 得自己给：PG 的表里它是 `NOT NULL DEFAULT ''`，OB 的 text 列不让带默认值
+    // （1067 Invalid default value），所以不能靠省略
     let conv = Uuid::now_v7();
-    sqlx::query("INSERT INTO conversations (id, kb_id, user_id) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO conversations (id, kb_id, user_id, title) VALUES (?, ?, ?, '')")
         .bind(conv)
         .bind(f.kb)
         .bind(f.user)
@@ -200,8 +202,8 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
         .await?;
     for (role, who) in [("user", f.b), ("assistant", f.c2), ("assistant", f.b)] {
         sqlx::query(
-            "INSERT INTO conversation_messages (id, conversation_id, role, content, resolved)
-             VALUES ($1, $2, $3, 'hi', $4)",
+            "INSERT INTO conversation_messages (id, conversation_id, role, content, resolved, steps, sources, tool_exchange)
+             VALUES (?, ?, ?, 'hi', ?, CAST('[]' AS JSON), CAST('[]' AS JSON), CAST('[]' AS JSON))",
         )
         .bind(Uuid::now_v7())
         .bind(conv)
@@ -215,15 +217,15 @@ async fn a_merge_that_would_leave_the_graph_is_held() -> anyhow::Result<()> {
     assert_eq!(hold(&i), Some(Hold::Answered(1)));
     assert_eq!(hold(&i).unwrap().to_string(), "answered 1");
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(f.user)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;
@@ -240,7 +242,7 @@ async fn a_value_that_took_over_from_another_is_not_a_contradiction() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let dated = |s: Uuid, o: Uuid, from: &'static str| {
         let pool = pool.clone();
@@ -249,7 +251,7 @@ async fn a_value_that_took_over_from_another_is_not_a_contradiction() -> anyhow:
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                     valid_from, valid_from_precision)
-                 VALUES ($1, $2, $3, $4, $5, $6::timestamptz, 'day')",
+                 VALUES (?, ?, ?, ?, ?, CAST(? AS DATETIME), 'day')",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -274,7 +276,7 @@ async fn a_value_that_took_over_from_another_is_not_a_contradiction() -> anyhow:
             sqlx::query(
                 "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id,
                                     valid_from, valid_from_precision)
-                 VALUES ($1, $2, $3, $4, $5, '2020-01-01T00:00:00Z', 'day')",
+                 VALUES (?, ?, ?, ?, ?, '2020-01-01T00:00:00Z', 'day')",
             )
             .bind(Uuid::now_v7())
             .bind(kb)
@@ -291,15 +293,15 @@ async fn a_value_that_took_over_from_another_is_not_a_contradiction() -> anyhow:
     let clash = impact_of(&pool, g.kb, g.a, g.b).await?;
 
     for fx in [&f, &g] {
-        sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
             .bind(fx.kb)
             .execute(&pool)
             .await?;
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(fx.user)
             .execute(&pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
+        sqlx::query("DELETE FROM organizations WHERE id = ?")
             .bind(fx.org)
             .execute(&pool)
             .await?;
@@ -314,7 +316,7 @@ async fn a_clash_one_side_already_had_is_not_the_merges() -> anyhow::Result<()> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     // b 自己已经挂着两个没日期的值；a 只挂着其中一个
     fact(&pool, f.kb, f.b, f.ceo_of, f.c1).await?;
@@ -322,15 +324,15 @@ async fn a_clash_one_side_already_had_is_not_the_merges() -> anyhow::Result<()> 
     fact(&pool, f.kb, f.a, f.ceo_of, f.c1).await?;
     let impact = impact_of(&pool, f.kb, f.a, f.b).await?;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(f.user)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

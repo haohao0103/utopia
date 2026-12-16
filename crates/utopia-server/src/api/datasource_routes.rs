@@ -354,7 +354,7 @@ async fn sync_schema_doc(state: &AppState, kb_id: Uuid, ds_id: Uuid) -> anyhow::
     // 时候，抽取器把每个列名都当成了实体——宽表语料上四十个概念实体里二十八个是
     // 列名（#553）。「不抽取」记在来源的 config 上，流水线读它
     let folder = match sqlx::query_as::<_, (Uuid,)>(
-        "SELECT id FROM sources WHERE kb_id = $1 AND kind = 'folder' AND name = 'Data schemas'",
+        "SELECT id FROM sources WHERE kb_id = ? AND kind = 'folder' AND name = 'Data schemas'",
     )
     .bind(kb_id)
     .fetch_optional(&state.pool)

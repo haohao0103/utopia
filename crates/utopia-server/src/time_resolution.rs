@@ -554,7 +554,7 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     // 节，再在文档报上来的日期里找范围最深的那个 `now`。一篇文档里两份周报各有各的提报日，
     // 「上周」在哪一节就从哪一节的日期起算。没有条目的文档（老的、推送来的）照旧用文档的日期
     let chunk_text: HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, text FROM chunks WHERE document_id = $1")
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, text FROM chunks WHERE document_id = ?")
             .bind(document_id)
             .fetch_all(pool)
             .await?
@@ -787,7 +787,7 @@ async fn attest_statements(
         // 这一遍文档一条日期都没说：上一遍记在证据上的也不算数了
         sqlx::query(
             "UPDATE fact_evidence SET attested_at = NULL, attested_by = NULL
-              WHERE document_id = $1 AND attested_at IS NOT NULL",
+              WHERE document_id = ? AND attested_at IS NOT NULL",
         )
         .bind(doc.id)
         .execute(pool)
@@ -799,7 +799,7 @@ async fn attest_statements(
            FROM fact_evidence fe
            JOIN facts f ON f.id = fe.fact_id
            JOIN chunks c ON c.id = fe.chunk_id
-          WHERE fe.document_id = $1 AND c.superseded_at IS NULL
+          WHERE fe.document_id = ? AND c.superseded_at IS NULL
             AND f.layer = 'open' AND f.invalidated_at IS NULL",
     )
     .bind(doc.id)
@@ -829,7 +829,9 @@ async fn attest_statements(
         }
     }
     // 已经物化出来的、规则算出来的类型化行跟着它们的陈述走
-    let typed = utopia_store::materialize::sync_typed_attestation(pool, doc.kb_id, None).await?;
+    let mut conn = pool.acquire().await?;
+    let typed =
+        utopia_store::materialize::sync_typed_attestation(&mut conn, doc.kb_id, None).await?;
     // 见证动了的行换了它在唯一性时间线上的位置：只把这些行所在的时间线重算一遍，不是整个库
     // ——每篇文档都把全库的时间线各开一个事务重算一遍，库一大就是每篇几千个事务。
     // 先提交同步，再拿时间线锁，不在持有 UPDATE 行锁时等咨询锁（与物化提交后对账的顺序一致）

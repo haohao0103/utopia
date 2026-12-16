@@ -11,24 +11,24 @@ async fn retry_reads_the_uncovered_window(
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'checkpoint-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'checkpoint-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'checkpoint-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'checkpoint-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'checkpoint-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'checkpoint-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -36,7 +36,7 @@ async fn retry_reads_the_uncovered_window(
     .await?;
     let server = MockServer::start().await;
     sqlx::query(
-        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'custom','fixture',$3)",
+        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'custom','fixture',?)",
     )
     .bind(source)
     .bind(kb)
@@ -48,10 +48,8 @@ async fn retry_reads_the_uncovered_window(
     if prior_success {
         let run = utopia_store::sources::start_run(&pool, source).await?;
         utopia_store::sources::finish_run(&pool, run, source, None, 0, 0).await?;
-        sqlx::query("UPDATE source_sync_runs SET started_at=$2,finished_at=$3 WHERE id=$1")
-            .bind(run)
-            .bind(started)
-            .bind(started + chrono::Duration::hours(1))
+        sqlx::query("UPDATE source_sync_runs SET started_at=?,finished_at=? WHERE id=?")
+            .bind(started).bind(started + chrono::Duration::hours(1)).bind(run)
             .execute(&pool)
             .await?;
         // **源自己的游标落在那一刻**（ADR 0072）。
@@ -59,9 +57,8 @@ async fn retry_reads_the_uncovered_window(
         // 从前下界是从跑次推出来的——上一条 `ok` 的 `started_at`。那有两个问题：
         // 它证不了那个窗口被读完（触顶那一轮也记过 `ok`），而且它没法清空，所以
         // 老来源没法一次性从头再来一遍（0072 的 Recovery 一节）。
-        sqlx::query("UPDATE sources SET sync_checkpoint=$2 WHERE id=$1")
-            .bind(source)
-            .bind(started)
+        sqlx::query("UPDATE sources SET sync_checkpoint=? WHERE id=?")
+            .bind(started).bind(source)
             .execute(&pool)
             .await?;
         utopia_store::sources::touch_sync_time(&pool, source, started + chrono::Duration::hours(1))
@@ -98,7 +95,7 @@ async fn retry_reads_the_uncovered_window(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({"items":items}))
         }).mount(&server).await;
         sync_source(&state, source).await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE source_id=$1")
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE source_id=?")
             .bind(source).fetch_one(&pool).await?;
         anyhow::ensure!(count == 1, "incremental cursor skipped an unimported update: {count} documents");
         let ok = utopia_store::sources::get(&pool, source).await?;
@@ -118,11 +115,11 @@ async fn retry_reads_the_uncovered_window(
         }
         Ok::<_, anyhow::Error>(())
     }.await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -161,24 +158,24 @@ async fn a_truncated_custom_batch_resumes_on_the_next_run() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'truncation-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'truncation-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'truncation-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'truncation-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'truncation-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'truncation-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -189,7 +186,7 @@ async fn a_truncated_custom_batch_resumes_on_the_next_run() -> anyhow::Result<()
     // 反过来插会以 `source_sync_runs_source_id_fkey` 失败。
     let server = MockServer::start().await;
     sqlx::query(
-        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'custom','fixture',$3)",
+        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'custom','fixture',?)",
     )
     .bind(source)
     .bind(kb)
@@ -245,7 +242,7 @@ async fn a_truncated_custom_batch_resumes_on_the_next_run() -> anyhow::Result<()
             first.last_sync_error
         );
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -259,7 +256,7 @@ async fn a_truncated_custom_batch_resumes_on_the_next_run() -> anyhow::Result<()
             "整条响应都读了，不是只读到预算那一段"
         );
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -274,11 +271,11 @@ async fn a_truncated_custom_batch_resumes_on_the_next_run() -> anyhow::Result<()
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -297,24 +294,24 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'three-round-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'three-round-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'three-round-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'three-round-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'three-round-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'three-round-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -325,7 +322,7 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
     // 反过来插会以 `source_sync_runs_source_id_fkey` 失败。
     let server = MockServer::start().await;
     sqlx::query(
-        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'custom','fixture',$3)",
+        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'custom','fixture',?)",
     )
     .bind(source)
     .bind(kb)
@@ -367,7 +364,7 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
             "整条响应都读了，不是只读到预算那一段"
         );
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -387,7 +384,7 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
         // 触顶不是连接坏了：这一轮记成 `failed`，但**不发** source.sync_failed 告警
         // （同一件事天天报，#1212）。
         let alerts: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM alerts WHERE subject_id=$1 AND kind='source.sync_failed'",
+            "SELECT count(*) FROM alerts WHERE subject_id=? AND kind='source.sync_failed'",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -401,7 +398,7 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
             "整条响应都读了，不是只读到预算那一段"
         );
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -426,7 +423,7 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
             "整条响应都读了，不是只读到预算那一段"
         );
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -447,11 +444,11 @@ async fn a_capped_custom_batch_is_read_whole_over_three_rounds() -> anyhow::Resu
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -478,24 +475,24 @@ async fn an_item_changed_during_a_round_is_still_read_by_the_next_one() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'concurrent-test')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'concurrent-test')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'concurrent-test')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'concurrent-test')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'concurrent-test')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'concurrent-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -503,7 +500,7 @@ async fn an_item_changed_during_a_round_is_still_read_by_the_next_one() -> anyho
     .await?;
     let server = MockServer::start().await;
     sqlx::query(
-        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,'custom','fixture',$3)",
+        "INSERT INTO sources(id,kb_id,kind,name,config) VALUES(?,?,'custom','fixture',?)",
     )
     .bind(source)
     .bind(kb)
@@ -580,7 +577,7 @@ async fn an_item_changed_during_a_round_is_still_read_by_the_next_one() -> anyho
         // 第二轮：端点现在有两条改过的，下界必须还在它们的改动之前
         let second = sync_source(&state, source).await?;
         let imported: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM documents WHERE source_id=$1 AND deleted_at IS NULL",
+            "SELECT count(*) FROM documents WHERE source_id=? AND deleted_at IS NULL",
         )
         .bind(source)
         .fetch_one(&pool)
@@ -594,11 +591,11 @@ async fn an_item_changed_during_a_round_is_still_read_by_the_next_one() -> anyho
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

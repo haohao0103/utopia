@@ -11,7 +11,7 @@ async fn mapping_and_document_retrieval_failures_have_distinct_safe_codes() -> a
         ),
         ("chunks", "search_failed", "Could not search the documents."),
     ] {
-        let Some(mut f) = fixture(Scripted::new(vec![Reply::Http(400), Reply::Http(400)])).await?
+        let Some(f) = fixture(Scripted::new(vec![Reply::Http(400), Reply::Http(400)])).await?
         else {
             return Ok(());
         };
@@ -31,38 +31,43 @@ async fn mapping_and_document_retrieval_failures_have_distinct_safe_codes() -> a
             // 真正走向量检索，让分块查询失败，不能只验证手工构造的错误帧。
             sqlx::query(
                 "UPDATE llm_settings SET embed_base_url=chat_base_url, embed_model='test-embed'
-                 WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=$1)",
+                 WHERE workspace_id=(SELECT workspace_id FROM knowledge_bases WHERE id=?)",
             )
             .bind(f.kb)
             .execute(&f.pool)
             .await?;
-            Mock::given(method("POST"))
-                .and(path("/embeddings"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]
-                })))
-                .mount(&f._server)
-                .await;
+            // OB 不支持 CREATE TEMP TABLE（1235）；和 mapping 一样用独立池，
+            // 流开始后关池让分块查询真实报错。
             None
         };
-        // 只给本夹具的连接遮住对应表，让真实查询因缺列而失败。
-        // 不改共享表、权限或生产查询，也不会干扰并行测试。
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    sqlx::query(&format!(
-                        "CREATE TEMP TABLE {table} (unrelated_column text)"
-                    ))
-                    .execute(connection)
-                    .await?;
-                    Ok(())
-                })
-            })
-            .connect_with((*f.pool.connect_options()).clone())
-            .await?;
-        f.state.pool = pool.clone();
         let result = async {
-            let sse = f.ask("What is the revenue?").await?;
+            // 流还没开始拉：问题已经落库。流开始前把这条独立池关掉，让真实查询失败；
+            // 主池 f.pool 不受影响，后面照常断言和清理。
+            let stream_pool = utopia_store::test_db::options()
+                .max_connections(1)
+                .connect_with((*f.pool.connect_options()).clone())
+                .await?;
+            let mut state = f.state.clone();
+            state.pool = stream_pool.clone();
+            let sse = chat(
+                State(state),
+                AuthUser(f.user.clone()),
+                Path(f.kb),
+                Json(ChatReq {
+                    conversation_id: None,
+                    message: "What is the revenue?".into(),
+                    retry_message_id: None,
+                }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat handler refused the request: {}", e.0))?;
+            stream_pool.close().await;
+            let body = axum::body::to_bytes(
+                sse.into_response().into_body(),
+                4 * 1024 * 1024,
+            )
+            .await?;
+            let sse = String::from_utf8_lossy(&body).into_owned();
             assert_eq!(sse.matches("event: error").count(), 1, "{sse}");
             assert!(!sse.contains("event: done"), "{sse}");
             let error = sse
@@ -75,7 +80,7 @@ async fn mapping_and_document_retrieval_failures_have_distinct_safe_codes() -> a
                 json!({"code":code, "error":message})
             );
             assert!(!sse.contains("does not exist"), "{sse}");
-            let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id=$1")
+            let id: Uuid = sqlx::query_scalar("SELECT id FROM conversations WHERE kb_id=?")
                 .bind(f.kb)
                 .fetch_one(&f.pool)
                 .await?;
@@ -87,7 +92,6 @@ async fn mapping_and_document_retrieval_failures_have_distinct_safe_codes() -> a
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        pool.close().await;
         if let Some(id) = source {
             utopia_store::datasources::delete(&f.pool, id).await?;
         }

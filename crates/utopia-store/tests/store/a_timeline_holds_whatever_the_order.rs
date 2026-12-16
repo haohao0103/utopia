@@ -8,7 +8,7 @@
 //! Skipped (not failed) without `UTOPIA_DATABASE_URL`. Each test builds and drops its own base.
 
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::temporal::Uniqueness;
 use uuid::Uuid;
@@ -20,33 +20,33 @@ struct Fixture {
     deadline: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, deadline, lease) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'rv')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'rv')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'rv')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'rv')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'rv')")
+    sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'rv')")
         .bind(kb)
         .bind(ws)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'lease', 'Lease')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'lease', 'Lease')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal, functional)
-         VALUES ($1, $2, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal, functional)
+         VALUES (?, ?, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
     )
     .bind(deadline)
     .bind(kb)
@@ -62,14 +62,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
 }
 
 async fn entity(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     etype: Uuid,
     name: &str,
     id: Uuid,
 ) -> anyhow::Result<Uuid> {
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, ?)",
     )
     .bind(id)
     .bind(kb)
@@ -87,7 +87,7 @@ fn t(day: &str) -> chrono::DateTime<chrono::Utc> {
 /// Mimics extraction: insert, then reconcile only when created.
 #[allow(clippy::too_many_arguments)]
 async fn arrive_on(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     subject: Uuid,
     value: &str,
@@ -106,17 +106,13 @@ async fn arrive_on(
         let (d, c) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source)
-             VALUES ($1, $2, $3, $3, $4, $5)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(d)
-        .bind(f.kb)
-        .bind(format!("doc-{d}.html"))
-        .bind(doc_time)
-        .bind(source)
+        .bind(d).bind(f.kb).bind((format!("doc-{d}.html")).clone()).bind((format!("doc-{d}.html")).clone()).bind(doc_time).bind(source)
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+            "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
         )
         .bind(c)
         .bind(f.kb)
@@ -140,7 +136,7 @@ async fn arrive_on(
     .await?;
     if doc.is_some_and(|(at, _)| at.is_none()) {
         // 模拟文档抽取的无时间行（0064）；人工写入口的 None 缺省是此刻。
-        sqlx::query("UPDATE facts SET attested_from = NULL WHERE id = $1")
+        sqlx::query("UPDATE facts SET attested_from = NULL WHERE id = ?")
             .bind(id)
             .execute(pool)
             .await?;
@@ -166,19 +162,19 @@ async fn arrive_on(
     Ok(id)
 }
 
-async fn arrive(pool: &PgPool, f: &Fixture, value: &str, from: &str) -> anyhow::Result<Uuid> {
+async fn arrive(pool: &MySqlPool, f: &Fixture, value: &str, from: &str) -> anyhow::Result<Uuid> {
     arrive_on(pool, f, f.lease, value, Some(from), None, 0.9, true).await
 }
 
 type Seg = (String, Option<String>, Option<String>);
 
-async fn timeline_of(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<Vec<Seg>> {
+async fn timeline_of(pool: &MySqlPool, f: &Fixture, subject: Uuid) -> anyhow::Result<Vec<Seg>> {
     Ok(sqlx::query_as(
-        "SELECT object_value #>> '{value}', to_char(valid_from, 'YYYY-MM-DD'),
-                to_char(valid_to, 'YYYY-MM-DD')
+        "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                DATE_FORMAT(valid_from, '%Y-%m-%d'), DATE_FORMAT(valid_to, '%Y-%m-%d')
          FROM facts
-         WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND invalidated_at IS NULL
-         ORDER BY valid_from NULLS FIRST, valid_to NULLS LAST",
+         WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND invalidated_at IS NULL
+         ORDER BY valid_from IS NOT NULL, valid_from, valid_to IS NULL, valid_to",
     )
     .bind(f.kb)
     .bind(subject)
@@ -188,16 +184,16 @@ async fn timeline_of(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Resul
 }
 
 /// Pairs of live dated rows whose intervals overlap.
-async fn overlaps(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
+async fn overlaps(pool: &MySqlPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT count(*) FROM facts a JOIN facts b
            ON a.kb_id = b.kb_id AND a.subject_id = b.subject_id AND a.predicate_id = b.predicate_id
-          AND a.id < b.id AND a.object_value IS DISTINCT FROM b.object_value
-         WHERE a.kb_id = $1 AND a.subject_id = $2 AND a.predicate_id = $3
+          AND a.id < b.id AND NOT (a.object_value <=> b.object_value)
+         WHERE a.kb_id = ? AND a.subject_id = ? AND a.predicate_id = ?
            AND a.invalidated_at IS NULL AND b.invalidated_at IS NULL
            AND a.valid_from IS NOT NULL AND b.valid_from IS NOT NULL
-           AND a.valid_from < COALESCE(b.valid_to, 'infinity')
-           AND b.valid_from < COALESCE(a.valid_to, 'infinity')",
+           AND (b.valid_to IS NULL OR a.valid_from < b.valid_to)
+           AND (a.valid_to IS NULL OR b.valid_from < a.valid_to)",
     )
     .bind(f.kb)
     .bind(subject)
@@ -206,8 +202,8 @@ async fn overlaps(pool: &PgPool, f: &Fixture, subject: Uuid) -> anyhow::Result<i
     .await?)
 }
 
-async fn cleanup(pool: &PgPool, f: &Fixture) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+async fn cleanup(pool: &MySqlPool, f: &Fixture) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(pool)
         .await?;
@@ -223,7 +219,7 @@ async fn newest_first_arrival_leaves_no_overlap() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     // 9th, 7th, 5th, 6th: newest first, then the rest
     arrive(&pool, &f, "2020-06-23", "2020-06-08").await?;
@@ -242,7 +238,7 @@ async fn extracting_the_same_values_again_changes_nothing() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let chain = [
         ("2020-03-17", "2020-02-18"),
@@ -270,7 +266,7 @@ async fn an_undated_upload_is_not_a_document_date() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let bare = arrive_on(
         &pool,
@@ -295,13 +291,13 @@ async fn an_undated_upload_is_not_a_document_date() -> anyhow::Result<()> {
     )
     .await?;
     let (open,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM facts WHERE id = $1 AND invalidated_at IS NULL AND valid_to IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM facts WHERE id = ? AND invalidated_at IS NULL AND valid_to IS NULL)",
     )
     .bind(bare)
     .fetch_one(&pool)
     .await?;
     let (conflicts,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM fact_conflicts WHERE old_fact_id = $1")
+        sqlx::query_as("SELECT count(*) FROM fact_conflicts WHERE old_fact_id = ?")
             .bind(bare)
             .fetch_one(&pool)
             .await?;
@@ -324,7 +320,7 @@ async fn a_dated_value_with_no_start_ends_at_the_next_start_after_its_date() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let x = arrive_on(
         &pool,
@@ -361,7 +357,7 @@ async fn a_dated_value_with_no_start_ends_at_the_next_start_after_its_date() -> 
     .await?;
     let rows = timeline_of(&pool, &f, f.lease).await?;
     let (open,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM facts WHERE id = $1 AND invalidated_at IS NULL AND valid_to IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM facts WHERE id = ? AND invalidated_at IS NULL AND valid_to IS NULL)",
     )
     .bind(x)
     .fetch_one(&pool)
@@ -378,7 +374,7 @@ async fn a_revert_releases_a_value_that_arrived_after_the_merge() -> anyhow::Res
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let source = entity(&pool, f.kb, f.etype, "Lease Agreement", Uuid::now_v7()).await?;
     arrive(&pool, &f, "A", "2020-01-01").await?;
@@ -413,7 +409,7 @@ async fn a_revert_restores_both_timelines_a_merge_rewrote() -> anyhow::Result<()
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let source = entity(&pool, f.kb, f.etype, "Lease Agreement", Uuid::now_v7()).await?;
     arrive(&pool, &f, "A", "2020-01-01").await?;
@@ -451,7 +447,7 @@ async fn two_late_values_reconciled_at_once_leave_one_timeline() -> anyhow::Resu
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = utopia_store::test_db::options()
         .max_connections(8)
         .connect(&url)
         .await?;
@@ -489,7 +485,7 @@ async fn a_merge_of_closed_rows_still_ends_the_open_one_they_follow() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
     let source = entity(&pool, f.kb, f.etype, "Lease Agreement", Uuid::now_v7()).await?;
     arrive(&pool, &f, "A", "2020-01-01").await?;
@@ -498,7 +494,8 @@ async fn a_merge_of_closed_rows_still_ends_the_open_one_they_follow() -> anyhow:
     // E's end is one the text states
     sqlx::query(
         "UPDATE facts SET valid_to = '2020-07-01', valid_to_precision = 'day'
-         WHERE subject_id = $1 AND object_value #>> '{value}' = 'E' AND invalidated_at IS NULL",
+         WHERE subject_id = ? AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'E'
+           AND invalidated_at IS NULL",
     )
     .bind(source)
     .execute(&pool)

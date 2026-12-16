@@ -3,7 +3,7 @@
 use super::{materialize_in_tx, Outcome};
 use crate::{jobs, materialize, phrase_bindings};
 use serde_json::json;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
 use std::time::{Duration, Instant};
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -15,14 +15,10 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 // Test-only adapter: use the real body after acquiring the production lock.
-async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+async fn try_materialize(pool: &MySqlPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
     let mut tx = pool.begin().await?;
-    let acquired: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
-    )
-    .bind(kb_id.to_string())
-    .fetch_one(&mut *tx)
-    .await?;
+    let acquired =
+        crate::locks::try_xact_lock(&mut tx, "typed_materialize", &kb_id.to_string()).await?;
     if !acquired {
         tx.rollback().await?;
         return Ok(None);
@@ -33,7 +29,7 @@ async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome
 }
 
 async fn accept(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     sig: &phrase_bindings::PhraseSignature,
     property: Option<Uuid>,
@@ -68,14 +64,26 @@ async fn accept(
     tx.commit().await?;
     Ok(id)
 }
-async fn claim(pool: &PgPool, id: i64) -> anyhow::Result<jobs::Job> {
+async fn claim(pool: &MySqlPool, id: i64) -> anyhow::Result<jobs::Job> {
     // Restrict the production claim SQL to this test's job, never steal work.
-    Ok(sqlx::query_as("UPDATE jobs SET status='running', attempts=attempts+1, locked_at=now() WHERE id=$1 AND status='queued' RETURNING id,kind,payload,attempts,max_attempts,locked_at")
-        .bind(id).fetch_one(pool).await?)
+    // OB has no UPDATE ... RETURNING: claim, then read the row back.
+    let res = sqlx::query(
+        "UPDATE jobs SET status='running', attempts=attempts+1, locked_at=NOW(6) WHERE id=? AND status='queued'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    anyhow::ensure!(res.rows_affected() == 1, "job {id} was not queued");
+    Ok(sqlx::query_as(
+        "SELECT id,kind,payload,attempts,max_attempts,locked_at FROM jobs WHERE id=?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
-async fn handle(pool: &PgPool, kb: Uuid, job: &jobs::Job) -> anyhow::Result<()> {
+async fn handle(pool: &MySqlPool, kb: Uuid, job: &jobs::Job) -> anyhow::Result<()> {
     if try_materialize(pool, kb).await?.is_some() {
-        sqlx::query("UPDATE jobs SET status='done',last_error=NULL WHERE id=$1")
+        sqlx::query("UPDATE jobs SET status='done',last_error=NULL WHERE id=?")
             .bind(job.id)
             .execute(pool)
             .await?;
@@ -86,8 +94,8 @@ async fn handle(pool: &PgPool, kb: Uuid, job: &jobs::Job) -> anyhow::Result<()> 
     }
     Ok(())
 }
-async fn status(pool: &PgPool, id: i64) -> anyhow::Result<String> {
-    Ok(sqlx::query_scalar("SELECT status FROM jobs WHERE id=$1")
+async fn status(pool: &MySqlPool, id: i64) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("SELECT status FROM jobs WHERE id=?")
         .bind(id)
         .fetch_one(pool)
         .await?)
@@ -99,9 +107,9 @@ async fn busy_defers_without_retaining_connections() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let control = PgPool::connect(&url).await?;
-    crate::db::migrate(&control).await?;
-    let pool = PgPoolOptions::new()
+    let control = crate::test_db::pool(&url).await?;
+    crate::db::migrate_mysql(&control).await?;
+    let pool = crate::test_db::options()
         .max_connections(2)
         .connect(&url)
         .await?;
@@ -114,36 +122,36 @@ async fn busy_defers_without_retaining_connections() -> anyhow::Result<()> {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'materialize-race')")
+    sqlx::query("INSERT INTO organizations(id,name) VALUES(?,'materialize-race')")
         .bind(org)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES($1,$2,'materialize-race')")
+    sqlx::query("INSERT INTO workspaces(id,org_id,name) VALUES(?,?,'materialize-race')")
         .bind(ws)
         .bind(org)
         .execute(&pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'materialize-race')",
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(?,?,'materialize-race')",
     )
     .bind(kb)
     .bind(ws)
     .execute(&pool)
     .await?;
     for (id, name) in [(subject, "Acme"), (object, "London")] {
-        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES(?,?,?)")
             .bind(id)
             .bind(kb)
             .bind(name)
             .execute(&pool)
             .await?;
     }
-    sqlx::query("INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,'based_in','based in','state')").bind(property).bind(kb).execute(&pool).await?;
-    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES($1,$2,$3,$4,'open','based in')").bind(statement).bind(kb).bind(subject).bind(object).execute(&pool).await?;
+    sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,temporal) VALUES(?,?,'based_in','based in','state')").bind(property).bind(kb).execute(&pool).await?;
+    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES(?,?,?,?,'open','based in')").bind(statement).bind(kb).bind(subject).bind(object).execute(&pool).await?;
     let signature = phrase_bindings::signatures(&pool, kb).await?.remove(0);
     let run=async {
         let mut blocker=control.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'),hashtext($1))").bind(kb.to_string()).execute(&mut *blocker).await?;
+        crate::locks::xact_lock(&mut blocker, "typed_materialize", &kb.to_string()).await?;
         let start=Instant::now();
         let id=tokio::time::timeout(Duration::from_secs(2),accept(&pool,kb,&signature,Some(property),3)).await??;
         let job=claim(&pool,id).await?;
@@ -152,16 +160,19 @@ async fn busy_defers_without_retaining_connections() -> anyhow::Result<()> {
         for _ in 0..10 { anyhow::ensure!(tokio::time::timeout(Duration::from_secs(1),try_materialize(&pool,kb)).await??.is_none()); }
         anyhow::ensure!(tokio::time::timeout(Duration::from_secs(1),pool.acquire()).await?.is_ok());
         println!("B-T04/T07/T21 PASS busy deferred same job; two-connection pool available; elapsed_ms={}",start.elapsed().as_millis());
-        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *blocker).await?;
+        // OB has no pg_stat_activity/pg_blocking_pids: watch GV$OB_LOCKS instead —
+        // a TR request row with ID2 = blocker's session means someone waits on its row lock.
+        let blocker_sid: i64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS SIGNED)").fetch_one(&mut *blocker).await?;
         let production_pool = pool.clone();
         let production = tokio::spawn(async move { super::materialize(&production_pool, kb).await });
         let mut production = AbortOnDrop(production);
         let observed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%pg_advisory_xact_lock%' AND wait_event_type='Lock')")
-                    .bind(blocker_pid).fetch_one(&control).await?;
-                if waiting { break anyhow::Ok(()); }
-                tokio::task::yield_now().await;
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM oceanbase.`GV$OB_LOCKS` WHERE TYPE='TR' AND REQUEST<>'NONE' AND ID2=?")
+                    .bind(blocker_sid).fetch_one(&control).await?;
+                if waiting > 0 { break anyhow::Ok(()); }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }).await;
         if !matches!(observed, Ok(Ok(()))) {
@@ -169,7 +180,7 @@ async fn busy_defers_without_retaining_connections() -> anyhow::Result<()> {
             production.0.abort(); let _ = (&mut production.0).await;
             anyhow::bail!("production materialize did not wait on the test lock: {observed:?}");
         }
-        println!("production materialize observed blocked by pg_blocking_pids");
+        println!("production materialize observed blocked via GV$OB_LOCKS");
         blocker.rollback().await?;
         tokio::time::timeout(Duration::from_secs(5), &mut production.0).await???;
 
@@ -178,11 +189,11 @@ async fn busy_defers_without_retaining_connections() -> anyhow::Result<()> {
 
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+    sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
         .bind(kb.to_string())
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

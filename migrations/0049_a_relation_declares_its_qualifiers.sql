@@ -18,25 +18,31 @@
 -- 观察不一致从来都是两行 + 一条冲突，这里不例外。
 
 CREATE TABLE relation_type_qualifiers (
-    relation_type_id  UUID NOT NULL REFERENCES relation_types(id) ON DELETE CASCADE,
-    qualifier_type_id UUID NOT NULL REFERENCES relation_types(id) ON DELETE CASCADE,
-    PRIMARY KEY (relation_type_id, qualifier_type_id),
-    CHECK (relation_type_id <> qualifier_type_id)
-);
+    relation_type_id BINARY(16) NOT NULL,
+    qualifier_type_id BINARY(16) NOT NULL,
+    CONSTRAINT relation_type_qualifiers_pkey PRIMARY KEY (relation_type_id, qualifier_type_id),
+    CONSTRAINT relation_type_qualifiers_check CHECK (relation_type_id <> qualifier_type_id),
+    CONSTRAINT relation_type_qualifiers_relation_type_id_fkey FOREIGN KEY (relation_type_id) REFERENCES relation_types (id) ON DELETE CASCADE,
+    CONSTRAINT relation_type_qualifiers_qualifier_type_id_fkey FOREIGN KEY (qualifier_type_id) REFERENCES relation_types (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE fact_qualifiers (
-    fact_id           UUID  NOT NULL REFERENCES facts(id)          ON DELETE CASCADE,
-    qualifier_type_id UUID  NOT NULL REFERENCES relation_types(id) ON DELETE CASCADE,
+    fact_id BINARY(16) NOT NULL,
+    qualifier_type_id BINARY(16) NOT NULL,
     -- 二选一：字面值（金额、比例、日期），或指向一个实体（「经 C 撮合」里的 C）。
     -- 这一刀只写字面值；实体那一格是「边能指向节点」这层地位的位置，先留着，
     -- 免得下一次再迁。哪一格有值由 qualifier_type 的 kind 决定（attribute / relation）
-    value             JSONB,
-    entity_id         UUID REFERENCES entities(id) ON DELETE CASCADE,
-    PRIMARY KEY (fact_id, qualifier_type_id),
-    CHECK ((value IS NOT NULL) <> (entity_id IS NOT NULL))
-);
+    value JSON,
+    entity_id BINARY(16),
+    CONSTRAINT fact_qualifiers_pkey PRIMARY KEY (fact_id, qualifier_type_id),
+    CONSTRAINT fact_qualifiers_check CHECK ((value IS NOT NULL) <> (entity_id IS NOT NULL)),
+    CONSTRAINT fact_qualifiers_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT fact_qualifiers_qualifier_type_id_fkey FOREIGN KEY (qualifier_type_id) REFERENCES relation_types (id) ON DELETE CASCADE,
+    CONSTRAINT fact_qualifiers_entity_id_fkey FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 读边时要把它的属性一起带出来，按事实取
 CREATE INDEX fact_qualifiers_fact_idx ON fact_qualifiers (fact_id);
+
 -- 本体页要列「哪些关系带这个属性」，按属性取
 CREATE INDEX relation_type_qualifiers_qualifier_idx ON relation_type_qualifiers (qualifier_type_id);

@@ -36,7 +36,7 @@ async fn a_gitlab_project_sync_takes_each_changed_file_once() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb, sid) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -46,11 +46,11 @@ async fn a_gitlab_project_sync_takes_each_changed_file_once() -> anyhow::Result<
     let result = async {
         // 3000 字节的上限把 3368 字节的 big.md 挡在外面
         sqlx::raw_sql(&format!(
-            r#"INSERT INTO organizations(id,name) VALUES('{org}','gitlab-test');
-               INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','gitlab-test');
-               INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','gitlab-test');
+            r#"INSERT INTO organizations(id,name) VALUES(UUID_TO_BIN('{org}'),'gitlab-test');
+               INSERT INTO workspaces(id,org_id,name) VALUES(UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'gitlab-test');
+               INSERT INTO knowledge_bases(id,workspace_id,name) VALUES(UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'gitlab-test');
                INSERT INTO sources(id,kb_id,kind,name,config)
-                    VALUES('{sid}','{kb}','gitlab_repo','fixture',
+                    VALUES(UUID_TO_BIN('{sid}'),UUID_TO_BIN('{kb}'),'gitlab_repo','fixture',
                            '{{"project":"QuintinBotes/utopia-gitlab-fixture","max_file_bytes":3000}}');"#
         ))
         .execute(&pool)
@@ -196,11 +196,11 @@ async fn a_gitlab_project_sync_takes_each_changed_file_once() -> anyhow::Result<
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
+    sqlx::query("DELETE FROM organizations WHERE id=?")
         .bind(org)
         .execute(&pool)
         .await?;

@@ -21,6 +21,14 @@
 //! 的「NULL 即现在」不同：没有人持有一个晚于此刻的信念，而没有时刻的图是全部
 //! 时间的图。
 
+use chrono::{DateTime, Utc};
+
+/// T 的 SQL 字面量，理由见 `record_axis::ts`。世界轴上 `None` 是「每一刻」，
+/// `Some(t)` 的调用点一定绑了非 NULL 的值，所以 `coalesce($n, now(6))` 退化成 `t` 本身。
+fn ts(t: DateTime<Utc>) -> String {
+    format!("TIMESTAMP '{}'", t.format("%Y-%m-%d %H:%M:%S%.6f"))
+}
+
 /// 谓词的时间语义（0031）。一行自己说不出它是状态、事件还是恒常——它的谓词说；
 /// 没有谓词（0010）读作状态，与写入侧 `predicate_temporal` 同一判断
 fn temporal_of(alias: &str) -> String {
@@ -40,6 +48,26 @@ pub fn facts_holds_from(alias: &str) -> String {
     )
 }
 
+/// 事件那个桶的**上界**：起点时刻加一个精度单位——`2024-03-15` 到 `2024-03-16`
+/// 为止，`2024-03` 到四月为止。PG 的 `+ ('1 ' || precision)::interval` 在 OB 没有
+/// 对应写法（没有 interval 字面量拼接），按精度逐档 `DATE_ADD`；精度落在词表外
+/// （含两端都 unknown）时保持 NULL——与 PG 里 `+ NULL::interval` 得 NULL 同一收法。
+fn event_bucket_end(alias: &str) -> String {
+    let base = format!("COALESCE({alias}.valid_to, {alias}.valid_from)");
+    let precision = format!(
+        "COALESCE(NULLIF({alias}.valid_to_precision, 'unknown'), {alias}.valid_from_precision)"
+    );
+    let mut sql = format!("CASE {precision}");
+    for unit in ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"] {
+        sql.push_str(&format!(
+            " WHEN '{}' THEN DATE_ADD({base}, INTERVAL 1 {unit})",
+            unit.to_lowercase()
+        ));
+    }
+    sql.push_str(" ELSE NULL END");
+    sql
+}
+
 /// `facts`：读出来的上界——原文给了终点用终点；说结束了但不知哪天，到最早说出它
 /// 的那份文档为止；否则开放（NULL）。
 ///
@@ -52,16 +80,15 @@ pub fn facts_holds_to(alias: &str) -> String {
         "CASE WHEN {temporal} = 'eternal' THEN NULL \
               WHEN {temporal} = 'event' THEN \
                    CASE WHEN {alias}.valid_from IS NULL THEN {alias}.attested_from \
-                        ELSE COALESCE({alias}.valid_to, {alias}.valid_from) \
-                             + ('1 ' || COALESCE(NULLIF({alias}.valid_to_precision, 'unknown'), \
-                                                 {alias}.valid_from_precision))::interval END \
+                        ELSE {bucket_end} END \
               WHEN {alias}.valid_to IS NOT NULL THEN {alias}.valid_to \
               WHEN {alias}.valid_to_precision = 'unknown' THEN {alias}.attested_to END",
         temporal = temporal_of(alias),
+        bucket_end = event_bucket_end(alias),
     )
 }
 
-/// `facts`：断言在 T 时刻成立。`$param` 为 NULL 即不过滤。
+/// `facts`：断言在 T 时刻成立。`at` 为 `None` 即不过滤（每一刻）。
 /// 两端都可能开放（恒常），所以是纯粹的区间包含
 ///
 /// 没日期的事件发生过但不知何时，任何时点都不算成立（0022）。有见证时它的两端同为见证，
@@ -69,33 +96,38 @@ pub fn facts_holds_to(alias: &str) -> String {
 /// 挡掉——不拿 `infinity` 当端点，那两个值还要投影给读的人。没有谓词的行（开放陈述）
 /// 的时间语义是 NULL，读作状态：比较用 `IS NOT DISTINCT FROM`，否则整个谓词是 NULL，
 /// 放在 WHERE 里就把每一条开放陈述都滤掉了
-pub fn facts_hold_at(alias: &str, param: usize) -> String {
+pub fn facts_hold_at(alias: &str, at: Option<DateTime<Utc>>) -> String {
+    if at.is_none() {
+        return "TRUE".into();
+    }
     format!(
-        "(${param}::timestamptz IS NULL \
-          OR (NOT ({temporal} IS NOT DISTINCT FROM 'event' AND {alias}.valid_from IS NULL \
-                   AND {alias}.attested_from IS NULL) \
-              AND {holds}))",
+        "(NOT (({temporal} <=> 'event') AND {alias}.valid_from IS NULL \
+               AND {alias}.attested_from IS NULL) \
+          AND {holds})",
         temporal = temporal_of(alias),
-        holds = interval_holds_at(&facts_holds_from(alias), &facts_holds_to(alias), param),
+        holds = interval_holds_at(&facts_holds_from(alias), &facts_holds_to(alias), at),
     )
 }
 
 /// 纯粹的区间包含，NULL 一端即开放。派生行与幽灵边（0017 §3，区间在 `detail` 里）
 /// 都用它——它们的两端不是原文说的，是引擎按前提算出来的。
-pub fn interval_holds_at(from: &str, to: &str, param: usize) -> String {
-    format!(
-        "(${param}::timestamptz IS NULL \
-          OR (({from} IS NULL OR {from} <= ${param}) AND ({to} IS NULL OR {to} > ${param})))"
-    )
+pub fn interval_holds_at(from: &str, to: &str, at: Option<DateTime<Utc>>) -> String {
+    match at {
+        None => "TRUE".into(),
+        Some(t) => {
+            let t = ts(t);
+            format!("(({from} IS NULL OR {from} <= {t}) AND ({to} IS NULL OR {to} > {t}))")
+        }
+    }
 }
 
 /// `derived_facts`：派生在 T 时刻成立。两端由求值器按前提**读出来的**区间求交写入
 /// （0022 第 4 条：没起点的前提从锚点起算，结束了不知哪天的到锚点为止），所以这里
 /// 是纯粹的包含——派生行自己不需要锚点。
-pub fn derived_hold_at(alias: &str, param: usize) -> String {
+pub fn derived_hold_at(alias: &str, at: Option<DateTime<Utc>>) -> String {
     interval_holds_at(
         &format!("{alias}.valid_from"),
         &format!("{alias}.valid_to"),
-        param,
+        at,
     )
 }

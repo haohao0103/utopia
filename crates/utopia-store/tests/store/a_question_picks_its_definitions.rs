@@ -5,23 +5,23 @@
 //! 2. **向量一路按距离排**，维度对不上的行跳过。
 //! 3. **按 id 取回保持给定顺序**——顺序是检索排出来的。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::mappings as m;
 use uuid::Uuid;
 
-async fn base(pool: &PgPool) -> anyhow::Result<Uuid> {
+async fn base(pool: &MySqlPool) -> anyhow::Result<Uuid> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'pick-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'pick-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'pick-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'pick-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'pick-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'pick-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -30,9 +30,9 @@ async fn base(pool: &PgPool) -> anyhow::Result<Uuid> {
     Ok(kb)
 }
 
-async fn definition(pool: &PgPool, kb: Uuid, name: &str, summary: &str) -> anyhow::Result<Uuid> {
+async fn definition(pool: &MySqlPool, kb: Uuid, name: &str, summary: &str) -> anyhow::Result<Uuid> {
     let ent = Uuid::now_v7();
-    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, ?)")
         .bind(ent)
         .bind(kb)
         .bind(name)
@@ -51,7 +51,7 @@ async fn definition(pool: &PgPool, kb: Uuid, name: &str, summary: &str) -> anyho
         false,
     )
     .await?;
-    sqlx::query("UPDATE concept_mappings SET status = 'confirmed' WHERE id = $1")
+    sqlx::query("UPDATE concept_mappings SET status = 'confirmed' WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -63,7 +63,7 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let kb = base(&pool).await?;
 
     let run = async {
@@ -77,14 +77,14 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
         let text_of = |id: Uuid| stale.iter().find(|t| t.id == id).unwrap().clone();
         assert_eq!(text_of(gmv).embed_text(), "GMV: paid, non-test, yuan");
 
-        // 嵌进去（三维就够测排序）
+        // 嵌进去（列定维 VECTOR(1024)，短向量写不进去；垫零不改变余弦排序）
         m::set_embeddings(
             &pool,
             "bge-m3",
             &[
-                (text_of(gmv), vec![1.0, 0.0, 0.0]),
-                (text_of(net), vec![0.9, 0.1, 0.0]),
-                (text_of(freight), vec![0.0, 0.0, 1.0]),
+                (text_of(gmv), utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0])),
+                (text_of(net), utopia_store::test_db::padded_vec(&[0.9, 0.1, 0.0])),
+                (text_of(freight), utopia_store::test_db::padded_vec(&[0.0, 0.0, 1.0])),
             ],
         )
         .await?;
@@ -110,7 +110,7 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
             2
         );
         sqlx::query(
-            "UPDATE concept_mappings SET summary = 'freight, paid orders only' WHERE id = $1",
+            "UPDATE concept_mappings SET summary = 'freight, paid orders only' WHERE id = ?",
         )
         .bind(freight)
         .execute(&pool)
@@ -123,7 +123,8 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
         );
 
         // 向量一路：离 (1,0,0) 最近的是 GMV，其次 Net sales；Freight 最远
-        let near = m::vector_search(&pool, kb, "bge-m3", &[1.0, 0.0, 0.0], 3).await?;
+        let query = utopia_store::test_db::padded_vec(&[1.0, 0.0, 0.0]);
+        let near = m::vector_search(&pool, kb, "bge-m3", &query, 3).await?;
         assert_eq!(near, vec![gmv, net, freight]);
         // 维度对不上的查询一条都不回（换过模型还没重嵌的那种状态）
         assert!(m::vector_search(&pool, kb, "bge-m3", &[1.0, 0.0], 3)
@@ -131,7 +132,7 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
             .is_empty());
         // 换了模型、还没重嵌的行不参与：维度一样也不比
         assert!(
-            m::vector_search(&pool, kb, "other-model", &[1.0, 0.0, 0.0], 3)
+            m::vector_search(&pool, kb, "other-model", &query, 3)
                 .await?
                 .is_empty()
         );
@@ -148,7 +149,7 @@ async fn only_what_changed_gets_embedded_and_neighbours_come_back_in_order() -> 
     .await;
 
     // 只删知识库，不删 org——用户是软删除的，测试也不该造一个产品里不存在的动作
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;

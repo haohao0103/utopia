@@ -11,7 +11,7 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_reason::MAX_CYCLES_PER_PREDICATE;
 use utopia_store::reasoning;
 use uuid::Uuid;
@@ -26,40 +26,38 @@ struct Fixture {
     located_in: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, part_of, located_in) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'cycle-cap-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'cycle-cap-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'cycle-cap-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'cycle-cap-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'cycle-cap-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'cycle-cap-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'thing', 'Thing')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'thing', 'Thing')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, temporal, is_transitive)
-         VALUES ($1, $2, 'part_of', 'part_of', 'eternal', TRUE),
-                ($3, $2, 'located_in', 'located_in', 'eternal', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, is_transitive)
+         VALUES (?, ?, 'part_of', 'part_of', 'eternal', TRUE),
+                (?, ?, 'located_in', 'located_in', 'eternal', TRUE)",
     )
-    .bind(part_of)
-    .bind(kb)
-    .bind(located_in)
+    .bind(part_of).bind((kb).clone()).bind(located_in).bind((kb).clone())
     .execute(pool)
     .await?;
     Ok(Fixture {
@@ -71,42 +69,50 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     })
 }
 
-async fn entity(pool: &PgPool, f: &Fixture, name: &str) -> anyhow::Result<Uuid> {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(id)
-    .bind(f.kb)
-    .bind(f.etype)
-    .bind(name)
-    .execute(pool)
-    .await?;
-    Ok(id)
+/// 一批实体：一条 INSERT 插完，id 仍按取号的次序发。
+///
+/// 逐条插是 132 + 16 次往返，跨 AZ 上每次 50ms 起步——这个测试慢得看着像挂死，
+/// 大头在这里而不在推理。建表次序不能动：搜索从 id 最小的节点起步，
+/// 「稠密那一团先建」靠的就是这个次序。
+async fn entities(pool: &MySqlPool, f: &Fixture, names: &[String]) -> anyhow::Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = names.iter().map(|_| Uuid::now_v7()).collect();
+    let values = vec!["(?, ?, ?, ?)"; ids.len()].join(", ");
+    let sql = format!(
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES {values}"
+    );
+    let mut q = sqlx::query(&sql);
+    for (id, name) in ids.iter().zip(names) {
+        q = q.bind(*id).bind(f.kb).bind(f.etype).bind(name);
+    }
+    q.execute(pool).await?;
+    Ok(ids)
 }
 
-async fn fact(pool: &PgPool, f: &Fixture, s: Uuid, p: Uuid, o: Uuid) -> anyhow::Result<Uuid> {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id)
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(id)
-    .bind(f.kb)
-    .bind(s)
-    .bind(p)
-    .bind(o)
-    .execute(pool)
-    .await?;
-    Ok(id)
+/// 一批事实：一条 INSERT 插完，返回的 id 与传入的三元组一一对应。
+async fn facts(
+    pool: &MySqlPool,
+    f: &Fixture,
+    triples: &[(Uuid, Uuid, Uuid)],
+) -> anyhow::Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = triples.iter().map(|_| Uuid::now_v7()).collect();
+    let values = vec!["(?, ?, ?, ?, ?)"; ids.len()].join(", ");
+    let sql = format!(
+        "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id) VALUES {values}"
+    );
+    let mut q = sqlx::query(&sql);
+    for (id, (s, p, o)) in ids.iter().zip(triples) {
+        q = q.bind(*id).bind(f.kb).bind(*s).bind(*p).bind(*o);
+    }
+    q.execute(pool).await?;
+    Ok(ids)
 }
 
 /// open 的环行，按谓词分
-async fn open_cycles(pool: &PgPool, f: &Fixture, predicate: Uuid) -> anyhow::Result<Vec<Uuid>> {
+async fn open_cycles(pool: &MySqlPool, f: &Fixture, predicate: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT v.id FROM axiom_violations v JOIN facts lf ON lf.id = v.left_fact
-          WHERE v.kb_id = $1 AND v.kind = 'cycle' AND v.status = 'open'
-            AND lf.predicate_id = $2
+          WHERE v.kb_id = ? AND v.kind = 'cycle' AND v.status = 'open'
+            AND lf.predicate_id = ?
           ORDER BY v.id",
     )
     .bind(f.kb)
@@ -120,22 +126,34 @@ async fn a_cycle_search_that_stops_says_so_and_keeps_what_it_did_not_reach() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let result = async {
         // 稠密那一团的节点先建：id 更小，搜索从它们起步，先撞上上限
-        let mut clique = Vec::new();
-        for i in 0..12 {
-            clique.push(entity(&pool, &f, &format!("C{i}")).await?);
-        }
+        let clique = entities(
+            &pool,
+            &f,
+            &(0..12).map(|i| format!("C{i}")).collect::<Vec<_>>(),
+        )
+        .await?;
         // ---- 一、先只有一个小环（两个 id 更大的节点）；另一个谓词上也有一个
-        let (x, y) = (entity(&pool, &f, "X").await?, entity(&pool, &f, "Y").await?);
-        fact(&pool, &f, x, f.part_of, y).await?;
-        fact(&pool, &f, y, f.part_of, x).await?;
-        let (p, q) = (entity(&pool, &f, "P").await?, entity(&pool, &f, "Q").await?);
-        let pq = fact(&pool, &f, p, f.located_in, q).await?;
-        fact(&pool, &f, q, f.located_in, p).await?;
+        let xy = entities(&pool, &f, &["X".to_string(), "Y".to_string()]).await?;
+        let (x, y) = (xy[0], xy[1]);
+        let pq_nodes = entities(&pool, &f, &["P".to_string(), "Q".to_string()]).await?;
+        let (p, q) = (pq_nodes[0], pq_nodes[1]);
+        let first = facts(
+            &pool,
+            &f,
+            &[
+                (x, f.part_of, y),
+                (y, f.part_of, x),
+                (p, f.located_in, q),
+                (q, f.located_in, p),
+            ],
+        )
+        .await?;
+        let pq = first[2];
 
         let r = reasoning::run(&pool, f.kb).await?;
         assert_eq!((r.found, r.cycles_capped), (2, 0));
@@ -143,13 +161,15 @@ async fn a_cycle_search_that_stops_says_so_and_keeps_what_it_did_not_reach() -> 
         assert_eq!(small.len(), 1);
 
         // ---- 二、part_of 上长出一团 12 个节点两两互指的
+        let mut dense = Vec::new();
         for &s in &clique {
             for &o in &clique {
                 if s != o {
-                    fact(&pool, &f, s, f.part_of, o).await?;
+                    dense.push((s, f.part_of, o));
                 }
             }
         }
+        facts(&pool, &f, &dense).await?;
         let r = reasoning::run(&pool, f.kb).await?;
         assert_eq!(r.cycles_capped, 1, "part_of 的环没搜完，要说出来");
         let open = open_cycles(&pool, &f, f.part_of).await?;
@@ -175,7 +195,7 @@ async fn a_cycle_search_that_stops_says_so_and_keeps_what_it_did_not_reach() -> 
         }
 
         // ---- 三、没截断的谓词照常清
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE facts SET invalidated_at = now(6) WHERE id = ?")
             .bind(pq)
             .execute(&pool)
             .await?;
@@ -189,7 +209,7 @@ async fn a_cycle_search_that_stops_says_so_and_keeps_what_it_did_not_reach() -> 
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

@@ -4,7 +4,7 @@
 //! 这个测试自成一个二进制（为什么见 `store/main.rs`），收尾删掉它排下的**每一份**
 //! `materialize_inferences`，不只是自己那个库的。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::reasoning::queue_due_inferences;
 use uuid::Uuid;
 
@@ -13,13 +13,13 @@ async fn a_due_base_is_queued_once_while_its_job_waits() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','inference-schedule');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','inference-schedule');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'inference-schedule');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'inference-schedule');
          INSERT INTO knowledge_bases(id,workspace_id,name,materialize_inferences)
-              VALUES ('{kb}','{ws}','inference-schedule',true);"
+              VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'inference-schedule',true);"
     ))
     .execute(&pool)
     .await?;
@@ -32,17 +32,17 @@ async fn a_due_base_is_queued_once_while_its_job_waits() -> anyhow::Result<()> {
     queue_due_inferences(&pool).await?;
     let queued: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs
-          WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1",
+          WHERE kind = 'materialize_inferences' AND status = 'queued' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = ?",
     )
     .bind(kb.to_string())
     .fetch_one(&pool)
     .await?;
 
-    sqlx::query("DELETE FROM jobs WHERE kind = 'materialize_inferences' AND id > $1")
+    sqlx::query("DELETE FROM jobs WHERE kind = 'materialize_inferences' AND id > ?")
         .bind(before)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

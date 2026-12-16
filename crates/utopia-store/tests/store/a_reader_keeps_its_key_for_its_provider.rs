@@ -1,7 +1,7 @@
 //! 读字服务的密钥跟着供应商走（0065 决定 2）：同一供应商留空保留，换供应商留空清掉。
 //! 比较和写在同一条 SQL 里，所以两次保存并发也带不过去。
 
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_core::secrets;
 use utopia_store::settings;
 use uuid::Uuid;
@@ -12,14 +12,14 @@ async fn a_reader_keeps_its_key_for_its_provider() -> anyhow::Result<()> {
         return Ok(());
     };
     secrets::init(secrets::generate_key());
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let (org, ws) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'reader-key-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'reader-key-test')")
         .bind(org)
         .execute(&pool)
         .await?;
     let run = async {
-        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'reader-key-test')")
+        sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'reader-key-test')")
             .bind(ws)
             .bind(org)
             .execute(&pool)
@@ -97,7 +97,7 @@ async fn a_reader_keeps_its_key_for_its_provider() -> anyhow::Result<()> {
         assert!(!cleared.ocr_ready());
         // 库里存的是封印过的
         let stored: Option<String> =
-            sqlx::query_scalar("SELECT ocr_api_key FROM llm_settings WHERE workspace_id = $1")
+            sqlx::query_scalar("SELECT ocr_api_key FROM llm_settings WHERE workspace_id = ?")
                 .bind(ws)
                 .fetch_one(&pool)
                 .await?;
@@ -107,7 +107,7 @@ async fn a_reader_keeps_its_key_for_its_provider() -> anyhow::Result<()> {
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

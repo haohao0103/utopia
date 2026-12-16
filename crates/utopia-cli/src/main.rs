@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use anyhow::Context;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, MySqlConnection};
 use tracing_subscriber::EnvFilter;
 use utopia_core::config::AppConfig;
 
@@ -82,7 +82,7 @@ struct ManifestDataDir {
 /// not a side effect of a code change.
 // 是迁移文件的**个数**，不是最大的编号（守卫 `schema_version_policy_compares_against_current`
 // 按个数比）：编号有空缺时两者不同——0071 由一个开放 PR 占着，0072 先落，个数是 71
-const CURRENT_SCHEMA_VERSION: u32 = 113;
+const CURRENT_SCHEMA_VERSION: u32 = 123;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -759,7 +759,7 @@ async fn preflight_restore(
             pg_restore_bin.display()
         );
     }
-    let mut connection = PgConnection::connect(target_db)
+    let mut connection = MySqlConnection::connect(target_db)
         .await
         .context("cannot connect to target database for restore preflight")?;
     // 空表、schema 等用户对象也算非空；命名空间依赖还能覆盖函数、类型等对象。

@@ -7,7 +7,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use chrono::{DateTime, TimeZone, Utc};
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::{self, FactObject, Validity};
 use uuid::Uuid;
 
@@ -20,18 +20,18 @@ fn day(y: i32, m: u32, d: u32) -> DateTime<Utc> {
 type Anchor = (Option<DateTime<Utc>>, Option<String>);
 
 /// 改写出来的新行还是开放陈述，说的还是原文那个短语
-async fn shape(pool: &PgPool, fact: Uuid) -> anyhow::Result<(String, Option<String>)> {
+async fn shape(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<(String, Option<String>)> {
     Ok(
-        sqlx::query_as("SELECT layer, phrase FROM facts WHERE id = $1")
+        sqlx::query_as("SELECT layer, phrase FROM facts WHERE id = ?")
             .bind(fact)
             .fetch_one(pool)
             .await?,
     )
 }
 
-async fn anchor(pool: &PgPool, fact: Uuid) -> anyhow::Result<Anchor> {
+async fn anchor(pool: &MySqlPool, fact: Uuid) -> anyhow::Result<Anchor> {
     Ok(
-        sqlx::query_as("SELECT attested_from, attested_by FROM facts WHERE id = $1")
+        sqlx::query_as("SELECT attested_from, attested_by FROM facts WHERE id = ?")
             .bind(fact)
             .fetch_one(pool)
             .await?,
@@ -39,20 +39,17 @@ async fn anchor(pool: &PgPool, fact: Uuid) -> anyhow::Result<Anchor> {
 }
 
 /// 一篇自己带日期的文档和它的一块正文
-async fn document(pool: &PgPool, kb: Uuid, own: DateTime<Utc>) -> anyhow::Result<(Uuid, Uuid)> {
+async fn document(pool: &MySqlPool, kb: Uuid, own: DateTime<Utc>) -> anyhow::Result<(Uuid, Uuid)> {
     let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source)
-         VALUES ($1, $2, $3, $3, $4, 'content')",
+         VALUES (?, ?, ?, ?, ?, 'content')",
     )
-    .bind(doc)
-    .bind(kb)
-    .bind(format!("doc-{doc}.md"))
-    .bind(own)
+    .bind(doc).bind(kb).bind((format!("doc-{doc}.md")).clone()).bind((format!("doc-{doc}.md")).clone()).bind(own)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
     )
     .bind(chunk)
     .bind(kb)
@@ -65,7 +62,7 @@ async fn document(pool: &PgPool, kb: Uuid, own: DateTime<Utc>) -> anyhow::Result
 
 /// 一条开放陈述，两篇文档各有一条证据，各记着自己那一节的日期
 async fn statement(
-    pool: &PgPool,
+    pool: &MySqlPool,
     kb: Uuid,
     subject: Uuid,
     object: Uuid,
@@ -94,8 +91,8 @@ async fn a_rewritten_statement_keeps_the_dates_its_sections_speak_from() -> anyh
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
-    sqlx::query("DELETE FROM organizations WHERE name = $1")
+    let pool = utopia_store::test_db::pool(&url).await?;
+    sqlx::query("DELETE FROM organizations WHERE name = ?")
         .bind(ORG)
         .execute(&pool)
         .await?;
@@ -108,11 +105,11 @@ async fn a_rewritten_statement_keeps_the_dates_its_sections_speak_from() -> anyh
         Uuid::now_v7(),
     );
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','{ORG}');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','{ORG}');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','{ORG}');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'{ORG}');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'{ORG}');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'{ORG}');
          INSERT INTO entities(id,kb_id,canonical_name) VALUES
-             ('{watch}','{kb}','码表'), ('{meter}','{kb}','里程表'), ('{market}','{kb}','全球');"
+             (UUID_TO_BIN('{watch}'),UUID_TO_BIN('{kb}'),'码表'), (UUID_TO_BIN('{meter}'),UUID_TO_BIN('{kb}'),'里程表'), (UUID_TO_BIN('{market}'),UUID_TO_BIN('{kb}'),'全球');"
     ))
     .execute(&pool)
     .await?;
@@ -172,7 +169,7 @@ async fn a_rewritten_statement_keeps_the_dates_its_sections_speak_from() -> anyh
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

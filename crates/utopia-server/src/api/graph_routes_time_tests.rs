@@ -60,29 +60,29 @@ async fn a_correction_keeps_the_mark_unless_the_request_changes_it() -> anyhow::
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
-    utopia_store::db::migrate(&pool).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
+    utopia_store::db::migrate_mysql(&pool).await?;
     let [org, ws, kb, editor, works_for, lin, meridian, marked, loose] =
         std::array::from_fn(|_| Uuid::now_v7());
     // Only locally generated UUIDs and the constants above are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','fact-time-route');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','fact-time-route');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'fact-time-route');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'fact-time-route');
          INSERT INTO users(id,org_id,email,display_name,password_hash)
-              VALUES ('{editor}','{org}','{editor}@time.test','editor','unused');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','times');
-         INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{editor}','editor');
-         INSERT INTO relation_types(id,kb_id,key,label,temporal)
-              VALUES ('{works_for}','{kb}','works_for','works for','state');
-         INSERT INTO entities(id,kb_id,canonical_name)
-              VALUES ('{lin}','{kb}','Lin Zhao'), ('{meridian}','{kb}','Meridian Systems');
+              VALUES (UUID_TO_BIN('{editor}'),UUID_TO_BIN('{org}'),'{editor}@time.test','editor','unused');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'times');
+         INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{editor}'),'editor');
+         INSERT INTO relation_types(id,kb_id,`key`,label,temporal)
+              VALUES (UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{kb}'),'works_for','works for','state');
+         INSERT INTO entities(id,kb_id,canonical_name, attrs)
+              VALUES (UUID_TO_BIN('{lin}'),UUID_TO_BIN('{kb}'),'Lin Zhao', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{meridian}'),UUID_TO_BIN('{kb}'),'Meridian Systems', CAST('{{}}' AS JSON));
          -- 「left in 2024」关上的一行，记着说的是 2024；同样的区间、没有谓词的一行
          INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer,confidence,
                            valid_from,valid_from_precision,valid_to,valid_to_precision,
                            end_after_period) VALUES
-             ('{marked}','{kb}','{lin}','{works_for}','{meridian}','typed',0.9,
+             (UUID_TO_BIN('{marked}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{lin}'),UUID_TO_BIN('{works_for}'),UUID_TO_BIN('{meridian}'),'typed',0.9,
               '{MARCH}','day','{END}','year',TRUE),
-             ('{loose}','{kb}','{lin}',NULL,'{meridian}','typed',0.9,
+             (UUID_TO_BIN('{loose}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{lin}'),NULL,UUID_TO_BIN('{meridian}'),'typed',0.9,
               '{MARCH}','day','{END}','year',FALSE);"
     ))
     .execute(&pool)
@@ -144,7 +144,7 @@ async fn a_correction_keeps_the_mark_unless_the_request_changes_it() -> anyhow::
                 Some(id) => {
                     fact = id.parse()?;
                     let row: (bool, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-                        "SELECT end_after_period, corrected_ends, valid_to FROM facts WHERE id = $1",
+                        "SELECT end_after_period, corrected_ends, valid_to FROM facts WHERE id = ?",
                     )
                     .bind(fact)
                     .fetch_one(&pool)
@@ -160,7 +160,7 @@ async fn a_correction_keeps_the_mark_unless_the_request_changes_it() -> anyhow::
         anyhow::Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;
@@ -172,29 +172,29 @@ async fn review_closes_refuse_inverted_intervals_without_settling_the_item() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let [org, ws, kb, editor, property, lin, meridian, orion, old, new, conflict, violation] =
         std::array::from_fn(|_| Uuid::now_v7());
     // Only locally generated UUIDs and fixed timestamps enter this fixture SQL.
     sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','review-close-time');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','review-close-time');
+        "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'review-close-time');
+         INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'review-close-time');
          INSERT INTO users(id,org_id,email,display_name,password_hash)
-              VALUES ('{editor}','{org}','{editor}@time.test','editor','unused');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','times');
-         INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{editor}','editor');
-         INSERT INTO relation_types(id,kb_id,key,label,temporal)
-              VALUES ('{property}','{kb}','works_for','works for','state');
-         INSERT INTO entities(id,kb_id,canonical_name) VALUES
-              ('{lin}','{kb}','Lin Zhao'), ('{meridian}','{kb}','Meridian'), ('{orion}','{kb}','Orion');
+              VALUES (UUID_TO_BIN('{editor}'),UUID_TO_BIN('{org}'),'{editor}@time.test','editor','unused');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'times');
+         INSERT INTO kb_members(kb_id,user_id,role) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{editor}'),'editor');
+         INSERT INTO relation_types(id,kb_id,`key`,label,temporal)
+              VALUES (UUID_TO_BIN('{property}'),UUID_TO_BIN('{kb}'),'works_for','works for','state');
+         INSERT INTO entities(id,kb_id,canonical_name, attrs) VALUES
+              (UUID_TO_BIN('{lin}'),UUID_TO_BIN('{kb}'),'Lin Zhao', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{meridian}'),UUID_TO_BIN('{kb}'),'Meridian', CAST('{{}}' AS JSON)), (UUID_TO_BIN('{orion}'),UUID_TO_BIN('{kb}'),'Orion', CAST('{{}}' AS JSON));
          INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,confidence,
                            valid_from,valid_from_precision) VALUES
-              ('{old}','{kb}','{lin}','{property}','{meridian}',0.9,'{MARCH}','day'),
-              ('{new}','{kb}','{lin}','{property}','{orion}',0.9,NULL,NULL);
+              (UUID_TO_BIN('{old}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{lin}'),UUID_TO_BIN('{property}'),UUID_TO_BIN('{meridian}'),0.9,'{MARCH}','day'),
+              (UUID_TO_BIN('{new}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{lin}'),UUID_TO_BIN('{property}'),UUID_TO_BIN('{orion}'),0.9,NULL,NULL);
          INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason)
-              VALUES ('{conflict}','{kb}','{old}','{new}','no_time');
-         INSERT INTO axiom_violations(id,kb_id,kind,left_fact,right_fact)
-              VALUES ('{violation}','{kb}','derived_contradiction','{old}','{new}');"
+              VALUES (UUID_TO_BIN('{conflict}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{old}'),UUID_TO_BIN('{new}'),'no_time');
+         INSERT INTO axiom_violations(id,kb_id,kind,left_fact,right_fact, detail, path)
+              VALUES (UUID_TO_BIN('{violation}'),UUID_TO_BIN('{kb}'),'derived_contradiction',UUID_TO_BIN('{old}'),UUID_TO_BIN('{new}'), CAST('{{}}' AS JSON), CAST('[]' AS JSON));"
     ))
     .execute(&pool)
     .await?;
@@ -235,15 +235,15 @@ async fn review_closes_refuse_inverted_intervals_without_settling_the_item() -> 
         }
         // A conflict with no explicit date closes at the new row's start; it must
         // get the same store guard, even though no date came through the route.
-        sqlx::query("UPDATE facts SET valid_from = '2024-01-01', valid_from_precision = 'year' WHERE id = $1")
+        sqlx::query("UPDATE facts SET valid_from = '2024-01-01', valid_from_precision = 'year' WHERE id = ?")
             .bind(new).execute(&pool).await?;
         let (status, reply) = send(&app, &token, "POST", format!("{prefix}/conflicts/{conflict}"), &json!({"action": "close"})).await?;
         assert_eq!((status, reply["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("interval_inverted")));
         let unchanged: bool = sqlx::query_scalar(
-            "SELECT (SELECT count(*) = 2 FROM facts WHERE kb_id = $1)
-                AND EXISTS (SELECT 1 FROM facts WHERE id = $2 AND invalidated_at IS NULL AND valid_to IS NULL)
-                AND EXISTS (SELECT 1 FROM fact_conflicts WHERE id = $3 AND status = 'open' AND resolution IS NULL)
-                AND EXISTS (SELECT 1 FROM axiom_violations WHERE id = $4 AND status = 'open' AND resolution IS NULL)",
+            "SELECT (SELECT count(*) = 2 FROM facts WHERE kb_id = ?)
+                AND EXISTS (SELECT 1 FROM facts WHERE id = ? AND invalidated_at IS NULL AND valid_to IS NULL)
+                AND EXISTS (SELECT 1 FROM fact_conflicts WHERE id = ? AND status = 'open' AND resolution IS NULL)
+                AND EXISTS (SELECT 1 FROM axiom_violations WHERE id = ? AND status = 'open' AND resolution IS NULL)",
         ).bind(kb).bind(old).bind(conflict).bind(violation).fetch_one(&pool).await?;
         assert!(unchanged, "refused closes write no replacement and leave both queues open");
 
@@ -253,16 +253,16 @@ async fn review_closes_refuse_inverted_intervals_without_settling_the_item() -> 
             &json!({"valid_to": "2024-09-19T00:00:00Z", "valid_to_precision": "month"})).await?;
         assert_eq!(status, StatusCode::OK);
         let closed: (DateTime<Utc>, String, bool) = sqlx::query_as(
-            "SELECT valid_to, valid_to_precision, end_after_period FROM facts WHERE supersedes = $1",
+            "SELECT valid_to, valid_to_precision, end_after_period FROM facts WHERE supersedes = ?",
         ).bind(old).fetch_one(&pool).await?;
         assert_eq!(closed, ("2024-09-01T00:00:00Z".parse()?, "month".into(), false));
         anyhow::Ok(())
     }.await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(org)
         .execute(&pool)
         .await?;

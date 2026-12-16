@@ -12,10 +12,11 @@
 -- **树而不是字符串**，是因为界面照着它渲染、求值照着它算，两者不会漂移；
 -- 存字符串再现解析，就等于把「跑的是什么」和「显示的是什么」分成两件事
 -- （0002 拒掉用户自定义规则语言时，真正在守的是这一条）。
-ALTER TABLE attribute_rules ADD COLUMN conclude_expr JSONB;
+ALTER TABLE attribute_rules ADD COLUMN conclude_expr JSON;
 
 -- 三支各填各的那几列，填串了直接挡住。老的两支一个字没动
-ALTER TABLE attribute_rules DROP CONSTRAINT attribute_rule_conclusion_shape;
+ALTER TABLE attribute_rules DROP CHECK attribute_rule_conclusion_shape;
+
 ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rule_conclusion_shape CHECK (
     (conclusion = 'typing'
          AND conclude_type_id IS NOT NULL
@@ -35,9 +36,10 @@ ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rule_conclusion_shape CHECK
          AND conclude_value IS NULL
          AND conclude_expr IS NOT NULL)
 );
-ALTER TABLE attribute_rules DROP CONSTRAINT IF EXISTS attribute_rules_conclusion_check;
-ALTER TABLE attribute_rules
-    ADD CONSTRAINT attribute_rules_conclusion_check
+
+ALTER TABLE attribute_rules DROP CHECK attribute_rules_conclusion_check;
+
+ALTER TABLE attribute_rules ADD CONSTRAINT attribute_rules_conclusion_check
     CHECK (conclusion IN ('typing', 'attribute', 'computed'));
 
 -- 条件那边**一列都不用加**：`operand` 本来就是 JSONB，一个数是数、一个区间是

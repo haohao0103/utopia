@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{MySql, Transaction};
 use utopia_core::models::{RelationAxioms, RelationTypeView};
 use utopia_core::AppError;
 use utopia_extract::ontology_agent as agent;
@@ -80,23 +80,22 @@ pub async fn propose_with(
     // 提本体是判断题：按端点默认的强度想
     let client = llm_util::chat_client(&settings)
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
-    let mut guard = pool.acquire().await?;
-    let locked: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(hashtext('propose_ontology'), hashtext($1))",
+    // 一个库同时只跑一份（租约锁，见 utopia_store::locks；后台续租，跑完放锁）
+    let ran = utopia_store::locks::with_lease(
+        pool,
+        "propose_ontology",
+        &kb_id.to_string(),
+        10,
+        propose_locked(state, &kb, &settings, &client, full_glossary),
     )
-    .bind(kb_id.to_string())
-    .fetch_one(&mut *guard)
     .await?;
-    if !locked {
-        tracing::info!(%kb_id, "本体代理已有一份在跑，这次跳过");
-        return Ok(());
+    match ran {
+        Some(result) => result,
+        None => {
+            tracing::info!(%kb_id, "本体代理已有一份在跑，这次跳过");
+            Ok(())
+        }
     }
-    let result = propose_locked(state, &kb, &settings, &client, full_glossary).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('propose_ontology'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *guard)
-        .await;
-    result
 }
 
 /// 一条合并后的提案：同一个键在几批里都被提了，形状、类别词、问题并起来，定义取第一次的
@@ -988,13 +987,11 @@ pub async fn adopt(
 }
 
 /// 采纳和别的写撞上、整个事务回滚了，什么都没留下，重试是安全的：答审核页认得、可以重试的
-/// `alignment_busy`。死锁（40P01）在这个事务的哪一步碰上都这样答（比如复用类按词改实体时，
-/// 和先改留下的、再改并掉的实体合并互相等），话里也不指认是谁在改。等锁超时（55P03）只出在
-/// 复用类那一段（只有它设了 `lock_timeout`），照审核页定类别词时的话答
+/// `alignment_busy`。死锁（OB 1213）在这个事务的哪一步碰上都这样答（比如复用类按词改实体时，
+/// 和先改留下的、再改并掉的实体合并互相等），话里也不指认是谁在改。等锁超时（OB 1205）只出在
+/// 设了等待上限的那几段，照审核页定类别词时的话答
 fn busy(error: AppError) -> AppError {
-    if matches!(&error, AppError::Db(sqlx::Error::Database(e))
-        if e.code().as_deref() == Some("40P01"))
-    {
+    if utopia_store::locks::is_deadlock(&error) {
         return AppError::CodedConflict {
             code: "alignment_busy",
             message: "Another change touched what this adoption writes; nothing was saved. Please try again."
@@ -1004,22 +1001,65 @@ fn busy(error: AppError) -> AppError {
     type_bindings::busy_on_lock_timeout(error)
 }
 
+/// 采纳的目标是类：把提案里的类别词归到它，返回（写下的条数，人在代理读过之后定得一样、
+/// 算作已写的条数）。调用方设好 2 秒的等待上限
+async fn adopt_map_to_class(
+    tx: &mut Transaction<'_, MySql>,
+    kb_id: Uuid,
+    p: &StoredProposal,
+    class: Uuid,
+    skipped: &mut Vec<Value>,
+) -> Result<(usize, usize), AppError> {
+    let (mut written, mut agreed) = (0usize, 0usize);
+    let votes = json!({ "person": p.key, "via": "ontology_agent" });
+    let seen = p.signatures.get("kind_words_seen_decided_at");
+    for w in strings(p.signatures.get("kind_words")) {
+        // 已有的绑定行先锁住再看：看过之后、写下之前，人改不了它。还没有这一行时锁不住，
+        // 人第一次定它可能被这次写盖掉。类的键用子查询读，不连表：等到别人提交了这一行，
+        // 拿新版本重算这条查询，连表连上的却还是等之前那一行，回执里人刚定的类就成了空
+        let now: Option<Decided> = sqlx::query_as(
+            "SELECT b.decided_by, b.decided_at, b.status, b.type_id AS target_id,
+                    (SELECT t.key FROM entity_types t WHERE t.id = b.type_id) AS target
+               FROM type_bindings b
+              WHERE b.kb_id = ? AND b.kind_word = ? FOR UPDATE",
+        )
+        .bind(kb_id)
+        .bind(type_bindings::normalize(&w))
+        .fetch_optional(&mut **tx)
+        .await?;
+        let read = read_at(seen.and_then(|s| s.get(w.as_str())));
+        if let Some(d) = now.filter(|d| d.by_person_after_read(read)) {
+            if d.agrees(class, None) {
+                // 不重写：判定还是那个人的
+                agreed += 1;
+            } else {
+                skipped.push(json!({ "kind_word": w,
+                                     "person": { "status": d.status, "class": d.target } }));
+            }
+            continue;
+        }
+        if type_bindings::decide_and_apply_human_tx(tx, kb_id, &w, Some(class), &votes).await? {
+            written += 1;
+        }
+    }
+    Ok((written, agreed))
+}
+
 /// 按键找到这些类，锁住防删（FOR KEY SHARE），返回的 id 和键一一对应：采纳提交之前它们删不掉，
 /// 正被删的等删完再答 `unknown_class`，不会写父类、定义域时才撞上外键答 500。按 id 的顺序锁。
 ///
 /// 不用 FOR SHARE：那会挡住这几行上的每一次 UPDATE。补向量的任务（`set_type_embeddings`）在
 /// 一个事务里按堆的顺序改一批类，和按 id 顺序的 FOR SHARE 互相等成死锁。采纳只读 id，防删就够了
 async fn lock_classes(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     keys: &[String],
 ) -> Result<Vec<Uuid>, AppError> {
     let found: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT key, id FROM entity_types WHERE kb_id = $1 AND key = ANY($2)
-          ORDER BY id FOR KEY SHARE",
+        "SELECT `key`, id FROM entity_types WHERE kb_id = ? AND JSON_CONTAINS(CAST(? AS JSON), JSON_QUOTE(`key`))
+          ORDER BY id LOCK IN SHARE MODE",
     )
-    .bind(kb_id)
-    .bind(keys)
+    .bind(kb_id).bind(utopia_store::json_array(&keys))
     .fetch_all(&mut **tx)
     .await?;
     keys.iter()
@@ -1045,7 +1085,7 @@ struct Locked {
 
 /// 采纳在事务里的全部；返回回执和审计要记的几格
 async fn adopt_on(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     section: &str,
     key: &str,
@@ -1055,9 +1095,9 @@ async fn adopt_on(
     // 先锁提案：同一条的另一次采纳、拒绝和代理的刷新都等这次提交，提交后它已不再开着。
     // 只认代理提的：旧 Suggest 留下的提案没有采纳的入口
     let locked: Option<Locked> = sqlx::query_as(
-        "SELECT id, section, key, payload, proposed_by, serves, signatures
+        "SELECT id, section, `key`, payload, proposed_by, serves, signatures
            FROM ontology_proposals
-          WHERE kb_id = $1 AND section = $2 AND key = $3 AND status = 'open' AND proposed_by = 'agent'
+          WHERE kb_id = ? AND section = ? AND `key` = ? AND status = 'open' AND proposed_by = 'agent'
             FOR UPDATE",
     )
     .bind(kb_id)
@@ -1190,7 +1230,7 @@ async fn adopt_on(
 /// 两份都照排，不看有没有同样的排着：排着的那份可能在这次提交之前就被领走，读的是还没有这个
 /// 元素的本体（0051）
 async fn embed_then_align(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     align: &str,
 ) -> Result<(), AppError> {
@@ -1214,7 +1254,7 @@ async fn embed_then_align(
 /// UPDATE 写下：从前是采纳提交之后的另一条语句。复用留着没写的形状（`skipped`）不写用例：人定得
 /// 和提案不一样；人后来定得一样的照写
 async fn finish_adoption(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     locked: &Locked,
     property_id: Uuid,
@@ -1254,8 +1294,8 @@ async fn finish_adoption(
     for (statement_id, direction) in examples {
         // A negative case observes disagreement; it must not veto adoption or gain an
         // automatic positive counterpart. Removed examples are skipped too, never replaced.
-        let live: Option<Uuid> = sqlx::query_scalar("SELECT f.id FROM facts f WHERE f.kb_id=$1 AND f.id=$2 AND f.layer='open' AND f.invalidated_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM ontology_regression_cases c WHERE c.kb_id=f.kb_id AND c.statement_id=f.id AND c.expected_property_id IS NULL) FOR SHARE OF f")
+        let live: Option<Uuid> = sqlx::query_scalar("SELECT f.id FROM facts f WHERE f.kb_id=? AND f.id=? AND f.layer='open' AND f.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM ontology_regression_cases c WHERE c.kb_id=f.kb_id AND c.statement_id=f.id AND c.expected_property_id IS NULL) LOCK IN SHARE MODE")
             .bind(kb_id).bind(statement_id).fetch_optional(&mut **tx).await?;
         if live.is_none() {
             continue;
@@ -1274,11 +1314,9 @@ async fn finish_adoption(
         .await?;
     }
     sqlx::query(
-        "UPDATE ontology_proposals SET status='adopted',decided_by=$2,decided_at=now(),edited=edited OR $3 WHERE id=$1",
+        "UPDATE ontology_proposals SET status='adopted',decided_by=?,decided_at=now(6),edited=edited OR ? WHERE id=?",
     )
-    .bind(locked.id)
-    .bind(actor)
-    .bind(edited)
+    .bind(actor).bind(edited).bind(locked.id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1291,7 +1329,7 @@ async fn finish_adoption(
 /// 代理读过之后人另定了的形状或类别词不写：和提案一样的算已写（形状照样有回归用例），不一样的
 /// 原样留着、记进 `skipped`。一条也写不了的不算采纳
 async fn adopt_map_to(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, MySql>,
     kb_id: Uuid,
     p: &StoredProposal,
     skipped: &mut Vec<Value>,
@@ -1305,42 +1343,12 @@ async fn adopt_map_to(
     let (mut written, mut agreed) = (0usize, 0usize);
     if kind == "class" {
         let class = lock_classes(tx, kb_id, std::slice::from_ref(&p.key)).await?[0];
-        // 实体正被抽取或对齐改着时只等 2 秒，同审核页的类别词判定
-        sqlx::query("SET LOCAL lock_timeout = '2s'")
-            .execute(&mut **tx)
-            .await?;
-        let votes = json!({ "person": p.key, "via": "ontology_agent" });
-        let seen = p.signatures.get("kind_words_seen_decided_at");
-        for w in strings(p.signatures.get("kind_words")) {
-            // 已有的绑定行先锁住再看：看过之后、写下之前，人改不了它。还没有这一行时锁不住，
-            // 人第一次定它可能被这次写盖掉。类的键用子查询读，不连表：等到别人提交了这一行，
-            // Postgres 拿新版本重算这条查询，连表连上的却还是等之前那一行（EvalPlanQual），
-            // 回执里人刚定的类就成了空
-            let now: Option<Decided> = sqlx::query_as(
-                "SELECT b.decided_by, b.decided_at, b.status, b.type_id AS target_id,
-                        (SELECT t.key FROM entity_types t WHERE t.id = b.type_id) AS target
-                   FROM type_bindings b
-                  WHERE b.kb_id = $1 AND b.kind_word = $2 FOR UPDATE OF b",
-            )
-            .bind(kb_id)
-            .bind(type_bindings::normalize(&w))
-            .fetch_optional(&mut **tx)
-            .await?;
-            let read = read_at(seen.and_then(|s| s.get(w.as_str())));
-            if let Some(d) = now.filter(|d| d.by_person_after_read(read)) {
-                if d.agrees(class, None) {
-                    // 不重写：判定还是那个人的
-                    agreed += 1;
-                } else {
-                    skipped.push(json!({ "kind_word": w,
-                                         "person": { "status": d.status, "class": d.target } }));
-                }
-                continue;
-            }
-            if type_bindings::decide_and_apply_human_tx(tx, kb_id, &w, Some(class), &votes).await? {
-                written += 1;
-            }
-        }
+        // 实体正被抽取或对齐改着时只等 2 秒，同审核页的类别词判定。
+        // OB 的等待上限是会话级的，这段跑完恢复成原来的
+        let old_timeout = utopia_store::locks::set_lock_timeout(&mut **tx, 2_000_000).await?;
+        let result = adopt_map_to_class(tx, kb_id, p, class, skipped).await;
+        utopia_store::locks::restore_lock_timeout(&mut **tx, old_timeout).await;
+        let (written, agreed) = result?;
         if written + agreed == 0 {
             return Err(nothing_left());
         }
@@ -1360,7 +1368,7 @@ async fn adopt_map_to(
     }
     // 目标在事务里重读并锁住防删（FOR KEY SHARE，理由同 `lock_classes`）：采纳提交之前它删不掉
     let property: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM relation_types WHERE kb_id = $1 AND key = $2 FOR KEY SHARE",
+        "SELECT id FROM relation_types WHERE kb_id = ? AND `key` = ? LOCK IN SHARE MODE",
     )
     .bind(kb_id)
     .bind(&p.key)
@@ -1390,9 +1398,9 @@ async fn adopt_map_to(
                     (SELECT r.key FROM relation_types r WHERE r.id = b.relation_type_id) AS target,
                     b.direction
                FROM phrase_bindings b
-              WHERE b.kb_id = $1 AND b.phrase = $2 AND b.subject_type_id IS NOT DISTINCT FROM $3
-                AND b.object_type_id IS NOT DISTINCT FROM $4 AND b.object_is_value = $5
-                FOR UPDATE OF b",
+              WHERE b.kb_id = ? AND b.phrase = ? AND (b.subject_type_id <=> ?)
+                AND (b.object_type_id <=> ?) AND b.object_is_value = ?
+                FOR UPDATE",
         )
         .bind(kb_id)
         .bind(phrase_bindings::normalize(&sig.phrase))
@@ -1566,10 +1574,10 @@ async fn propose_questions_with(
            LEFT JOIN entity_types t ON t.id = e.type_id
            JOIN facts f ON f.kb_id = e.kb_id AND (f.subject_id = e.id OR f.object_id = e.id)
                         AND f.invalidated_at IS NULL
-          WHERE e.kb_id = $1
+          WHERE e.kb_id = ?
           GROUP BY e.id, e.canonical_name, t.key
           ORDER BY count(f.id) DESC, e.canonical_name
-          LIMIT $2",
+          LIMIT ?",
     )
     .bind(kb_id)
     .bind(TOP_ENTITIES as i64)

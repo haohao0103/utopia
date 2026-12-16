@@ -391,7 +391,7 @@ async fn begin(
     } else {
         None
     };
-    sqlx::query("DELETE FROM oidc_flows WHERE expires_at < now()")
+    sqlx::query("DELETE FROM oidc_flows WHERE expires_at < now(6)")
         .execute(&s.pool)
         .await?;
     let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_flows")
@@ -406,15 +406,12 @@ async fn begin(
     let nonce = auth::generate_jwt_secret();
     let verifier = auth::generate_jwt_secret();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    // OB 没有 make_interval：INTERVAL ? SECOND
     sqlx::query(
         "INSERT INTO oidc_flows (state, nonce, verifier, link_user_id, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+         VALUES (?, ?, ?, ?, now(6) + INTERVAL ? SECOND)",
     )
-    .bind(&state)
-    .bind(&nonce)
-    .bind(&verifier)
-    .bind(link_user)
-    .bind(FLOW_TTL_SECS as f64)
+    .bind(&state).bind(&nonce).bind(&verifier).bind(link_user).bind(FLOW_TTL_SECS as i64)
     .execute(&s.pool)
     .await?;
     url.query_pairs_mut().extend_pairs([
@@ -606,13 +603,13 @@ pub async fn exchange(
     // 一次性：令牌的哈希落一行，活过令牌还能被接受的每一刻；插不进去就是换过了。
     // 只按 `iat` 算：十分钟的新鲜度没有宽限，而 `exp` 的校验有 60 秒宽限——按 `exp` 记的话，
     // 过期后的那一分钟里行已经扫掉、令牌却还验得过，能再换一次。多留的一分钟给应用和库的钟差
-    sqlx::query("DELETE FROM oidc_exchanges WHERE expires_at < now()")
+    sqlx::query("DELETE FROM oidc_exchanges WHERE expires_at < now(6)")
         .execute(&s.pool)
         .await?;
     let until = claims.iat + EXCHANGE_MAX_AGE_SECS + 60;
     let spent = sqlx::query(
-        "INSERT INTO oidc_exchanges (token_hash, expires_at) VALUES ($1, to_timestamp($2))
-         ON CONFLICT DO NOTHING",
+        "INSERT IGNORE INTO oidc_exchanges (token_hash, expires_at) VALUES (?, FROM_UNIXTIME(?))
+         ",
     )
     .bind(
         Sha256::digest(body.id_token.as_bytes())
@@ -731,15 +728,23 @@ async fn finish(
     if !bool::from(cookie.value().as_bytes().ct_eq(state.as_bytes())) {
         return Err(refuse("session", "state does not match this browser"));
     }
+    // OB 没有 DELETE ... RETURNING：事务里先 SELECT FOR UPDATE 占住行再 DELETE，
+    // 并发的第二次回调要么等锁后读到空、要么删 0 行（同 google_drive_routes）
+    let mut tx = s.pool.begin().await?;
     let flow: Option<(String, String, Option<Uuid>)> = sqlx::query_as(
-        "DELETE FROM oidc_flows WHERE state = $1 AND expires_at > now()
-         RETURNING nonce, verifier, link_user_id",
+        "SELECT nonce, verifier, link_user_id FROM oidc_flows
+          WHERE state = ? AND expires_at > now(6) FOR UPDATE",
     )
     .bind(&state)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let (nonce, verifier, link_user) =
         flow.ok_or_else(|| refuse("expired", "unknown or expired state"))?;
+    sqlx::query("DELETE FROM oidc_flows WHERE state = ?")
+        .bind(&state)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     *linking = link_user.is_some();
 
     let meta = metadata(&c).await?;
@@ -816,7 +821,7 @@ async fn finish(
 async fn account_of(s: &AppState, c: &Config, claims: &Claims) -> Result<Option<Uuid>, Refusal> {
     let linked: Option<Uuid> = sqlx::query_scalar(
         "SELECT i.user_id FROM oidc_identities i JOIN users u ON u.id = i.user_id
-          WHERE i.issuer = $1 AND i.subject = $2 AND u.deactivated_at IS NULL",
+          WHERE i.issuer = ? AND i.subject = ? AND u.deactivated_at IS NULL",
     )
     .bind(&c.issuer)
     .bind(&claims.sub)
@@ -860,7 +865,7 @@ async fn account_of(s: &AppState, c: &Config, claims: &Claims) -> Result<Option<
 
 async fn link(s: &AppState, c: &Config, user_id: Uuid, subject: &str) -> Result<(), Refusal> {
     let holder: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+        "SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?",
     )
     .bind(&c.issuer)
     .bind(subject)
@@ -872,7 +877,7 @@ async fn link(s: &AppState, c: &Config, user_id: Uuid, subject: &str) -> Result<
         None => {}
     }
     let inserted =
-        sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO oidc_identities (issuer, subject, user_id) VALUES (?, ?, ?)")
             .bind(&c.issuer)
             .bind(subject)
             .bind(user_id)
@@ -880,9 +885,12 @@ async fn link(s: &AppState, c: &Config, user_id: Uuid, subject: &str) -> Result<
             .await;
     match inserted {
         Ok(_) => {}
-        // 两个约束各对应一种撞车：subject 被别人抢先绑了，或者这个账号已经有一个
+        // 两个约束各对应一种撞车：(issuer, user_id) 唯一键说明这个账号已经绑过一个
+        // subject（already_linked）；主键 (issuer, subject) 说明 subject 已被别人占了
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            let code = if db.constraint().is_some_and(|n| n.contains("user")) {
+            let code = if utopia_store::db::unique_key_name(db.as_ref())
+                .is_some_and(|n| n.contains("user_id"))
+            {
                 "already_linked"
             } else {
                 "taken"
@@ -910,7 +918,7 @@ pub async fn me(State(s): State<AppState>, AuthUser(u): AuthUser) -> ApiResult<J
         return Ok(Json(json!({"enabled": false, "linked": false})));
     };
     let subject: Option<String> = sqlx::query_scalar(
-        "SELECT subject FROM oidc_identities WHERE issuer = $1 AND user_id = $2",
+        "SELECT subject FROM oidc_identities WHERE issuer = ? AND user_id = ?",
     )
     .bind(&c.issuer)
     .bind(u.id)
@@ -924,7 +932,7 @@ pub async fn me(State(s): State<AppState>, AuthUser(u): AuthUser) -> ApiResult<J
 /// 解绑我自己的身份
 pub async fn unlink_me(State(s): State<AppState>, AuthUser(u): AuthUser) -> ApiResult<Json<Value>> {
     let c = config()?;
-    let done = sqlx::query("DELETE FROM oidc_identities WHERE issuer = $1 AND user_id = $2")
+    let done = sqlx::query("DELETE FROM oidc_identities WHERE issuer = ? AND user_id = ?")
         .bind(&c.issuer)
         .bind(u.id)
         .execute(&s.pool)
@@ -954,9 +962,9 @@ pub async fn identities(
     };
     let c = config()?;
     let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('user_id', i.user_id, 'subject', i.subject, 'email', u.email)
+        "SELECT JSON_OBJECT('user_id', BIN_TO_UUID(i.user_id), 'subject', i.subject, 'email', u.email)
            FROM oidc_identities i JOIN users u ON u.id = i.user_id
-          WHERE i.issuer = $1 AND u.org_id = $2 ORDER BY u.email",
+          WHERE i.issuer = ? AND u.org_id = ? ORDER BY u.email",
     )
     .bind(&c.issuer)
     .bind(u.org_id)
@@ -979,8 +987,8 @@ pub async fn unbind(
     };
     let c = config()?;
     let done = sqlx::query(
-        "DELETE FROM oidc_identities WHERE issuer = $1 AND user_id = $2
-          AND user_id IN (SELECT id FROM users WHERE org_id = $3)",
+        "DELETE FROM oidc_identities WHERE issuer = ? AND user_id = ?
+          AND user_id IN (SELECT id FROM users WHERE org_id = ?)",
     )
     .bind(&c.issuer)
     .bind(id)

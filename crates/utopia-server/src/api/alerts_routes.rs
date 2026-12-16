@@ -80,7 +80,7 @@ pub async fn list(
                 unread: g.unread,
                 latest_at: g.latest_at,
                 earliest_at: g.earliest_at,
-                lines: g.lines,
+                lines: utopia_store::alerts::split_lines(g.lines_raw.as_deref()),
             })
             .collect(),
         total: page.total,

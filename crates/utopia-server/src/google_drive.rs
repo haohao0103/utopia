@@ -797,11 +797,11 @@ async fn read_capped(mut resp: reqwest::Response, limit: u64) -> anyhow::Result<
 
 /// 上一轮摄入时每个文件的标记
 pub async fn markers(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     source_id: Uuid,
 ) -> anyhow::Result<HashMap<String, String>> {
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT file_id, marker FROM google_drive_files WHERE source_id = $1")
+        sqlx::query_as("SELECT file_id, marker FROM google_drive_files WHERE source_id = ?")
             .bind(source_id)
             .fetch_all(pool)
             .await?;
@@ -809,14 +809,14 @@ pub async fn markers(
 }
 
 pub async fn remember(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     source_id: Uuid,
     file_id: &str,
     marker: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO google_drive_files (source_id, file_id, marker) VALUES ($1, $2, $3)
-         ON CONFLICT (source_id, file_id) DO UPDATE SET marker = EXCLUDED.marker",
+        "INSERT INTO google_drive_files (source_id, file_id, marker) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE marker = VALUES(marker)",
     )
     .bind(source_id)
     .bind(file_id)
@@ -829,13 +829,12 @@ pub async fn remember(
 /// 这一轮没出现的文件忘掉标记：它再出现时得重新读一遍，不能凭旧标记跳过。
 /// 只在遍历完整的轮次调用，与对账同一个条件
 pub async fn forget_others(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     source_id: Uuid,
     seen: &[String],
 ) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM google_drive_files WHERE source_id = $1 AND NOT (file_id = ANY($2))")
-        .bind(source_id)
-        .bind(seen)
+    sqlx::query("DELETE FROM google_drive_files WHERE source_id = ? AND NOT (file_id MEMBER OF (CAST(? AS JSON)))")
+        .bind(source_id).bind(utopia_store::json_array(&seen))
         .execute(pool)
         .await?;
     Ok(())

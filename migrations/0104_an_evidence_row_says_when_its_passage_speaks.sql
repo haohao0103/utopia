@@ -8,20 +8,21 @@
 -- 现在每条证据自己记着：时间解析给陈述作证时顺手写下这一节的日期和那条日期的名字。
 -- 证据所在的文档变了，事实的见证就是还在的证据里最早的那个，一条带日期的都不剩就是空。
 -- 只有开放陈述的证据有这两列的值；类型化的行跟着它的来源陈述走，抄过去的证据不带。
-ALTER TABLE fact_evidence ADD COLUMN attested_at TIMESTAMPTZ;
-ALTER TABLE fact_evidence ADD COLUMN attested_by TEXT;
+ALTER TABLE fact_evidence ADD COLUMN attested_at DATETIME(6);
+
+ALTER TABLE fact_evidence ADD COLUMN attested_by VARCHAR(255);
 
 -- 已有的证据：事实的见证带着日期的名字时，名字出自哪篇文档的时间语境，那篇里的证据就是
 -- 给出这个见证的那一条。别的证据各是哪天这里算不出来（要读标题），留空——留空的按文档
 -- 自己的日期读，和这一列之前一样；那篇文档下次解析时间时补上。
-UPDATE fact_evidence fe
-   SET attested_at = f.attested_from, attested_by = f.attested_by
-  FROM facts f, documents d
- WHERE f.id = fe.fact_id AND d.id = fe.document_id
-   AND f.layer = 'open' AND f.attested_from IS NOT NULL AND f.attested_by IS NOT NULL
-   AND jsonb_typeof(d.time_context -> 'entries') = 'array'
-   AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(d.time_context -> 'entries') e
-         WHERE e ->> 'kind' = 'now'
-           AND f.attested_by = CASE WHEN COALESCE(e ->> 'name', '') = '' THEN e ->> 'words'
-                                    ELSE (e ->> 'name') || ' ' || (e ->> 'words') END);
+-- [OB-TODO] UPDATE fact_evidence fe
+-- [OB-TODO]    SET attested_at = f.attested_from, attested_by = f.attested_by
+-- [OB-TODO]   FROM facts f, documents d
+-- [OB-TODO]  WHERE f.id = fe.fact_id AND d.id = fe.document_id
+-- [OB-TODO]    AND f.layer = 'open' AND f.attested_from IS NOT NULL AND f.attested_by IS NOT NULL
+-- [OB-TODO]    AND jsonb_typeof(d.time_context -> 'entries') = 'array'
+-- [OB-TODO]    AND EXISTS (
+-- [OB-TODO]         SELECT 1 FROM jsonb_array_elements(d.time_context -> 'entries') e
+-- [OB-TODO]          WHERE e ->> 'kind' = 'now'
+-- [OB-TODO]            AND f.attested_by = CASE WHEN COALESCE(e ->> 'name', '') = '' THEN e ->> 'words'
+-- [OB-TODO]                                     ELSE (e ->> 'name') || ' ' || (e ->> 'words') END)

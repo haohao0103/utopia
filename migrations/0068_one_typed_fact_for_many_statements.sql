@@ -9,14 +9,17 @@
 -- 来源记录。
 
 CREATE TABLE typed_fact_sources (
-    fact_id       UUID NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
-    statement_id  UUID NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
-    PRIMARY KEY (fact_id, statement_id)
-);
+    fact_id BINARY(16) NOT NULL,
+    statement_id BINARY(16) NOT NULL,
+    CONSTRAINT typed_fact_sources_pkey PRIMARY KEY (fact_id, statement_id),
+    CONSTRAINT typed_fact_sources_fact_id_fkey FOREIGN KEY (fact_id) REFERENCES facts (id) ON DELETE CASCADE,
+    CONSTRAINT typed_fact_sources_statement_id_fkey FOREIGN KEY (statement_id) REFERENCES facts (id) ON DELETE CASCADE
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE INDEX typed_fact_sources_statement_idx ON typed_fact_sources (statement_id);
 
 -- 0067 已经算出来的行：它的那一条陈述就是它的来源
-INSERT INTO typed_fact_sources (fact_id, statement_id)
-SELECT id, from_statement_id FROM facts
- WHERE from_statement_id IS NOT NULL
-ON CONFLICT DO NOTHING;
+-- [OB-TODO] INSERT INTO typed_fact_sources (fact_id, statement_id)
+-- [OB-TODO] SELECT id, from_statement_id FROM facts
+-- [OB-TODO]  WHERE from_statement_id IS NOT NULL
+-- [OB-TODO] ON CONFLICT DO NOTHING

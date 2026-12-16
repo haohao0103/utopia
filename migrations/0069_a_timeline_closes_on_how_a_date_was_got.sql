@@ -15,8 +15,9 @@
 --                           日期是直接给的，不是从别处猜的，引擎照旧让它关上前任
 --
 -- 纯增量，不回填。
-ALTER TABLE facts ADD COLUMN valid_from_grade TEXT
-    CHECK (valid_from_grade IN ('A', 'B', 'C'));
+ALTER TABLE facts ADD COLUMN valid_from_grade VARCHAR(255);
 
-COMMENT ON COLUMN facts.valid_from_grade IS
-    '起点是怎么来的：A 写明、B 按锚点算出、C 锚不到；NULL 是没经过时间解析，按 A 算';
+ALTER TABLE facts ADD CONSTRAINT facts_valid_from_grade_check CHECK (valid_from_grade IN ('A', 'B', 'C'));
+
+-- [OB-TODO] COMMENT ON COLUMN facts.valid_from_grade IS
+-- [OB-TODO]     '起点是怎么来的：A 写明、B 按锚点算出、C 锚不到；NULL 是没经过时间解析，按 A 算'

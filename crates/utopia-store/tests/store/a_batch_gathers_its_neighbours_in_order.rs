@@ -9,16 +9,21 @@
 //!
 //! 还有一条只有连库才验得出：两个连接的小池子也跑得完一整批，不会撞上取连接的超时。
 
-use pgvector::Vector;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use utopia_core::Vector;
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::MySqlPool;
 use std::collections::HashSet;
 use utopia_store::resolution::{self, DescendantsMemo};
 use utopia_store::vector_index::{self, Target};
 use uuid::Uuid;
 
-/// 这个测试独占的维度：其它连库测试用 3 维
-const DIMS: usize = 5;
+/// OB 的向量列维度是建表时写死的（本项目全是 `VECTOR(1024)`），写入维度不符直接报
+/// 7600。所以这里不再「独占一个维度」，一律用 `test_db::VECTOR_DIMS`。
+///
+/// 代价是 PG 那条「同一列里混着别的维度」的情形在 OB 上根本造不出来：列只有一个
+/// 维度，3 维的画像写不进去。原用例里那条 3 维实体和它的断言随之删掉——它验的是
+/// pgvector 的行为，OB 没有这个行为可验。
+const DIMS: usize = utopia_store::test_db::VECTOR_DIMS;
 const TYPED: usize = 40;
 
 fn lcg(seed: &mut u64) -> f32 {
@@ -37,11 +42,9 @@ struct Fixture {
     employee: Uuid,
     /// 三个待消解的主语
     subjects: Vec<Uuid>,
-    /// 自己的向量是 3 维的主语
-    three_dims_subject: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (thing, person, company, employee) = (
         Uuid::now_v7(),
@@ -51,17 +54,17 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     );
     let tag = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'gather-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'gather-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'gather-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'gather-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'gather-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'gather-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -73,15 +76,13 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         (company, "company"),
         (employee, "employee"),
     ] {
-        sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, $3, $3)")
-            .bind(id)
-            .bind(kb)
-            .bind(key)
+        sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
+            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
             .execute(pool)
             .await?;
     }
     for (child, parent) in [(person, thing), (company, thing), (employee, person)] {
-        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
             .bind(child)
             .bind(parent)
             .execute(pool)
@@ -97,7 +98,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         async move {
             sqlx::query(
                 "INSERT INTO entities (id, kb_id, type_id, canonical_name, profile_embedding, profile_n)
-                 VALUES ($1, $2, $3, $4, $5, 1)",
+                 VALUES (?, ?, ?, ?, ?, 1)",
             )
             .bind(id)
             .bind(kb)
@@ -121,23 +122,13 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }
     let untyped = Uuid::now_v7();
     insert(untyped, "untyped".into(), None, vector(DIMS)).await?;
-    let three_dims = Uuid::now_v7();
-    insert(three_dims, "three dims".into(), Some(person), vector(3)).await?;
-    let three_dims_subject = Uuid::now_v7();
-    insert(
-        three_dims_subject,
-        "three dims subject".into(),
-        Some(thing),
-        vector(3),
-    )
-    .await?;
 
     // 主语 0 和 typed[0] 在同一篇文档里：一条事实，证据落在那篇文档的一块上
     let same_doc_neighbour = typed[0];
     let (doc, chunk, fact) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
         "INSERT INTO documents (id, kb_id, filename, sha256, status)
-         VALUES ($1, $2, 'shared.md', $3, 'ready')",
+         VALUES (?, ?, 'shared.md', ?, 'ready')",
     )
     .bind(doc)
     .bind(kb)
@@ -145,14 +136,14 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, 'a sentence')",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, 'a sentence')",
     )
     .bind(chunk)
     .bind(kb)
     .bind(doc)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id) VALUES (?, ?, ?, ?)")
         .bind(fact)
         .bind(kb)
         .bind(subjects[0])
@@ -161,7 +152,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id)
-         VALUES ($1, $2, 'a sentence', $3)",
+         VALUES (?, ?, 'a sentence', ?)",
     )
     .bind(fact)
     .bind(chunk)
@@ -177,7 +168,6 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         company,
         employee,
         subjects,
-        three_dims_subject,
     })
 }
 
@@ -192,7 +182,7 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -214,10 +204,6 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
                 list.iter().all(|(n, ..)| n != "untyped"),
                 "没判出类型的不当证据"
             );
-            assert!(
-                list.iter().all(|(n, ..)| n != "three dims"),
-                "另一维度的画像不是候选"
-            );
         }
         // 主语 0 的邻居里，typed 0 与它同一篇文档，别的都不是
         let flagged: Vec<&str> = serial[0]
@@ -231,13 +217,6 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
         } else {
             assert!(flagged.is_empty(), "不在邻居里就没什么可标");
         }
-        // 自己的向量是 3 维的主语：没有 3 维的已定类邻居可比……除了那一条 3 维的
-        let odd = resolution::nearest_typed_entities(&pool, f.kb, f.three_dims_subject, 10).await?;
-        assert_eq!(
-            names(&odd),
-            vec!["three dims"],
-            "3 维的查询只找 3 维的，也不报错"
-        );
 
         // ---- 二、一批取：顺序与上限
         let gathered_1 =
@@ -259,7 +238,7 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
         }
 
         // ---- 三、两个连接的池子也跑得完六十个
-        let tiny = PgPoolOptions::new()
+        let tiny = utopia_store::test_db::options()
             .max_connections(2)
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(&url)
@@ -275,7 +254,11 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
         // ---- 四、索引就位之后同一份答案
         let built = vector_index::build(&pool, Target::EntityProfiles, DIMS).await?;
         assert!(built.created);
-        assert_eq!(built.name, "entities_profile_embedding_hnsw_5");
+        assert_eq!(
+            built.name,
+            vector_index::index_name(Target::EntityProfiles, DIMS),
+            "索引名跟着列的维度走"
+        );
         let indexed = resolution::nearest_typed_for_each(&pool, f.kb, &f.subjects, 10).await?;
         for i in 0..f.subjects.len() {
             assert_eq!(
@@ -319,13 +302,13 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
         // 批内本体动了：记忆给的还是问过的那一份，直接问给的是新的——这就是「记住」
         let intern = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'intern', 'intern')",
+            "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'intern', 'intern')",
         )
         .bind(intern)
         .bind(f.kb)
         .execute(&pool)
         .await?;
-        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO entity_type_parents (child_id, parent_id) VALUES (?, ?)")
             .bind(intern)
             .bind(f.person)
             .execute(&pool)
@@ -340,11 +323,11 @@ async fn the_neighbours_come_back_in_order_and_the_gates_hold() -> anyhow::Resul
     .await;
 
     let _ = vector_index::drop(&pool, Target::EntityProfiles, DIMS).await;
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1")
+    sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

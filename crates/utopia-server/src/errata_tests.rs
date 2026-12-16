@@ -30,7 +30,7 @@ async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResp
 }
 
 struct Fx {
-    pool: sqlx::PgPool,
+    pool: sqlx::MySqlPool,
     state: AppState,
     org: Uuid,
     kb: Uuid,
@@ -49,8 +49,8 @@ impl Fx {
         let Some(url) = utopia_store::test_db::url() else {
             return Ok(None);
         };
-        let pool = sqlx::PgPool::connect(&url).await?;
-        utopia_store::db::migrate(&pool).await?;
+        let pool = utopia_store::test_db::pool(&url).await?;
+        utopia_store::db::migrate_mysql(&pool).await?;
         let ids: Vec<Uuid> = (0..18).map(|_| Uuid::now_v7()).collect();
         let (org, ws, kb, doc, chunk, organization, place, person, based_in, ceo) = (
             ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9],
@@ -59,36 +59,36 @@ impl Fx {
             ids[10], ids[11], ids[12], ids[13], ids[14], ids[15], ids[16], ids[17],
         );
         sqlx::raw_sql(&format!(
-            "INSERT INTO organizations(id,name) VALUES ('{org}','errata-server');
-             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','errata-server');
-             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','errata-server');
-             INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','acme.txt','x');
+            "INSERT INTO organizations(id,name) VALUES (UUID_TO_BIN('{org}'),'errata-server');
+             INSERT INTO workspaces(id,org_id,name) VALUES (UUID_TO_BIN('{ws}'),UUID_TO_BIN('{org}'),'errata-server');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES (UUID_TO_BIN('{kb}'),UUID_TO_BIN('{ws}'),'errata-server');
+             INSERT INTO documents(id,kb_id,filename,sha256) VALUES (UUID_TO_BIN('{doc}'),UUID_TO_BIN('{kb}'),'acme.txt','x');
              INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-                 ('{chunk}','{kb}','{doc}',0,'Acme is based in London. Jane Roe runs Acme.');
-             INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
-                 ('{organization}','{kb}','organization','Organization','#000','circle'),
-                 ('{place}','{kb}','place','Place','#000','circle'),
-                 ('{person}','{kb}','person','Person','#000','circle');
-             INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,functional,description) VALUES
-                 ('{based_in}','{kb}','based_in','based in','relation','state',false,'where an organization is based'),
-                 ('{ceo}','{kb}','ceo','chief executive','relation','state',true,'who runs it');
+                 (UUID_TO_BIN('{chunk}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{doc}'),0,'Acme is based in London. Jane Roe runs Acme.');
+             INSERT INTO entity_types(id,kb_id,`key`,label,color,shape) VALUES
+                 (UUID_TO_BIN('{organization}'),UUID_TO_BIN('{kb}'),'organization','Organization','#000','circle'),
+                 (UUID_TO_BIN('{place}'),UUID_TO_BIN('{kb}'),'place','Place','#000','circle'),
+                 (UUID_TO_BIN('{person}'),UUID_TO_BIN('{kb}'),'person','Person','#000','circle');
+             INSERT INTO relation_types(id,kb_id,`key`,label,kind,temporal,functional,description) VALUES
+                 (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{kb}'),'based_in','based in','relation','state',false,'where an organization is based'),
+                 (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{kb}'),'ceo','chief executive','relation','state',true,'who runs it');
              INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES
-                 ('{based_in}','{organization}'), ('{ceo}','{organization}');
+                 (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{organization}')), (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{organization}'));
              INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES
-                 ('{based_in}','{place}'), ('{ceo}','{person}');
+                 (UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{place}')), (UUID_TO_BIN('{ceo}'),UUID_TO_BIN('{person}'));
              INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES
-                 ('{acme}','{kb}','Acme','{organization}'), ('{london}','{kb}','London','{place}'),
-                 ('{paris}','{kb}','Paris','{place}'), ('{jane}','{kb}','Jane Roe','{person}');
+                 (UUID_TO_BIN('{acme}'),UUID_TO_BIN('{kb}'),'Acme',UUID_TO_BIN('{organization}')), (UUID_TO_BIN('{london}'),UUID_TO_BIN('{kb}'),'London',UUID_TO_BIN('{place}')),
+                 (UUID_TO_BIN('{paris}'),UUID_TO_BIN('{kb}'),'Paris',UUID_TO_BIN('{place}')), (UUID_TO_BIN('{jane}'),UUID_TO_BIN('{kb}'),'Jane Roe',UUID_TO_BIN('{person}'));
              INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES
-                 ('{s1}','{kb}','{acme}','{london}','open','based in'),
-                 ('{s2}','{kb}','{acme}','{paris}','open','based in');
+                 (UUID_TO_BIN('{s1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{london}'),'open','based in'),
+                 (UUID_TO_BIN('{s2}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{paris}'),'open','based in');
              INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer,from_statement_id) VALUES
-                 ('{t1}','{kb}','{acme}','{based_in}','{london}','typed','{s1}'),
-                 ('{t2}','{kb}','{acme}','{based_in}','{paris}','typed','{s2}');
-             INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES ('{t1}','{s1}'), ('{t2}','{s2}');
+                 (UUID_TO_BIN('{t1}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{london}'),'typed',UUID_TO_BIN('{s1}')),
+                 (UUID_TO_BIN('{t2}'),UUID_TO_BIN('{kb}'),UUID_TO_BIN('{acme}'),UUID_TO_BIN('{based_in}'),UUID_TO_BIN('{paris}'),'typed',UUID_TO_BIN('{s2}'));
+             INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES (UUID_TO_BIN('{t1}'),UUID_TO_BIN('{s1}')), (UUID_TO_BIN('{t2}'),UUID_TO_BIN('{s2}'));
              INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version) VALUES
-                 ('{s1}','{chunk}','based in London','{doc}',1), ('{t1}','{chunk}','based in London','{doc}',1),
-                 ('{s2}','{chunk}','based in','{doc}',1), ('{t2}','{chunk}','based in','{doc}',1);"
+                 (UUID_TO_BIN('{s1}'),UUID_TO_BIN('{chunk}'),'based in London',UUID_TO_BIN('{doc}'),1), (UUID_TO_BIN('{t1}'),UUID_TO_BIN('{chunk}'),'based in London',UUID_TO_BIN('{doc}'),1),
+                 (UUID_TO_BIN('{s2}'),UUID_TO_BIN('{chunk}'),'based in',UUID_TO_BIN('{doc}'),1), (UUID_TO_BIN('{t2}'),UUID_TO_BIN('{chunk}'),'based in',UUID_TO_BIN('{doc}'),1);"
         ))
         .execute(&pool)
         .await?;
@@ -137,11 +137,11 @@ impl Fx {
         }))
     }
     async fn cleanup(&self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")
+        sqlx::query("DELETE FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?")
             .bind(self.kb.to_string())
             .execute(&self.pool)
             .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
+        sqlx::query("DELETE FROM organizations WHERE id=?")
             .bind(self.org)
             .execute(&self.pool)
             .await?;
@@ -155,7 +155,7 @@ impl Fx {
     }
     async fn live(&self, fact: Uuid) -> anyhow::Result<bool> {
         Ok(
-            sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=$1")
+            sqlx::query_scalar("SELECT invalidated_at IS NULL FROM facts WHERE id=?")
                 .bind(fact)
                 .fetch_one(&self.pool)
                 .await?,
@@ -190,7 +190,7 @@ async fn the_agent_reviews_flagged_facts_first_and_each_verdict_is_a_recorded_ac
         assert!(!f.live(f.absent).await?, "the retraction landed");
         assert!(f.live(f.fine).await?);
         let actions: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT action, status, detail FROM errata_actions WHERE kb_id=$1 ORDER BY created_at, id",
+            "SELECT action, status, detail FROM errata_actions WHERE kb_id=? ORDER BY created_at, id",
         )
         .bind(f.kb)
         .fetch_all(&f.pool)
@@ -206,7 +206,7 @@ async fn the_agent_reviews_flagged_facts_first_and_each_verdict_is_a_recorded_ac
         );
         let ceo: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM facts f JOIN relation_types r ON r.id = f.predicate_id
-              WHERE f.kb_id=$1 AND r.key='ceo' AND f.invalidated_at IS NULL",
+              WHERE f.kb_id=? AND r.key='ceo' AND f.invalidated_at IS NULL",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -215,7 +215,7 @@ async fn the_agent_reviews_flagged_facts_first_and_each_verdict_is_a_recorded_ac
         // 账：一次请求，端点报的用量
         let run_row: (i32, i32, i32, Option<i64>, Option<i64>, bool) = sqlx::query_as(
             "SELECT flagged, sampled, requests, prompt_tokens, completion_tokens, finished_at IS NOT NULL
-               FROM errata_runs WHERE kb_id=$1",
+               FROM errata_runs WHERE kb_id=?",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -225,7 +225,7 @@ async fn the_agent_reviews_flagged_facts_first_and_each_verdict_is_a_recorded_ac
         review(&f.state, f.kb).await?;
         assert_eq!(f.model.requests.lock().unwrap().len(), 2);
         let queued: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind=$1 AND payload->>'kb_id'=$2",
+            "SELECT count(*) FROM jobs WHERE kind=? AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?",
         )
         .bind(utopia_store::errata::JOB_KIND)
         .bind(f.kb.to_string())
@@ -251,7 +251,7 @@ async fn an_unreadable_reply_leaves_the_facts_unreviewed_and_the_job_retries() -
             .await
             .expect_err("the job reports the failure");
         assert!(err.to_string().contains("failed errata review"), "{err}");
-        let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM errata_actions WHERE kb_id=$1")
+        let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM errata_actions WHERE kb_id=?")
             .bind(f.kb)
             .fetch_one(&f.pool)
             .await?;
@@ -259,7 +259,7 @@ async fn an_unreadable_reply_leaves_the_facts_unreviewed_and_the_job_retries() -
         assert!(f.live(f.absent).await? && f.live(f.fine).await?);
         // 账还是记的：问了一次，没看成
         let run_row: (i32, bool) = sqlx::query_as(
-            "SELECT requests, finished_at IS NOT NULL FROM errata_runs WHERE kb_id=$1",
+            "SELECT requests, finished_at IS NOT NULL FROM errata_runs WHERE kb_id=?",
         )
         .bind(f.kb)
         .fetch_one(&f.pool)
@@ -290,7 +290,7 @@ async fn a_retraction_the_second_vote_calls_stated_becomes_a_keep() -> anyhow::R
         review(&f.state, f.kb).await?;
         assert!(f.live(f.absent).await?, "one vote does not retract");
         let actions: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT action, status, reason FROM errata_actions WHERE kb_id=$1 ORDER BY created_at, id",
+            "SELECT action, status, reason FROM errata_actions WHERE kb_id=? ORDER BY created_at, id",
         )
         .bind(f.kb)
         .fetch_all(&f.pool)

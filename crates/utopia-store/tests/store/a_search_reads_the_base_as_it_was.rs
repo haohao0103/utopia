@@ -10,8 +10,8 @@
 //! 全文那一路不在这里：Tantivy 的索引只有"现在"一个版本，带时刻检索时它
 //! 找回来的是对的、但找不全（模块头里写了）。这个测试打的是向量与取块两路。
 
-use pgvector::Vector;
-use sqlx::PgPool;
+use utopia_core::Vector;
+use sqlx::MySqlPool;
 use utopia_ingest::ChunkPiece;
 use uuid::Uuid;
 
@@ -30,24 +30,24 @@ struct Fixture {
     deleted_doc_chunk: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (doc, deleted_doc) = (Uuid::now_v7(), Uuid::now_v7());
     let (old_chunk, deleted_doc_chunk) = (Uuid::now_v7(), Uuid::now_v7());
     let tag = Uuid::now_v7();
 
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'as-of-search-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'as-of-search-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'as-of-search-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'as-of-search-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO knowledge_bases (id, workspace_id, name)
-         VALUES ($1, $2, 'as-of-search-test')",
+         VALUES (?, ?, 'as-of-search-test')",
     )
     .bind(kb)
     .bind(ws)
@@ -59,7 +59,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO documents (id, kb_id, filename, sha256, status, created_at, deleted_at)
-             VALUES ($1, $2, $3, $4, 'ready', $5, $6)",
+             VALUES (?, ?, ?, ?, 'ready', ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -71,7 +71,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
         .await?;
     }
 
-    let embed = |v: [f32; 3]| Vector::from(v.to_vec());
+    // 向量列定维 VECTOR(1024)：短向量写不进去（7600 inconsistent dimension）
+    let embed = |v: [f32; 3]| Vector::from(utopia_store::test_db::padded_vec(&v));
     for (id, document, text, vector) in [
         (
             old_chunk,
@@ -88,7 +89,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     ] {
         sqlx::query(
             "INSERT INTO chunks (id, kb_id, document_id, seq, text, embedding, created_at)
-             VALUES ($1, $2, $3, 0, $4, $5, $6)",
+             VALUES (?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(id)
         .bind(kb)
@@ -111,21 +112,18 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
     }];
     utopia_store::documents::replace_chunks(pool, kb, doc, &pieces).await?;
     let new_chunk: (Uuid,) = sqlx::query_as(
-        "SELECT id FROM chunks WHERE document_id = $1 AND superseded_at IS NULL LIMIT 1",
+        "SELECT id FROM chunks WHERE document_id = ? AND superseded_at IS NULL LIMIT 1",
     )
     .bind(doc)
     .fetch_one(pool)
     .await?;
     // 新块的向量由摄入管道后补，这里直接给一个，好让它进得了向量召回
-    sqlx::query("UPDATE chunks SET embedding = $2, created_at = $3 WHERE id = $1")
-        .bind(new_chunk.0)
-        .bind(embed([0.0, 1.0, 0.0]))
-        .bind(t("2026-05-01T00:00:00Z"))
+    sqlx::query("UPDATE chunks SET embedding = ?, created_at = ? WHERE id = ?")
+        .bind(embed([0.0, 1.0, 0.0])).bind(t("2026-05-01T00:00:00Z")).bind(new_chunk.0)
         .execute(pool)
         .await?;
-    sqlx::query("UPDATE chunks SET superseded_at = $2 WHERE id = $1")
-        .bind(old_chunk)
-        .bind(t("2026-05-01T00:00:00Z"))
+    sqlx::query("UPDATE chunks SET superseded_at = ? WHERE id = ?")
+        .bind(t("2026-05-01T00:00:00Z")).bind(old_chunk)
         .execute(pool)
         .await?;
 
@@ -143,11 +141,11 @@ async fn a_superseded_chunk_keeps_its_vector_and_answers_as_of_then() -> anyhow:
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     // 1. 顶掉的块还带着向量。丢了向量，下面每一条都无从谈起
-    let kept: (bool,) = sqlx::query_as("SELECT embedding IS NOT NULL FROM chunks WHERE id = $1")
+    let kept: (bool,) = sqlx::query_as("SELECT embedding IS NOT NULL FROM chunks WHERE id = ?")
         .bind(f.old_chunk)
         .fetch_one(&pool)
         .await?;
@@ -157,7 +155,7 @@ async fn a_superseded_chunk_keeps_its_vector_and_answers_as_of_then() -> anyhow:
     );
 
     // 2. 现在：向量召回给出新块，给不出被顶掉的旧块
-    let query = vec![1.0_f32, 0.0, 0.0];
+    let query = utopia_store::test_db::padded_vec(&[1.0_f32, 0.0, 0.0]);
     let now_hits =
         utopia_store::documents::vector_search(&pool, f.kb, &query, 10, None, None).await?;
     assert!(!now_hits.contains(&f.old_chunk), "现行检索不该翻出旧版本");
@@ -208,11 +206,11 @@ async fn a_superseded_chunk_keeps_its_vector_and_answers_as_of_then() -> anyhow:
         "五月初已被顶掉的块不属于五月中"
     );
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
-    let gone = sqlx::query("DELETE FROM organizations WHERE id = $1")
+    let gone = sqlx::query("DELETE FROM organizations WHERE id = ?")
         .bind(f.org)
         .execute(&pool)
         .await?;

@@ -11,7 +11,7 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::MySqlPool;
 use utopia_store::graph::Validity;
 use utopia_store::temporal::Uniqueness;
 use uuid::Uuid;
@@ -22,42 +22,42 @@ struct Fixture {
     deadline: Uuid,
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
+async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (etype, deadline, lease) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'late-value-test')")
+    sqlx::query("INSERT INTO organizations (id, name) VALUES (?, 'late-value-test')")
         .bind(org)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'late-value-test')")
+    sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'late-value-test')")
         .bind(ws)
         .bind(org)
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'late-value-test')",
+        "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'late-value-test')",
     )
     .bind(kb)
     .bind(ws)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'lease', 'Lease')",
+        "INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, 'lease', 'Lease')",
     )
     .bind(etype)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label, kind, datatype, temporal, functional)
-         VALUES ($1, $2, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
+        "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype, temporal, functional)
+         VALUES (?, ?, 'option_deadline', 'option deadline', 'attribute', 'date', 'state', TRUE)",
     )
     .bind(deadline)
     .bind(kb)
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES ($1, $2, $3, 'HQ Lease')",
+        "INSERT INTO entities (id, kb_id, type_id, canonical_name) VALUES (?, ?, ?, 'HQ Lease')",
     )
     .bind(lease)
     .bind(kb)
@@ -77,7 +77,7 @@ fn t(day: &str) -> chrono::DateTime<chrono::Utc> {
 
 /// 落一条值，然后照抽取的做法对账
 async fn arrive(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     value: &str,
     from: &str,
@@ -117,14 +117,14 @@ async fn arrive(
 
 /// 现存的各段：(值, 起点, 终点)，按起点排
 async fn timeline(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
 ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT object_value #>> '{value}', to_char(valid_from, 'YYYY-MM-DD'),
-                to_char(valid_to, 'YYYY-MM-DD')
+        "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                DATE_FORMAT(valid_from, '%Y-%m-%d'), DATE_FORMAT(valid_to, '%Y-%m-%d')
          FROM facts
-         WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND invalidated_at IS NULL
+         WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND invalidated_at IS NULL
          ORDER BY valid_from",
     )
     .bind(f.kb)
@@ -145,7 +145,7 @@ async fn amendments_that_arrive_out_of_order_still_hand_over_one_to_the_next() -
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -169,7 +169,7 @@ async fn amendments_that_arrive_out_of_order_still_hand_over_one_to_the_next() -
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -183,7 +183,7 @@ async fn an_end_the_text_states_is_not_cut_by_a_later_value() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -199,7 +199,7 @@ async fn an_end_the_text_states_is_not_cut_by_a_later_value() -> anyhow::Result<
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -208,7 +208,7 @@ async fn an_end_the_text_states_is_not_cut_by_a_later_value() -> anyhow::Result<
 
 /// 从一份带日期的文件里读到的值：起点可以没有，证据文件的日期总是有的
 async fn arrive_from_document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     value: &str,
     from: Option<&str>,
@@ -218,7 +218,7 @@ async fn arrive_from_document(
 }
 
 async fn arrive_object_from_document(
-    pool: &PgPool,
+    pool: &MySqlPool,
     f: &Fixture,
     object: serde_json::Value,
     from: Option<&str>,
@@ -228,16 +228,13 @@ async fn arrive_object_from_document(
     let value = value.as_str();
     let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
-        "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source) VALUES ($1, $2, $3, $3, $4, 'content')",
+        "INSERT INTO documents (id, kb_id, filename, sha256, doc_time, doc_time_source) VALUES (?, ?, ?, ?, ?, 'content')",
     )
-    .bind(doc)
-    .bind(f.kb)
-    .bind(format!("amendment-{document_date}-{value}.html"))
-    .bind(t(document_date))
+    .bind(doc).bind(f.kb).bind((format!("amendment-{document_date}-{value}.html")).clone()).bind((format!("amendment-{document_date}-{value}.html")).clone()).bind(t(document_date))
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES ($1, $2, $3, 0, $4)",
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text) VALUES (?, ?, ?, 0, ?)",
     )
     .bind(chunk)
     .bind(f.kb)
@@ -284,7 +281,7 @@ async fn a_value_with_no_start_ends_where_the_next_known_value_begins() -> anyho
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -293,11 +290,11 @@ async fn a_value_with_no_start_ends_where_the_next_known_value_begins() -> anyho
         arrive_from_document(&pool, &f, "2020-06-09", Some("2020-05-26"), "2020-05-26").await?;
 
         let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT object_value #>> '{value}', to_char(valid_from, 'YYYY-MM-DD'),
-                    to_char(valid_to, 'YYYY-MM-DD')
+            "SELECT (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs),
+                    DATE_FORMAT(valid_from, '%Y-%m-%d'), DATE_FORMAT(valid_to, '%Y-%m-%d')
              FROM facts
-             WHERE kb_id = $1 AND subject_id = $2 AND predicate_id = $3 AND invalidated_at IS NULL
-             ORDER BY valid_to NULLS LAST",
+             WHERE kb_id = ? AND subject_id = ? AND predicate_id = ? AND invalidated_at IS NULL
+             ORDER BY valid_to IS NULL, valid_to",
         )
         .bind(f.kb)
         .bind(f.lease)
@@ -320,7 +317,7 @@ async fn a_value_with_no_start_ends_where_the_next_known_value_begins() -> anyho
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -336,7 +333,7 @@ async fn a_dated_value_with_no_start_takes_over_from_its_date() -> anyhow::Resul
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -345,7 +342,7 @@ async fn a_dated_value_with_no_start_takes_over_from_its_date() -> anyhow::Resul
 
         let (still_open,): (bool,) = sqlx::query_as(
             "SELECT valid_to IS NULL AND valid_to_precision IS NULL AND invalidated_at IS NULL
-             FROM facts WHERE id = $1",
+             FROM facts WHERE id = ?",
         )
         .bind(later)
         .fetch_one(&pool)
@@ -357,10 +354,10 @@ async fn a_dated_value_with_no_start_takes_over_from_its_date() -> anyhow::Resul
             Option<String>,
             Option<String>,
         ) = sqlx::query_as(
-            "SELECT to_char(valid_from, 'YYYY-MM-DD'), to_char(valid_to, 'YYYY-MM-DD'),
-                        valid_to_precision, to_char(attested_to, 'YYYY-MM-DD')
+            "SELECT DATE_FORMAT(valid_from, '%Y-%m-%d'), DATE_FORMAT(valid_to, '%Y-%m-%d'),
+                        valid_to_precision, DATE_FORMAT(attested_to, '%Y-%m-%d')
                  FROM facts
-                 WHERE kb_id = $1 AND object_value #>> '{value}' = 'HPBB1'
+                 WHERE kb_id = ? AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = 'HPBB1'
                    AND invalidated_at IS NULL",
         )
         .bind(f.kb)
@@ -377,7 +374,7 @@ async fn a_dated_value_with_no_start_takes_over_from_its_date() -> anyhow::Resul
             "HPBB1 结束了、不知哪天，锚在 BBHQ1 那份文件的日期上"
         );
         let (conflicts,): (i64,) =
-            sqlx::query_as("SELECT count(*) FROM fact_conflicts WHERE kb_id = $1")
+            sqlx::query_as("SELECT count(*) FROM fact_conflicts WHERE kb_id = ?")
                 .bind(f.kb)
                 .fetch_one(&pool)
                 .await?;
@@ -386,7 +383,7 @@ async fn a_dated_value_with_no_start_takes_over_from_its_date() -> anyhow::Resul
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;
@@ -402,7 +399,7 @@ async fn a_deadline_stated_relative_to_an_event_still_ends_the_dated_one_before_
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPool::connect(&url).await?;
+    let pool = utopia_store::test_db::pool(&url).await?;
     let f = seed(&pool).await?;
 
     let run = async {
@@ -418,17 +415,17 @@ async fn a_deadline_stated_relative_to_an_event_still_ends_the_dated_one_before_
 
         let (open,): (bool,) = sqlx::query_as(
             "SELECT valid_to IS NULL AND valid_to_precision IS NULL AND invalidated_at IS NULL
-             FROM facts WHERE id = $1",
+             FROM facts WHERE id = ?",
         )
         .bind(relative)
         .fetch_one(&pool)
         .await?;
         assert!(open, "相对的截止日是现在的截止日");
         let before: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT to_char(valid_to, 'YYYY-MM-DD'), valid_to_precision,
-                    to_char(attested_to, 'YYYY-MM-DD')
+            "SELECT DATE_FORMAT(valid_to, '%Y-%m-%d'), valid_to_precision,
+                    DATE_FORMAT(attested_to, '%Y-%m-%d')
              FROM facts
-             WHERE kb_id = $1 AND object_value #>> '{value}' = '2020-06-23'
+             WHERE kb_id = ? AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs) = '2020-06-23'
                AND invalidated_at IS NULL",
         )
         .bind(f.kb)
@@ -443,7 +440,7 @@ async fn a_deadline_stated_relative_to_an_event_still_ends_the_dated_one_before_
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = ?")
         .bind(f.kb)
         .execute(&pool)
         .await?;

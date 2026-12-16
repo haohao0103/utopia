@@ -7,7 +7,7 @@
 -- 也不是人（没有人点过头），是本体：
 --   ontology  按声明判的。人的判定它不覆盖；它不再对得上（关系改了名、改了域）时
 --             对齐器照常重判
-ALTER TABLE phrase_bindings
-    DROP CONSTRAINT phrase_bindings_decided_by_check,
-    ADD CONSTRAINT phrase_bindings_decided_by_check
+ALTER TABLE phrase_bindings DROP CHECK phrase_bindings_decided_by_check;
+
+ALTER TABLE phrase_bindings ADD CONSTRAINT phrase_bindings_decided_by_check
         CHECK (decided_by IN ('agent', 'person', 'ontology'));

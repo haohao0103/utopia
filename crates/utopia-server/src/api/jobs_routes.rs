@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 // Both API scopes must apply the same retry policies and report the combined total.
 async fn requeue_failed(
-    pool: &sqlx::PgPool,
+    pool: &sqlx::MySqlPool,
     scope: RequeueScope<'_>,
 ) -> utopia_core::AppResult<u64> {
     let generic = utopia_store::jobs::requeue_failed(pool, scope).await?;
