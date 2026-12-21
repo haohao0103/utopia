@@ -363,8 +363,10 @@ fn qualifiers_text(f: &EntityFact) -> String {
 }
 
 fn qualifier_text(name: &str, value: Option<&Value>, entity_name: Option<&str>) -> String {
+    // 角色词按裸值存（0070），边上的属性按 `{"value": …}` 存：两种形状都读，
+    // 读法与物化侧 `materialize::attribute_value` 一致
     let v = value
-        .and_then(|v| v.get("value"))
+        .map(|v| v.get("value").unwrap_or(v))
         .map(|v| match v {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -1698,6 +1700,8 @@ mod tests {
             (json!({"value":false}), "false"),
             (json!({"value":10,"unit":"kg"}), "10 kg"),
             (json!({"value":null}), "null"),
+            // 推送和上传的角色词存的是裸字，不是 `{"value": …}`
+            (json!("58-70"), "58-70"),
         ] {
             f.qualifiers = vec![FactQualifier {
                 qualifier_type_id: Uuid::now_v7(),

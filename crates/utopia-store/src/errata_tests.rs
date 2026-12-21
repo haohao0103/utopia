@@ -16,6 +16,7 @@ struct Fx {
     based_in: Uuid,
     ceo: Uuid,
     founded: Uuid,
+    headcount: Uuid,
     acme: Uuid,
     london: Uuid,
     paris: Uuid,
@@ -26,18 +27,19 @@ struct Fx {
     text: &'static str,
 }
 
-const TEXT: &str = "Acme is based in London. Jane Roe runs Acme. Acme was founded in 1999. Zeta Corp is based in London.";
+const TEXT: &str = "Acme is based in London. Jane Roe runs Acme. Acme was founded in 1999. Acme employs 1250 people. Zeta Corp is based in London.";
 
 /// 一个库：organization / place / person；based_in（organization → place）、ceo（organization →
 /// person，只许一个）、founded（日期属性）；一份文档一块正文；Acme、London、Paris、Jane Roe、
 /// Nobody 五样东西
 async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
-    let ids: Vec<Uuid> = (0..17).map(|_| Uuid::now_v7()).collect();
+    let ids: Vec<Uuid> = (0..18).map(|_| Uuid::now_v7()).collect();
     let (org, ws, kb, doc, chunk, organization, place, person, based_in, ceo, founded) = (
         ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9], ids[10],
     );
     let (acme, london, paris, jane, nobody, user) =
         (ids[11], ids[12], ids[13], ids[14], ids[15], ids[16]);
+    let headcount = ids[17];
     sqlx::raw_sql(&format!(
         "INSERT INTO organizations(id,name) VALUES ('{org}','errata-test');
          INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','errata-test');
@@ -52,9 +54,11 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
          INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,functional,datatype) VALUES
              ('{based_in}','{kb}','based_in','based in','relation','state',false,NULL),
              ('{ceo}','{kb}','ceo','chief executive','relation','state',true,NULL),
-             ('{founded}','{kb}','founded','founded','attribute','eternal',false,'date');
+             ('{founded}','{kb}','founded','founded','attribute','eternal',false,'date'),
+             ('{headcount}','{kb}','headcount','headcount','attribute','eternal',false,'number');
          INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES
-             ('{based_in}','{organization}'), ('{ceo}','{organization}'), ('{founded}','{organization}');
+             ('{based_in}','{organization}'), ('{ceo}','{organization}'), ('{founded}','{organization}'),
+             ('{headcount}','{organization}');
          INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES
              ('{based_in}','{place}'), ('{ceo}','{person}');
          INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES
@@ -75,6 +79,7 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
         based_in,
         ceo,
         founded,
+        headcount,
         acme,
         london,
         paris,
@@ -520,6 +525,20 @@ async fn a_revision_and_an_addition_write_typed_facts_with_the_documents_words(
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(value, Some(serde_json::json!({ "value": "1999" })));
+        // 加一条数字属性：值按 datatype 落成可比的数，不是原文字符串
+        let r = record(
+            &pool,
+            f.kb,
+            input(&f, run, None, Proposed::Add { subject: "Acme".into(), property: "headcount".into(), object: "1250".into() }, Some("Acme employs 1250 people")),
+        )
+        .await?;
+        assert_eq!(r.status, "applied");
+        let value: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT object_value FROM facts WHERE id=$1")
+                .bind(r.new_fact_id.unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(value, Some(serde_json::json!({ "value": 1250.0 })));
         // 名字不在库里：勘误不造东西
         let r = record(
             &pool,
