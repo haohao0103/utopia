@@ -50,7 +50,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
                 "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape)
                  VALUES (?, ?, ?, ?, '#7fd0ff', 'circle')",
             )
-            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
+            .bind(id).bind(kb).bind(key).bind(key)
             .execute(&pool)
             .await?;
         }
@@ -109,7 +109,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
             async move {
                 let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
                 sqlx::query("INSERT INTO documents (id, kb_id, filename, sha256) VALUES (?, ?, ?, ?)")
-                    .bind(doc).bind(kb).bind((name).clone()).bind((name).clone())
+                    .bind(doc).bind(kb).bind(name).bind(name)
                     .execute(&pool)
                     .await?;
                 sqlx::query(

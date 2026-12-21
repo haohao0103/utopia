@@ -21,28 +21,18 @@
 //   node scripts/bench/judge_open.mjs --calibrate scripts/bench/truth/open-statements.json
 //       （人工标注的样本：[{"kb","fact","verdict"}]，报裁判与人的一致率）
 //
-// 环境变量：BENCH_PSQL（同 recall.mjs）。
+// 环境变量：BENCH_APP_DB / BENCH_MYSQL（同 recall.mjs）。
 
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
+import { appRows, appValue, parseArgs, uuidSql } from "./lib.mjs";
 
-const args = Object.fromEntries(
-  process.argv.slice(2).reduce((acc, cur, i, arr) => {
-    if (cur.startsWith("--")) acc.push([cur.slice(2), arr[i + 1]?.startsWith("--") ? true : (arr[i + 1] ?? true)]);
-    return acc;
-  }, []),
-);
+const args = parseArgs(process.argv);
 const KB = args.kb;
 if (!KB && !args.calibrate) {
   console.error("要一个 --kb <id>（或 --calibrate <标注文件>）");
   process.exit(1);
 }
 
-function psql(sql) {
-  const cmd = process.env.BENCH_PSQL || "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  const parts = cmd.split(" ");
-  return execFileSync(parts[0], [...parts.slice(1), sql], { encoding: "utf8", maxBuffer: 64 << 20 }).trim();
-}
 const stamp = () => new Date().toISOString().slice(11, 19);
 
 // 裁判端点：显式给的优先；否则读工作区的对话模型
@@ -50,12 +40,14 @@ function judgeEndpoint(kb) {
   if (process.env.BENCH_JUDGE_BASE) {
     return { base: process.env.BENCH_JUDGE_BASE, key: process.env.BENCH_JUDGE_KEY || "", model: process.env.BENCH_JUDGE_MODEL || "" };
   }
-  const row = psql(`SELECT concat_ws(chr(31), s.chat_base_url, s.chat_api_key, s.chat_model)
-                    FROM llm_settings s JOIN knowledge_bases k ON k.workspace_id = s.workspace_id WHERE k.id = '${kb}'`);
-  const [base, key, model] = row.split("");
+  const [base, key, model] = appRows(`
+    SELECT s.chat_base_url, s.chat_api_key, s.chat_model
+      FROM llm_settings s
+      JOIN knowledge_bases k ON k.workspace_id = s.workspace_id
+     WHERE k.id = ${uuidSql(kb)}`)[0] ?? [];
   if (!base || !model) throw new Error("工作区没配对话模型，也没给 BENCH_JUDGE_*");
   // 库里的密钥是封印过的（服务端用 secret.key 封），读出来是密文，拿它调用只会 401
-  if (key.startsWith("enc:")) throw new Error("库里的 chat_api_key 是封印过的密文，裁判读不了它：给 BENCH_JUDGE_BASE / _KEY / _MODEL");
+  if (key?.startsWith("enc:")) throw new Error("库里的 chat_api_key 是封印过的密文，裁判读不了它：给 BENCH_JUDGE_BASE / _KEY / _MODEL");
   console.error("裁判用的是工作区的对话模型——和抽取同一个模型，数字要打折看");
   return { base, key, model };
 }
@@ -95,27 +87,30 @@ Judge only from the document. Output one JSON object: {"results":[{"i":0,"eviden
 
 // 取样：现行的开放陈述，连它的证据块（原文）、限定与时间词
 function loadStatements(kb, sample, seed) {
-  const rows = psql(`
-    SELECT concat_ws(chr(31), f.id, c.id, s.canonical_name, f.phrase,
-           coalesce(o.canonical_name, f.object_value #>> '{value}', ''),
-           coalesce((SELECT string_agg(sq.role || ': ' || coalesce(sq.value #>> '{}', qe.canonical_name, ''), '; ')
-                       FROM statement_qualifiers sq LEFT JOIN entities qe ON qe.id = sq.entity_id WHERE sq.fact_id = f.id), ''),
-           coalesce((SELECT string_agg(tm.text, ' / ') FROM time_mentions tm WHERE tm.fact_id = f.id), ''),
-           d.filename)
+  const rows = appRows(`
+    SELECT BIN_TO_UUID(f.id), BIN_TO_UUID(c.id), s.canonical_name, f.phrase,
+           COALESCE(o.canonical_name,
+                    JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')),
+                    JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')), ''),
+           COALESCE((SELECT GROUP_CONCAT(CONCAT(sq.role, ': ',
+                       COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sq.value, '$')), qe.canonical_name, ''))
+                       SEPARATOR '; ')
+                       FROM statement_qualifiers sq
+                       LEFT JOIN entities qe ON qe.id = sq.entity_id
+                      WHERE sq.fact_id = f.id), ''),
+           COALESCE((SELECT GROUP_CONCAT(tm.text SEPARATOR ' / ')
+                       FROM time_mentions tm WHERE tm.fact_id = f.id), ''),
+           d.filename
     FROM facts f
     JOIN fact_evidence fe ON fe.fact_id = f.id
     JOIN chunks c ON c.id = fe.chunk_id
     JOIN documents d ON d.id = c.document_id
     JOIN entities s ON s.id = f.subject_id
     LEFT JOIN entities o ON o.id = f.object_id
-    WHERE f.kb_id = '${kb}' AND f.layer = 'open' AND f.invalidated_at IS NULL
-    ORDER BY f.id`)
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => {
-      const [fact, chunk, subj, phrase, obj, quals, times, file] = l.split("");
-      return { fact, chunk, subj, phrase, obj, quals, times, file };
-    });
+    WHERE f.kb_id = ${uuidSql(kb)} AND f.layer = 'open' AND f.invalidated_at IS NULL
+    ORDER BY f.id`).map(([fact, chunk, subj, phrase, obj, quals, times, file]) => ({
+      fact, chunk, subj, phrase, obj, quals, times, file,
+    }));
   // 可重复的抽样：按种子打乱
   let x = Number(seed) || 7;
   const rnd = () => ((x = (x * 1103515245 + 12345) % 2147483648) / 2147483648);
@@ -124,7 +119,7 @@ function loadStatements(kb, sample, seed) {
 }
 
 function chunkText(chunkId) {
-  return psql(`SELECT text FROM chunks WHERE id = '${chunkId}'`);
+  return appValue(`SELECT text FROM chunks WHERE id = ${uuidSql(chunkId)}`) ?? "";
 }
 
 const render = (r) => `${r.subj} —${r.phrase}→ ${r.obj}${r.quals ? ` (${r.quals})` : ""}${r.times ? ` [${r.times}]` : ""}`;

@@ -2707,7 +2707,7 @@ async fn computed_rule_descriptions_keep_the_expression_tree_and_identity() -> a
     let (revenue, cost, margin) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     for (id, key) in [(revenue, "revenue"), (cost, "cost"), (margin, "margin")] {
         sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES (?,?,?,?,'attribute','number')")
-            .bind(id).bind(f.kb).bind((key).clone()).bind((key).clone()).execute(&f.state.pool).await?;
+            .bind(id).bind(f.kb).bind(key).bind(key).execute(&f.state.pool).await?;
     }
     let conditions = [ConditionInput {
         group: 2,
@@ -3155,7 +3155,7 @@ async fn rule_matches_keep_materialized_intervals_and_count_rows() -> anyhow::Re
         (is_a, "is_a", "text", true),
     ] {
         sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype,builtin) VALUES (?,?,?,?,'attribute',?,?)")
-            .bind(id).bind(f.kb).bind((key).clone()).bind((key).clone()).bind(datatype).bind(builtin).execute(&f.state.pool).await?;
+            .bind(id).bind(f.kb).bind(key).bind(key).bind(datatype).bind(builtin).execute(&f.state.pool).await?;
     }
     sqlx::query("INSERT INTO entity_types(id,kb_id,`key`,label) VALUES (?,?,'marked','Marked')")
         .bind(marked)

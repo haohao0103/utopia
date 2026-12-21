@@ -5,14 +5,16 @@
 //   - 「已有」答案的准确率：形状真的说的是那条属性、方向对不对；
 //   - token（服务端日志的 llm usage 行）。
 //
-//   BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+//   BENCH_BASE=http://127.0.0.1:8322 BENCH_MYSQL="mysql --host=... --user=..." \
 //   BENCH_SERVER_LOG=/path/to/server.log BENCH_JUDGE_BASE=... BENCH_JUDGE_KEY=... BENCH_JUDGE_MODEL=... \
 //   node scripts/bench/agent.mjs --kb <kb-id> --db utopia_bench4 --reset [--arms trimmed,full] [--out file.json]
 //
 // **--reset 会删这个库里代理的提案（没采纳的）和看过的形状记录**，每臂开跑前各删一次，好让两臂
 // 看到同一批形状。只在测量库上用；不给 --reset 就不跑。
 import fs from "node:fs";
-import { api, login, parseArgs, log, onDb, sleep } from "./lib.mjs";
+import {
+  api, login, parseArgs, log, onDb, queryRows, sleep, sqlString, uuidSql,
+} from "./lib.mjs";
 
 const args = parseArgs(process.argv);
 const KB = args.kb, DB = args.db;
@@ -60,15 +62,21 @@ function logWindow(from) {
 
 async function arm(name) {
   log(`===== arm ${name}: reset`);
-  q(`DELETE FROM ontology_agent_reviews WHERE kb_id='${KB}'`);
-  q(`DELETE FROM ontology_proposals WHERE kb_id='${KB}' AND proposed_by='agent' AND status<>'adopted'`);
-  q(`DELETE FROM jobs WHERE kind='propose_ontology' AND status='queued' AND payload->>'kb_id'='${KB}'`);
+  q(`DELETE FROM ontology_agent_reviews WHERE kb_id=${uuidSql(KB)}`);
+  q(`DELETE FROM ontology_proposals
+      WHERE kb_id=${uuidSql(KB)} AND proposed_by='agent' AND status<>'adopted'`);
+  q(`DELETE FROM jobs
+      WHERE kind='propose_ontology' AND status='queued'
+        AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id'))=${sqlString(KB)}`);
   const from = fs.statSync(LOG).size;
   const t0 = Date.now();
   await api("POST", `/api/v1/kbs/${KB}/ontology/propose`, name === "full" ? { glossary: "full" } : {});
   for (;;) {
     await sleep(10000);
-    const st = q(`SELECT status FROM jobs WHERE kind='propose_ontology' AND payload->>'kb_id'='${KB}' ORDER BY id DESC LIMIT 1`);
+    const st = q(`SELECT status FROM jobs
+                   WHERE kind='propose_ontology'
+                     AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id'))=${sqlString(KB)}
+                   ORDER BY id DESC LIMIT 1`);
     if (st !== "queued" && st !== "running") { if (st !== "done") log(`job ended as ${st}`); break; }
   }
   const text = logWindow(from);
@@ -82,10 +90,24 @@ async function arm(name) {
   }
   const usage = [...text.matchAll(/llm usage .*prompt=(\d+) completion=(\d+)/g)];
   const prompt = usage.reduce((n, m) => n + Number(m[1]), 0), completion = usage.reduce((n, m) => n + Number(m[2]), 0);
-  const rows = JSON.parse(q(`SELECT coalesce(json_agg(json_build_object('section',section,'key',key,'payload',payload,'signatures',signatures) ORDER BY section, key),'[]') FROM ontology_proposals WHERE kb_id='${KB}' AND proposed_by='agent' AND status='open'`));
+  const rows = queryRows(DB, `
+    SELECT section, \`key\`, CAST(payload AS CHAR), CAST(signatures AS CHAR)
+      FROM ontology_proposals
+     WHERE kb_id=${uuidSql(KB)} AND proposed_by='agent' AND status='open'
+     ORDER BY section, \`key\``)
+    .map(([section, key, payload, signatures]) => ({
+      section, key,
+      payload: JSON.parse(payload),
+      signatures: JSON.parse(signatures),
+    }));
   const proposals = rows.filter((r) => r.section !== "map_to");
   const maps = rows.filter((r) => r.section === "map_to");
-  const reviews = Object.fromEntries(q(`SELECT kind||'/'||outcome||'|'||count(*) FROM ontology_agent_reviews WHERE kb_id='${KB}' GROUP BY kind, outcome`).split("\n").filter(Boolean).map((l) => l.split("|")).map(([k, n]) => [k, Number(n)]));
+  const reviews = Object.fromEntries(queryRows(DB, `
+    SELECT kind, outcome, count(*)
+      FROM ontology_agent_reviews
+     WHERE kb_id=${uuidSql(KB)}
+     GROUP BY kind, outcome`)
+    .map(([kind, outcome, n]) => [`${kind}/${outcome}`, Number(n)]));
 
   // 裁判一：提案是不是已有的。拿全词表判
   const ontology = await api("GET", `/api/v1/kbs/${KB}/ontology`);
@@ -116,7 +138,16 @@ async function arm(name) {
     const prop = propByKey.get(m.key);
     if (!prop) continue;
     for (const s of m.signatures?.phrases ?? []) {
-      const ex = q(`SELECT se.canonical_name||' — '||f.phrase||' → '||coalesce(oe.canonical_name, f.object_value->>'value', f.object_value#>>'{}', '?') FROM facts f JOIN entities se ON se.id=f.subject_id LEFT JOIN entities oe ON oe.id=f.object_id WHERE f.kb_id='${KB}' AND f.layer='open' AND f.phrase='${String(s.phrase).replace(/'/g, "''")}' LIMIT 1`);
+      const ex = q(`SELECT CONCAT(se.canonical_name, ' — ', f.phrase, ' → ',
+                            COALESCE(oe.canonical_name,
+                              JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')),
+                              JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')), '?'))
+                      FROM facts f
+                      JOIN entities se ON se.id=f.subject_id
+                      LEFT JOIN entities oe ON oe.id=f.object_id
+                     WHERE f.kb_id=${uuidSql(KB)} AND f.layer='open'
+                       AND f.phrase=${sqlString(s.phrase)}
+                     LIMIT 1`);
       shapes.push({ key: m.key, shape: s, text: `${s.subject ?? "?"} — "${s.phrase}" → ${s.value ? "value" : (s.object ?? "?")} · e.g. ${ex || "(no example)"} · property ${prop.key} (${prop.label}): ${prop.description ?? ""} · direction claimed: ${s.direction ?? "forward"}` });
     }
   }

@@ -2,7 +2,6 @@
 //! review page is assembled in batches. Exercise the SQL against a real DB.
 
 use chrono::{Duration, TimeZone, Utc};
-use sqlx::MySqlPool;
 use utopia_core::models::ReviewItem;
 use utopia_store::resolution::{self, TypeFilter};
 use uuid::Uuid;

@@ -10,7 +10,6 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::MySqlPool;
 use utopia_store::graph::{self, Validity};
 use uuid::Uuid;
 

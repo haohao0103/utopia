@@ -23,7 +23,7 @@
 // `UTOPIA_EXTRACT_KNOWN_IN_PROMPT` 决定（#588），起服务时定死，台子改不了也查不到。
 // 标签写进记录，`--table` 按它分组；与服务端对不上，那一轮的数就是错的。
 //
-// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_PSQL（同 run.mjs）。
+// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_MYSQL（同 run.mjs）。
 //
 // **为什么要 `--kb` 而不是每轮建新库**：装一次 schema.org 要嵌 2500 条向量、二十分钟，
 // 而这个台子量的不是本体。库里除了本体没有别的跨轮状态——事实、实体、信号每轮都清空。
@@ -32,6 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appRows, appValue, sqlString, uuidSql } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE = process.env.BENCH_BASE || "http://localhost:18080";
@@ -64,14 +65,7 @@ if (!KB) {
   process.exit(1);
 }
 
-function psql(sql) {
-  const cmd =
-    process.env.BENCH_PSQL ||
-    "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  const parts = cmd.split(" ");
-  return execFileSync(parts[0], [...parts.slice(1), sql], { encoding: "utf8", maxBuffer: 64 << 20 }).trim();
-}
-const num = (sql) => Number(psql(sql) || 0);
+const num = (sql) => Number(appValue(sql) ?? 0);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stamp = () => new Date().toISOString().slice(11, 19);
 
@@ -95,39 +89,40 @@ const truth = JSON.parse(fs.readFileSync(TRUTH, "utf8"));
 const DOCS = [...new Set(truth.map((t) => t.doc))];
 
 function score() {
-  // 一篇文档的全部现行事实，摊平成可搜的一行
-  // 用单元分隔符拼成一列再取回：BENCH_PSQL 是一条固定的命令串（`-tAc` 结尾），
-  // 加不了 `-F`，而默认的 `|` 会被名字里的竖线撞上
-  const rows = psql(`
-    SELECT concat_ws(chr(31),
-           d.filename,
-           coalesce(s.canonical_name,''),
-           coalesce(rt.key, coalesce(fe.proposed_predicate,'')),
-           coalesce(o.canonical_name, f.object_value #>> '{}', f.object_value::text, ''),
-           coalesce(to_char(f.valid_from,'YYYY-MM-DD'),''),
-           coalesce((SELECT string_agg(q.key || '=' || coalesce(fq.value #>> '{value}', '') || ' ' || coalesce(fq.value #>> '{unit}', ''), ' ')
+  // 一篇文档的全部现行事实，摊平成可搜的一行。各列直接返回，不再用控制字符拼接。
+  const rows = appRows(`
+    SELECT d.filename,
+           COALESCE(s.canonical_name,''),
+           COALESCE(rt.\`key\`, COALESCE(fe.proposed_predicate,'')),
+           COALESCE(o.canonical_name,
+                    JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')),
+                    JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')), ''),
+           COALESCE(DATE_FORMAT(f.valid_from,'%Y-%m-%d'),''),
+           CONCAT(
+             COALESCE((SELECT GROUP_CONCAT(CONCAT(q.\`key\`, '=',
+                         COALESCE(JSON_UNQUOTE(JSON_EXTRACT(fq.value, '$.value')), ''), ' ',
+                         COALESCE(JSON_UNQUOTE(JSON_EXTRACT(fq.value, '$.unit')), ''))
+                       SEPARATOR ' ')
                        FROM fact_qualifiers fq JOIN relation_types q ON q.id = fq.qualifier_type_id
-                      WHERE fq.fact_id = f.id), '')
-           -- 开放陈述的限定（#729）按文档自己的角色词挂着：金额、职务在这里
-           || ' ' || coalesce((SELECT string_agg(sq.role || '=' || coalesce(sq.value #>> '{}', qe.canonical_name, ''), ' ')
+                      WHERE fq.fact_id = f.id), ''),
+             ' ',
+             COALESCE((SELECT GROUP_CONCAT(CONCAT(sq.role, '=',
+                         COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sq.value, '$')), qe.canonical_name, ''))
+                       SEPARATOR ' ')
                        FROM statement_qualifiers sq LEFT JOIN entities qe ON qe.id = sq.entity_id
-                      WHERE sq.fact_id = f.id), '')
-           -- 开放陈述的时间是照抄的字（time_mentions），不在 valid_from 里：日期类真值靠它命中
-           || ' ' || coalesce((SELECT string_agg(tm.text, ' ') FROM time_mentions tm WHERE tm.fact_id = f.id), ''))
+                      WHERE sq.fact_id = f.id), ''),
+             ' ',
+             COALESCE((SELECT GROUP_CONCAT(tm.text SEPARATOR ' ')
+                         FROM time_mentions tm WHERE tm.fact_id = f.id), ''))
     FROM facts f
     JOIN fact_evidence fe ON fe.fact_id = f.id
     JOIN documents d ON d.id = fe.document_id
     JOIN entities s ON s.id = f.subject_id
     LEFT JOIN relation_types rt ON rt.id = f.predicate_id
     LEFT JOIN entities o ON o.id = f.object_id
-    WHERE f.kb_id = '${KB}' AND f.invalidated_at IS NULL`)
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => {
-      // 边上的属性（0037）也在这一行里：金额挂在边上时，值不在 object 那一格
-      const [file, subj, pred, obj, from, quals] = l.split("");
-      return { file, subj, pred, obj, from, quals };
-    });
+    WHERE f.kb_id = ${uuidSql(KB)} AND f.invalidated_at IS NULL`)
+    .map(([file, subj, pred, obj, from, quals]) =>
+      ({ file, subj, pred, obj, from, quals }));
 
   const byDoc = new Map();
   for (const r of rows) {
@@ -211,38 +206,36 @@ function score() {
 // **不按 `name_vector|` 筛**：一对一旦裁了（治理、升级给人、随合并作废），reason 就被裁决改写
 // （`governed|…` 等），原来是哪条通道提的不留痕；按它筛，一轮跑完几乎总是 0
 function stats(queuedAt) {
-  const rows = psql(`
+  const rows = appRows(`
     WITH live AS (
       SELECT c.id, c.document_id, c.extracted_at FROM chunks c JOIN documents d ON d.id = c.document_id
-       WHERE d.kb_id = '${KB}' AND c.superseded_at IS NULL),
+       WHERE d.kb_id = ${uuidSql(KB)} AND c.superseded_at IS NULL),
     ev AS (
       SELECT l.document_id, fe.chunk_id, f.id AS fact_id, f.subject_id, f.object_id
         FROM fact_evidence fe JOIN live l ON l.id = fe.chunk_id JOIN facts f ON f.id = fe.fact_id
-       WHERE f.kb_id = '${KB}' AND f.invalidated_at IS NULL),
+       WHERE f.kb_id = ${uuidSql(KB)} AND f.invalidated_at IS NULL),
     ents AS (
       SELECT document_id, e, count(DISTINCT chunk_id) AS n FROM (
         SELECT document_id, chunk_id, subject_id AS e FROM ev
         UNION ALL SELECT document_id, chunk_id, object_id FROM ev WHERE object_id IS NOT NULL) x
        GROUP BY 1, 2)
-    SELECT concat_ws(chr(31), d.filename,
+    SELECT d.filename,
       (SELECT count(*) FROM live WHERE document_id = d.id),
       (SELECT count(*) FROM live WHERE document_id = d.id AND extracted_at IS NOT NULL),
       (SELECT count(DISTINCT fact_id) FROM ev WHERE document_id = d.id),
       (SELECT count(*) FROM ents WHERE document_id = d.id),
       (SELECT count(*) FROM ents WHERE document_id = d.id AND n > 1),
       (SELECT count(*) FROM resolution_reviews r
-        WHERE r.kb_id = '${KB}'${queuedAt ? ` AND r.created_at >= '${queuedAt}'::timestamptz` : ""}
+        WHERE r.kb_id = ${uuidSql(KB)}${queuedAt ? ` AND r.created_at >= ${sqlString(queuedAt)}` : ""}
           AND EXISTS (SELECT 1 FROM ents WHERE document_id = d.id AND e IN (r.left_id, r.right_id))),
-      coalesce((SELECT string_agg(reason || '=' || s, ' ' ORDER BY reason) FROM
-        (SELECT reason, sum(count) AS s FROM extraction_drops WHERE document_id = d.id GROUP BY reason) r), ''),
-      ${queuedAt ? `coalesce((SELECT round(extract(epoch FROM max(extracted_at) - '${queuedAt}'::timestamptz))::text FROM live WHERE document_id = d.id), '')` : "''"})
-    FROM documents d WHERE d.kb_id = '${KB}' AND d.filename IN (${DOCS.map((x) => `'${x}.html'`).join(",")})
-    ORDER BY d.filename`)
-    .split("\n")
-    .filter(Boolean);
+      COALESCE((SELECT GROUP_CONCAT(CONCAT(reason, '=', s) ORDER BY reason SEPARATOR ' ') FROM
+        (SELECT reason, SUM(count) AS s FROM extraction_drops WHERE document_id = d.id GROUP BY reason) r), ''),
+      ${queuedAt ? `COALESCE(CAST((SELECT TIMESTAMPDIFF(SECOND, ${sqlString(queuedAt)}, MAX(extracted_at)) FROM live WHERE document_id = d.id) AS CHAR), '')` : "''"}
+    FROM documents d WHERE d.kb_id = ${uuidSql(KB)}
+      AND d.filename IN (${DOCS.map((x) => sqlString(`${x}.html`)).join(",")})
+    ORDER BY d.filename`);
   const out = {};
-  for (const l of rows) {
-    const [file, chunks, extracted, facts, entities, carried, pairs, drops, secs] = l.split("\u001f");
+  for (const [file, chunks, extracted, facts, entities, carried, pairs, drops, secs] of rows) {
     out[file.replace(/\.(html|md|pdf)$/i, "")] = {
       chunks: +chunks,
       extracted: +extracted,
@@ -269,19 +262,15 @@ function stats(queuedAt) {
 // 只算这一轮排的（created_at 不早于排队那一刻）：每轮开头删实体会连带删掉这些对（外键 CASCADE），
 // 但重抽本身不清它们，不靠那条连带也不会把上一轮的对算进来。--score 没有排队时刻，算的是库里现有的
 function pairs(queuedAt) {
-  const scope = `kb_id = '${KB}' ${queuedAt ? `AND created_at >= '${queuedAt}'::timestamptz` : ""}`;
-  const [total, pending, merged, kept] = psql(`
-    SELECT concat_ws(chr(31), count(*), count(*) FILTER (WHERE status = 'pending'),
-           count(*) FILTER (WHERE status = 'merged'), count(*) FILTER (WHERE status = 'kept'))
-      FROM resolution_reviews WHERE ${scope}`)
-    .split("\u001f")
-    .map(Number);
+  const scope = `kb_id = ${uuidSql(KB)} ${queuedAt ? `AND created_at >= ${sqlString(queuedAt)}` : ""}`;
+  const [total, pending, merged, kept] = appRows(`
+    SELECT count(*), SUM(IF(status = 'pending', 1, 0)),
+           SUM(IF(status = 'merged', 1, 0)), SUM(IF(status = 'kept', 1, 0))
+      FROM resolution_reviews WHERE ${scope}`)[0].map(Number);
   const byReason = Object.fromEntries(
-    psql(`SELECT k || '=' || n FROM (SELECT split_part(coalesce(reason, '-'), '|', 1) AS k, count(*) AS n
-           FROM resolution_reviews WHERE ${scope} GROUP BY 1) x ORDER BY k`)
-      .split("\n")
-      .filter(Boolean)
-      .map((kv) => [kv.slice(0, kv.lastIndexOf("=")), +kv.slice(kv.lastIndexOf("=") + 1)]),
+    appRows(`SELECT SUBSTRING_INDEX(COALESCE(reason, '-'), '|', 1) AS k, count(*) AS n
+               FROM resolution_reviews WHERE ${scope} GROUP BY k ORDER BY k`)
+      .map(([k, n]) => [k, +n]),
   );
   console.log(`\n排给裁决的对 ${total}：待裁 ${pending} / 合并 ${merged} / 分开 ${kept}`);
   console.log(`  现在的 reason：${Object.entries(byReason).map(([k, n]) => `${k}=${n}`).join(" ") || "-"}`);
@@ -393,32 +382,32 @@ for (const f of missing) {
 }
 if (missing.length) {
   // 新传的要先解析入库，才谈得上重抽
-  while (num(`SELECT count(*) FROM documents WHERE kb_id='${KB}' AND status <> 'ready'`) > 0) await sleep(5000);
+  while (num(`SELECT count(*) FROM documents WHERE kb_id=${uuidSql(KB)} AND status <> 'ready'`) > 0) await sleep(5000);
 }
 
-const names = want.map((f) => `'${f}'`).join(",");
-const packTs = psql(
-  `SELECT coalesce(min(created_at)::text,'') FROM relation_types WHERE kb_id='${KB}'`,
+const names = want.map((f) => sqlString(f)).join(",");
+const packTs = appValue(
+  `SELECT COALESCE(CAST(MIN(created_at) AS CHAR),'') FROM relation_types WHERE kb_id=${uuidSql(KB)}`,
 );
 console.log(`=== ${stamp()} 清空（本体退回 ${packTs}）===`);
-psql(`DELETE FROM jobs WHERE kind IN ('adjudicate_entities','bootstrap_ontology','resolve_types','govern')`);
-psql(`DELETE FROM facts WHERE kb_id='${KB}'`);
-psql(`DELETE FROM entities WHERE kb_id='${KB}'`);
-psql(`DELETE FROM extraction_drops WHERE kb_id='${KB}'`);
-psql(`DELETE FROM ontology_misses WHERE kb_id='${KB}'`);
+appValue(`DELETE FROM jobs WHERE kind IN ('adjudicate_entities','bootstrap_ontology','resolve_types','govern')`);
+appValue(`DELETE FROM facts WHERE kb_id=${uuidSql(KB)}`);
+appValue(`DELETE FROM entities WHERE kb_id=${uuidSql(KB)}`);
+appValue(`DELETE FROM extraction_drops WHERE kb_id=${uuidSql(KB)}`);
+appValue(`DELETE FROM ontology_misses WHERE kb_id=${uuidSql(KB)}`);
 // 自动扩本体上一轮长出来的关系：留着就进下一轮的提示词，两轮条件不同
 // 没装本体包的库（开放图谱那条路不需要本体）：没有基准时刻，也就没有要删的
-if (packTs) psql(`DELETE FROM relation_types WHERE kb_id='${KB}' AND created_at > '${packTs}'::timestamptz + interval '1 second'`);
+if (packTs) appValue(`DELETE FROM relation_types WHERE kb_id=${uuidSql(KB)} AND created_at > DATE_ADD(${sqlString(packTs)}, INTERVAL 1 SECOND)`);
 // 会在抽取之后改本体、增派生事实的开关关掉，两轮的本体与打分口径才一样。治理开着：
 // 库生下来就开着它（0050），量的是产品本来的样子
-psql(`UPDATE knowledge_bases SET auto_extend_ontology=FALSE, auto_type_resolution=FALSE, materialize_inferences=FALSE, governance=TRUE WHERE id='${KB}'`);
-psql(`UPDATE chunks SET extracted_at=NULL WHERE document_id IN (SELECT id FROM documents WHERE kb_id='${KB}' AND filename IN (${names}))`);
-console.log(`本体 ${num(`SELECT count(*) FROM relation_types WHERE kb_id='${KB}'`)} 个关系 / ${num(`SELECT count(*) FROM entity_types WHERE kb_id='${KB}'`)} 个类`);
+appValue(`UPDATE knowledge_bases SET auto_extend_ontology=FALSE, auto_type_resolution=FALSE, materialize_inferences=FALSE, governance=TRUE WHERE id=${uuidSql(KB)}`);
+appValue(`UPDATE chunks SET extracted_at=NULL WHERE document_id IN (SELECT id FROM documents WHERE kb_id=${uuidSql(KB)} AND filename IN (${names}))`);
+console.log(`本体 ${num(`SELECT count(*) FROM relation_types WHERE kb_id=${uuidSql(KB)}`)} 个关系 / ${num(`SELECT count(*) FROM entity_types WHERE kb_id=${uuidSql(KB)}`)} 个类`);
 
 const docs = (await api("GET", `/api/v1/kbs/${KB}/documents?limit=200`)).docs.filter((d) => want.includes(d.filename));
 const endpoint = args.reprocess ? "reprocess" : "extract";
 // 墙钟从这一刻算到每篇最后一块抽完：取库的时钟，与 extracted_at 同一个钟
-const queuedAt = psql("SELECT now()::text");
+const queuedAt = appValue("SELECT CAST(NOW(6) AS CHAR)");
 if (args.known) console.log(`这一轮标 known=${args.known}：服务端的 UTOPIA_EXTRACT_KNOWN_IN_PROMPT 得对得上`);
 for (const d of docs) {
   await api("POST", `/api/v1/documents/${d.id}/${endpoint}`, {});
@@ -427,7 +416,7 @@ for (const d of docs) {
 
 // **看进展，不看总时长**：慢不算超时，卡住才算（与 run.mjs 同一条规矩）
 const live = `SELECT count(*) FROM chunks c JOIN documents d ON d.id=c.document_id
-              WHERE d.kb_id='${KB}' AND d.filename IN (${names}) AND c.superseded_at IS NULL`;
+              WHERE d.kb_id=${uuidSql(KB)} AND d.filename IN (${names}) AND c.superseded_at IS NULL`;
 let last = -1, stall = 0;
 for (;;) {
   const done = num(`${live.replace("count(*)", "count(c.extracted_at)")}`);
@@ -458,7 +447,7 @@ if (!complete) console.log(`只抽了 ${extracted}/${total} 块：这一轮不�
 // 前一个没完的会带延迟重排；更远的定时任务不算这一轮的）。进展看跑完的任务数，规矩同上：慢不算超时，卡住才算。
 // 秒数那一栏读的是 extracted_at，不受这里等多久影响
 const pendingJobs = `SELECT count(*) FROM jobs WHERE status = 'running'
-                       OR (status = 'queued' AND run_at <= now() + interval '1 minute')`;
+                       OR (status = 'queued' AND run_at <= DATE_ADD(NOW(6), INTERVAL 1 MINUTE))`;
 const settleFrom = Date.now();
 let settled = false;
 last = -1;
@@ -470,9 +459,9 @@ for (;;) {
     settled = true;
     break;
   }
-  const kinds = psql(`SELECT string_agg(kind || '×' || n, ' ' ORDER BY kind) FROM
+  const kinds = appValue(`SELECT GROUP_CONCAT(CONCAT(kind, '×', n) ORDER BY kind SEPARATOR ' ') FROM
     (SELECT kind, count(*) AS n FROM jobs WHERE status = 'running'
-        OR (status = 'queued' AND run_at <= now() + interval '1 minute') GROUP BY kind) k`);
+        OR (status = 'queued' AND run_at <= DATE_ADD(NOW(6), INTERVAL 1 MINUTE)) GROUP BY kind) k`) ?? "";
   console.log(`${stamp()} 等收尾：还有 ${left} 个任务（${kinds}）`);
   if (finished === last) {
     if (++stall > 30) { console.log("十五分钟没有任务跑完，不等了：这一轮记下的不是收尾之后的数"); break; }

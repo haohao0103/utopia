@@ -5,7 +5,6 @@
 //! 在这个租户上被抹空（长度 0），会话级状态变量也只剩 `Threads_connected` / `Uptime`。
 //! 所以这里只留行为断言——唯一的同名候选就是它，不新建实体。
 
-use sqlx::mysql::MySqlPoolOptions;
 use utopia_store::names;
 use uuid::Uuid;
 

@@ -45,7 +45,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fx> {
         .await?;
     for (id, key) in [(org_type, "organization"), (sub_type, "startup")] {
         sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
-            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
+            .bind(id).bind(kb).bind(key).bind(key)
             .execute(pool)
             .await?;
     }

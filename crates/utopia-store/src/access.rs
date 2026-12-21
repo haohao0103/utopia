@@ -128,7 +128,7 @@ pub async fn set_kb_member(
         "INSERT INTO kb_members (kb_id, user_id, role, added_by) VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE role = ?, added_by = COALESCE(kb_members.added_by, ?)",
     )
-    .bind(kb_id).bind(user_id).bind((role).clone()).bind((added_by).clone()).bind((role).clone()).bind((added_by).clone())
+    .bind(kb_id).bind(user_id).bind(role).bind((added_by).clone()).bind(role).bind((added_by).clone())
     .execute(pool)
     .await?;
     Ok(())

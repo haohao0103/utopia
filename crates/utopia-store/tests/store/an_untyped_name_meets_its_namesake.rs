@@ -7,7 +7,6 @@
 //!
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过。自建自拆，绝不碰已有的库。
 
-use sqlx::MySqlPool;
 use uuid::Uuid;
 
 #[tokio::test]

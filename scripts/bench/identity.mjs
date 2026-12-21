@@ -15,13 +15,13 @@
 //   node scripts/bench/identity.mjs --label <名字> --order forward
 //   node scripts/bench/identity.mjs --score <kb id>                # 只给已有库打分
 //
-// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_PSQL（同 recall.mjs）。
+// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_MYSQL（同 recall.mjs）。
 // 账号要能在工作区里建库。
 
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appRows, appValue, num as appNum, sqlString, uuidSql } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE = process.env.BENCH_BASE || "http://localhost:18080";
@@ -37,14 +37,7 @@ const args = Object.fromEntries(
   }, []),
 );
 
-function psql(sql) {
-  const cmd =
-    process.env.BENCH_PSQL ||
-    "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  const parts = cmd.split(" ");
-  return execFileSync(parts[0], [...parts.slice(1), sql], { encoding: "utf8", maxBuffer: 64 << 20 }).trim();
-}
-const num = (sql) => Number(psql(sql) || 0);
+const num = appNum;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stamp = () => new Date().toISOString().slice(11, 19);
 const log = (...a) => console.error(`[${stamp()}]`, ...a);
@@ -71,8 +64,9 @@ function busy(kb) {
   return num(`
     SELECT count(*) FROM jobs j
      WHERE j.status IN ('queued', 'running')
-       AND (j.payload->>'kb_id' = '${kb}'
-            OR j.payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = '${kb}'))`);
+       AND (JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.kb_id')) = '${kb}'
+            OR JSON_UNQUOTE(JSON_EXTRACT(j.payload, '$.document_id')) IN
+               (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id = ${uuidSql(kb)}))`);
 }
 
 async function settle(kb, what, limitMs = 15 * 60 * 1000) {
@@ -83,7 +77,7 @@ async function settle(kb, what, limitMs = 15 * 60 * 1000) {
   while (Date.now() - start < limitMs) {
     const pending = busy(kb);
     const extracting = num(
-      `SELECT count(*) FROM documents WHERE kb_id = '${kb}' AND graph_status IN ('queued', 'extracting')`,
+      `SELECT count(*) FROM documents WHERE kb_id = ${uuidSql(kb)} AND graph_status IN ('queued', 'extracting')`,
     );
     if (pending === 0 && extracting === 0) {
       // 连着两拍都空才算停：一个任务收尾时会排下一个（抽取 → 裁决）
@@ -136,7 +130,9 @@ async function ingestInOrder(kb, docs) {
     const content = fs.readFileSync(path.join(CORPUS, d.file), "utf8");
     await api("POST", `/kbs/${kb}/ingest`, { filename: d.file, content, doc_time: d.doc_time });
     await settle(kb, d.file);
-    const st = psql(`SELECT graph_status FROM documents WHERE kb_id = '${kb}' AND filename = '${d.file}'`);
+    const st = appValue(`SELECT graph_status FROM documents
+                          WHERE kb_id = ${uuidSql(kb)}
+                            AND filename = ${sqlString(d.file)}`);
     log(`${d.file}: ${st}`);
   }
 }
@@ -145,9 +141,9 @@ async function ingestInOrder(kb, docs) {
 
 function resolveAnchors(kb) {
   // 每条现行事实的证据：哪篇、引文、两侧解析到的**幸存者**（顺着 merged_into 走到头）与类型
-  const rows = psql(`
+  const rows = appRows(`
     WITH RECURSIVE chain(id, cur) AS (
-      SELECT id, id FROM entities WHERE kb_id = '${kb}'
+      SELECT id, id FROM entities WHERE kb_id = ${uuidSql(kb)}
       UNION ALL
       SELECT c.id, e.merged_into FROM chain c JOIN entities e ON e.id = c.cur
        WHERE e.merged_into IS NOT NULL
@@ -155,12 +151,16 @@ function resolveAnchors(kb) {
       SELECT c.id, c.cur AS survivor FROM chain c JOIN entities e ON e.id = c.cur
        WHERE e.merged_into IS NULL
     )
-    SELECT concat_ws(chr(31),
-           d.filename,
-           replace(replace(coalesce(fe.quote, ''), chr(10), ' '), chr(13), ' '),
-           coalesce(ss.survivor::text, ''), coalesce(st.key, ''), coalesce(sv.canonical_name, ''),
-           coalesce(os.survivor::text, ''), coalesce(ot.key, ''), coalesce(ov.canonical_name, ''),
-           coalesce(f.object_value->>'value', ''))
+    SELECT d.filename,
+           COALESCE(fe.quote, ''),
+           COALESCE(BIN_TO_UUID(ss.survivor), ''),
+           COALESCE(st.\`key\`, ''),
+           COALESCE(sv.canonical_name, ''),
+           COALESCE(BIN_TO_UUID(os.survivor), ''),
+           COALESCE(ot.\`key\`, ''),
+           COALESCE(ov.canonical_name, ''),
+           COALESCE(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')),
+                    JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')), '')
       FROM facts f
       JOIN fact_evidence fe ON fe.fact_id = f.id
       JOIN documents d ON d.id = fe.document_id
@@ -170,13 +170,11 @@ function resolveAnchors(kb) {
       LEFT JOIN surv os ON os.id = f.object_id
       LEFT JOIN entities ov ON ov.id = os.survivor
       LEFT JOIN entity_types ot ON ot.id = ov.type_id
-     WHERE f.kb_id = '${kb}' AND f.invalidated_at IS NULL`)
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => {
-      const [file, quote, sId, sType, sName, oId, oType, oName, value] = l.split("");
-      return { file, quote, value, sides: { subject: [sId, sType, sName], object: [oId, oType, oName] } };
-    });
+     WHERE f.kb_id = ${uuidSql(kb)} AND f.invalidated_at IS NULL`)
+    .map(([file, quote, sId, sType, sName, oId, oType, oName, value]) => ({
+      file, quote, value,
+      sides: { subject: [sId, sType, sName], object: [oId, oType, oName] },
+    }));
 
   const squash = (s) => (s || "").toLowerCase().replace(/\s+/g, "");
   const out = {};
@@ -242,12 +240,14 @@ function score(kb) {
     return { pair: `${x}/${y}`, merged: shared };
   });
 
-  const reviews = psql(`
-    SELECT concat_ws(chr(31), stage, why, n) FROM (
-      SELECT stage, split_part(coalesce(reason, ''), '|', 1) AS why, count(*) AS n
-        FROM resolution_reviews WHERE kb_id = '${kb}' AND status = 'pending'
-       GROUP BY 1, 2) r ORDER BY stage, why`)
-    .split("\n").filter(Boolean).map((l) => l.split("")).map(([stage, reason, n]) => ({ stage, reason, n: Number(n) }));
+  const reviews = appRows(`
+    SELECT stage, SUBSTRING_INDEX(COALESCE(reason, ''), '|', 1) AS why,
+           count(*) AS n
+      FROM resolution_reviews
+     WHERE kb_id = ${uuidSql(kb)} AND status = 'pending'
+     GROUP BY stage, why
+     ORDER BY stage, why`)
+    .map(([stage, reason, n]) => ({ stage, reason, n: Number(n) }));
 
   return {
     kb,
@@ -263,7 +263,8 @@ function score(kb) {
     per_entity: perEntity,
     lookalikes,
     pending_reviews: reviews,
-    entities_in_base: num(`SELECT count(*) FROM entities WHERE kb_id = '${kb}' AND merged_into IS NULL`),
+    entities_in_base: num(`SELECT count(*) FROM entities
+                            WHERE kb_id = ${uuidSql(kb)} AND merged_into IS NULL`),
     verdicts,
     _byId: byId,
   };

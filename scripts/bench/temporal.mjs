@@ -25,12 +25,12 @@
 //   node scripts/bench/temporal.mjs --label late --no-declare --reconcile
 //                                                          # 本体自己长，灌完再接受声明、对账（#341）
 //
-// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_PSQL（同 run.mjs）。
+// 环境变量：BENCH_BASE / BENCH_EMAIL / BENCH_PASSWORD / BENCH_MYSQL（同 run.mjs）。
 
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appValue, num as appNum, sqlString, uuidSql } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE = process.env.BENCH_BASE || "http://localhost:18080";
@@ -62,13 +62,7 @@ async function api(method, url, body) {
   return text ? JSON.parse(text) : null;
 }
 
-function psql(sql) {
-  const cmd =
-    process.env.BENCH_PSQL ||
-    "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  return execSync(`${cmd} "${sql.replace(/"/g, '\\"')}"`, { encoding: "utf8" }).trim();
-}
-const num = (sql) => Number(psql(sql) || 0);
+const num = appNum;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// 卡住才算超时，慢不算（与 run.mjs 同一条理由：抽取在服务端排队，驱动脚本
@@ -124,7 +118,7 @@ async function main() {
     /* 已注册，走登录 */
   }
   await api("POST", "/api/v1/auth/login", { email: EMAIL, password: PASSWORD });
-  psql(`UPDATE users SET is_admin=TRUE WHERE email='${EMAIL}'`);
+  appValue(`UPDATE users SET is_admin=TRUE WHERE email=${sqlString(EMAIL)}`);
   await api("POST", "/api/v1/auth/login", { email: EMAIL, password: PASSWORD });
 
   let kb = args.kb;
@@ -195,11 +189,11 @@ async function main() {
         });
       }
       const want = num(
-        `SELECT count(*) FROM documents WHERE kb_id='${kb}' AND deleted_at IS NULL`,
+        `SELECT count(*) FROM documents WHERE kb_id=${uuidSql(kb)} AND deleted_at IS NULL`,
       );
       await until(async () => {
         const done = num(
-          `SELECT count(*) FROM documents WHERE kb_id='${kb}' AND graph_status='done' AND deleted_at IS NULL`,
+          `SELECT count(*) FROM documents WHERE kb_id=${uuidSql(kb)} AND graph_status='done' AND deleted_at IS NULL`,
         );
         process.stderr.write(`  抽取 ${done}/${want} 篇\n`);
         return done >= want ? true : done;
@@ -210,14 +204,19 @@ async function main() {
       // （`--reconcile` 第一次就是这样报了零条）。等队列清空再记时刻
       await until(async () => {
         const busy = num(
-          `SELECT count(*) FROM jobs WHERE payload->>'kb_id'='${kb}' AND status IN ('queued','running')`,
+          `SELECT count(*) FROM jobs
+            WHERE status IN ('queued','running')
+              AND (JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id'))=${sqlString(kb)}
+                   OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) IN
+                      (SELECT BIN_TO_UUID(id) FROM documents WHERE kb_id=${uuidSql(kb)}))`,
         );
         return busy === 0 ? true : busy;
       });
       // 删除也是记录轴上的事件（#268）：墓碑留着，这一波之前的时刻仍看得见它
       for (const filename of wave.delete || []) {
-        const id = psql(
-          `SELECT id FROM documents WHERE kb_id='${kb}' AND filename='${filename}' LIMIT 1`,
+        const id = appValue(
+          `SELECT BIN_TO_UUID(id) FROM documents
+            WHERE kb_id=${uuidSql(kb)} AND filename=${sqlString(filename)} LIMIT 1`,
         );
         if (id) await api("DELETE", `/api/v1/documents/${id}`);
       }

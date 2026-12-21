@@ -9,6 +9,7 @@ use crate::io::MySqlBufExt;
 use crate::io::{ProtocolDecode, ProtocolEncode};
 use crate::net::{BufferedSocket, Socket};
 use crate::protocol::response::{EofPacket, ErrPacket, OkPacket, Status};
+use crate::protocol::statement::StmtClose;
 use crate::protocol::{Capabilities, Packet};
 use crate::{MySqlConnectOptions, MySqlDatabaseError};
 
@@ -19,6 +20,10 @@ pub struct MySqlStream<S = Box<dyn Socket>> {
     pub(super) capabilities: Capabilities,
     pub(crate) sequence_id: u8,
     pub(crate) waiting: VecDeque<Waiting>,
+    // statements prepared without caching whose `COM_STMT_CLOSE` has not been sent yet.
+    // OBProxy drops the connection when `COM_STMT_CLOSE` is pipelined right behind a large
+    // `COM_STMT_EXECUTE`, so the close is deferred until the execute response is read.
+    pub(crate) pending_stmt_close: Vec<u32>,
     pub(crate) charset: CharSet,
     pub(crate) collation: Collation,
     pub(crate) is_tls: bool,
@@ -59,6 +64,7 @@ impl<S: Socket> MySqlStream<S> {
 
         Self {
             waiting: VecDeque::new(),
+            pending_stmt_close: Vec::new(),
             capabilities,
             server_version: (0, 0, 0),
             sequence_id: 0,
@@ -105,6 +111,23 @@ impl<S: Socket> MySqlStream<S> {
             }
         }
 
+        self.flush_pending_stmt_close().await
+    }
+
+    pub(crate) async fn close_prepared_statement(&mut self, id: u32) -> Result<(), Error> {
+        self.pending_stmt_close.retain(|&pending| pending != id);
+        self.send_packet(StmtClose { statement: id }).await
+    }
+
+    async fn flush_pending_stmt_close(&mut self) -> Result<(), Error> {
+        if self.pending_stmt_close.is_empty() {
+            return Ok(());
+        }
+        for id in std::mem::take(&mut self.pending_stmt_close) {
+            self.sequence_id = 0;
+            self.write_packet(StmtClose { statement: id })?;
+        }
+        self.socket.flush().await?;
         Ok(())
     }
 
@@ -222,6 +245,7 @@ impl<S: Socket> MySqlStream<S> {
             capabilities: self.capabilities,
             sequence_id: self.sequence_id,
             waiting: self.waiting,
+            pending_stmt_close: self.pending_stmt_close,
             charset: self.charset,
             collation: self.collation,
             is_tls: self.is_tls,

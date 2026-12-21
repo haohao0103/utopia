@@ -1,6 +1,5 @@
 //! 审核阶段是执行边界：human 项必须展示给人，但绝不能被自动裁决器捞走。
 
-use sqlx::MySqlPool;
 use utopia_store::resolution::{self, ReviewStage};
 use uuid::Uuid;
 

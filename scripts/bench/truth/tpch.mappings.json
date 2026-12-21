@@ -20,7 +20,7 @@
     { "id": "urgent_orders", "label": "High priority orders", "from": "Q12 high_line_count", "gold": "SELECT count(*) FROM tpch.orders WHERE o_orderpriority IN ('1-URGENT', '2-HIGH')" },
     { "id": "customer_count", "label": "Customers", "from": "Q22 numcust", "gold": "SELECT count(*) FROM tpch.customer" },
     { "id": "customer_balance", "label": "Customer balance", "from": "Q22 totacctbal", "gold": "SELECT sum(c_acctbal) FROM tpch.customer" },
-    { "id": "positive_balance", "label": "Customer balance in credit", "from": "Q22, c_acctbal > 0", "gold": "SELECT sum(c_acctbal) FILTER (WHERE c_acctbal > 0) FROM tpch.customer", "near": "customer_balance" },
+    { "id": "positive_balance", "label": "Customer balance in credit", "from": "Q22, c_acctbal > 0", "gold": "SELECT sum(CASE WHEN c_acctbal > 0 THEN c_acctbal ELSE 0 END) FROM tpch.customer", "near": "customer_balance" },
     { "id": "inventory_value", "label": "Stock value at cost", "from": "Q11 value", "gold": "SELECT sum(ps_supplycost * ps_availqty) FROM tpch.partsupp", "note": "Two columns multiplied. A proposal summing either one on its own runs fine and is wrong." },
     { "id": "avail_qty", "label": "Units in stock", "from": "Q20", "gold": "SELECT sum(ps_availqty) FROM tpch.partsupp", "near": "inventory_value" },
     { "id": "min_supply_cost", "label": "Best supply cost", "from": "Q2", "gold": "SELECT min(ps_supplycost) FROM tpch.partsupp" },

@@ -1,6 +1,5 @@
 //! 停止标记随原文回放，模型上下文另外说明回答未完成（#934）。
 use serde_json::json;
-use sqlx::MySqlPool;
 use utopia_store::conversations::{self, TurnRecord};
 use uuid::Uuid;
 

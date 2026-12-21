@@ -13,58 +13,83 @@
 -- 几列故意不写：地址、电话、以及 *_comment 那几列里除 l_comment 外的。
 -- 真实库不会每列都有注释，而「没注释的列会被怎么处理」本身要量。
 
-SET search_path TO tpch;
+USE tpch;
 
-COMMENT ON TABLE  region   IS 'Sales regions; five rows, the top of the geography hierarchy';
-COMMENT ON COLUMN region.r_name IS 'Region name (AFRICA, AMERICA, ASIA, EUROPE, MIDDLE EAST)';
+ALTER TABLE region
+  COMMENT = 'Sales regions; five rows, the top of the geography hierarchy',
+  MODIFY COLUMN r_name CHAR(25) NOT NULL
+    COMMENT 'Region name (AFRICA, AMERICA, ASIA, EUROPE, MIDDLE EAST)';
 
-COMMENT ON TABLE  nation   IS 'Countries, each belonging to one region';
-COMMENT ON COLUMN nation.n_name      IS 'Country name, uppercase';
-COMMENT ON COLUMN nation.n_regionkey IS 'The region this country belongs to';
+ALTER TABLE nation
+  COMMENT = 'Countries, each belonging to one region',
+  MODIFY COLUMN n_name CHAR(25) NOT NULL COMMENT 'Country name, uppercase',
+  MODIFY COLUMN n_regionkey INTEGER NOT NULL COMMENT 'The region this country belongs to';
 
-COMMENT ON TABLE  supplier IS 'Suppliers of parts';
-COMMENT ON COLUMN supplier.s_nationkey IS 'Country the supplier is based in';
-COMMENT ON COLUMN supplier.s_acctbal   IS 'Account balance in USD; may be negative';
+ALTER TABLE supplier
+  COMMENT = 'Suppliers of parts',
+  MODIFY COLUMN s_nationkey INTEGER NOT NULL COMMENT 'Country the supplier is based in',
+  MODIFY COLUMN s_acctbal DECIMAL(15,2) NOT NULL
+    COMMENT 'Account balance in USD; may be negative';
 
-COMMENT ON TABLE  customer IS 'Customers placing orders';
-COMMENT ON COLUMN customer.c_nationkey  IS 'Country the customer is based in';
-COMMENT ON COLUMN customer.c_acctbal    IS 'Account balance in USD; may be negative';
-COMMENT ON COLUMN customer.c_mktsegment IS 'Market segment: AUTOMOBILE, BUILDING, FURNITURE, MACHINERY or HOUSEHOLD';
+ALTER TABLE customer
+  COMMENT = 'Customers placing orders',
+  MODIFY COLUMN c_nationkey INTEGER NOT NULL COMMENT 'Country the customer is based in',
+  MODIFY COLUMN c_acctbal DECIMAL(15,2) NOT NULL
+    COMMENT 'Account balance in USD; may be negative',
+  MODIFY COLUMN c_mktsegment CHAR(10) NOT NULL
+    COMMENT 'Market segment: AUTOMOBILE, BUILDING, FURNITURE, MACHINERY or HOUSEHOLD';
 
-COMMENT ON TABLE  part     IS 'Parts catalogue';
-COMMENT ON COLUMN part.p_mfgr        IS 'Manufacturer, Manufacturer#1..5';
-COMMENT ON COLUMN part.p_brand       IS 'Brand, Brand#11..55; a brand belongs to one manufacturer';
-COMMENT ON COLUMN part.p_type        IS 'Material and finish, space separated, e.g. PROMO BRUSHED STEEL';
-COMMENT ON COLUMN part.p_size        IS 'Nominal size, 1..50, unitless';
-COMMENT ON COLUMN part.p_container   IS 'Packaging, e.g. SM CASE, JUMBO BOX';
-COMMENT ON COLUMN part.p_retailprice IS 'List price per unit in USD';
+ALTER TABLE part
+  COMMENT = 'Parts catalogue',
+  MODIFY COLUMN p_mfgr CHAR(25) NOT NULL COMMENT 'Manufacturer, Manufacturer#1..5',
+  MODIFY COLUMN p_brand CHAR(10) NOT NULL
+    COMMENT 'Brand, Brand#11..55; a brand belongs to one manufacturer',
+  MODIFY COLUMN p_type VARCHAR(25) NOT NULL
+    COMMENT 'Material and finish, space separated, e.g. PROMO BRUSHED STEEL',
+  MODIFY COLUMN p_size INTEGER NOT NULL COMMENT 'Nominal size, 1..50, unitless',
+  MODIFY COLUMN p_container CHAR(10) NOT NULL COMMENT 'Packaging, e.g. SM CASE, JUMBO BOX',
+  MODIFY COLUMN p_retailprice DECIMAL(15,2) NOT NULL COMMENT 'List price per unit in USD';
 
-COMMENT ON TABLE  partsupp IS 'Which supplier can supply which part, and on what terms';
-COMMENT ON COLUMN partsupp.ps_availqty   IS 'Units this supplier currently holds of this part';
-COMMENT ON COLUMN partsupp.ps_supplycost IS 'What we pay this supplier per unit, USD';
+ALTER TABLE partsupp
+  COMMENT = 'Which supplier can supply which part, and on what terms',
+  MODIFY COLUMN ps_availqty INTEGER NOT NULL
+    COMMENT 'Units this supplier currently holds of this part',
+  MODIFY COLUMN ps_supplycost DECIMAL(15,2) NOT NULL
+    COMMENT 'What we pay this supplier per unit, USD';
 
-COMMENT ON TABLE  orders   IS 'Customer orders; one row per order, line detail in lineitem';
-COMMENT ON COLUMN orders.o_custkey       IS 'Customer who placed the order';
-COMMENT ON COLUMN orders.o_orderstatus   IS 'O = all lines still open, F = all lines fulfilled, P = partially fulfilled';
-COMMENT ON COLUMN orders.o_totalprice    IS 'Order total in USD, taxed and discounted, equal to the sum over its lines';
-COMMENT ON COLUMN orders.o_orderdate     IS 'Date the order was placed';
-COMMENT ON COLUMN orders.o_orderpriority IS 'Priority, 1-URGENT .. 5-LOW';
-COMMENT ON COLUMN orders.o_clerk         IS 'Clerk who took the order';
+ALTER TABLE orders
+  COMMENT = 'Customer orders; one row per order, line detail in lineitem',
+  MODIFY COLUMN o_custkey INTEGER NOT NULL COMMENT 'Customer who placed the order',
+  MODIFY COLUMN o_orderstatus CHAR(1) NOT NULL
+    COMMENT 'O = all lines still open, F = all lines fulfilled, P = partially fulfilled',
+  MODIFY COLUMN o_totalprice DECIMAL(15,2) NOT NULL
+    COMMENT 'Order total in USD, taxed and discounted, equal to the sum over its lines',
+  MODIFY COLUMN o_orderdate DATE NOT NULL COMMENT 'Date the order was placed',
+  MODIFY COLUMN o_orderpriority CHAR(15) NOT NULL COMMENT 'Priority, 1-URGENT .. 5-LOW',
+  MODIFY COLUMN o_clerk CHAR(15) NOT NULL COMMENT 'Clerk who took the order';
 
-COMMENT ON TABLE  lineitem IS 'Order lines; the fact table. One row per part on an order';
-COMMENT ON COLUMN lineitem.l_orderkey      IS 'The order this line belongs to';
-COMMENT ON COLUMN lineitem.l_partkey       IS 'The part sold on this line';
-COMMENT ON COLUMN lineitem.l_suppkey       IS 'The supplier that supplied it';
-COMMENT ON COLUMN lineitem.l_linenumber    IS 'Position of this line within its order, 1-based';
-COMMENT ON COLUMN lineitem.l_quantity      IS 'Units sold on this line';
-COMMENT ON COLUMN lineitem.l_extendedprice IS 'Line amount in USD before discount and tax: units × the part list price';
-COMMENT ON COLUMN lineitem.l_discount      IS 'Discount granted on this line as a fraction, 0.00 to 0.10';
-COMMENT ON COLUMN lineitem.l_tax           IS 'Tax rate applied to this line as a fraction, 0.00 to 0.08';
-COMMENT ON COLUMN lineitem.l_returnflag    IS 'R = returned by the customer, A = accepted, N = not yet settled';
-COMMENT ON COLUMN lineitem.l_linestatus    IS 'F = fulfilled, O = still open';
-COMMENT ON COLUMN lineitem.l_shipdate      IS 'Date the line shipped';
-COMMENT ON COLUMN lineitem.l_commitdate    IS 'Date we committed to the customer';
-COMMENT ON COLUMN lineitem.l_receiptdate   IS 'Date the customer received it; later than commitdate means late';
-COMMENT ON COLUMN lineitem.l_shipmode      IS 'Carrier mode: REG AIR, AIR, RAIL, SHIP, TRUCK, MAIL or FOB';
-COMMENT ON COLUMN lineitem.l_shipinstruct  IS 'Handling instruction on the shipment';
-COMMENT ON COLUMN lineitem.l_comment       IS 'Free-text remark typed by staff; no analytical meaning';
+ALTER TABLE lineitem
+  COMMENT = 'Order lines; the fact table. One row per part on an order',
+  MODIFY COLUMN l_orderkey INTEGER NOT NULL COMMENT 'The order this line belongs to',
+  MODIFY COLUMN l_partkey INTEGER NOT NULL COMMENT 'The part sold on this line',
+  MODIFY COLUMN l_suppkey INTEGER NOT NULL COMMENT 'The supplier that supplied it',
+  MODIFY COLUMN l_linenumber INTEGER NOT NULL
+    COMMENT 'Position of this line within its order, 1-based',
+  MODIFY COLUMN l_quantity DECIMAL(15,2) NOT NULL COMMENT 'Units sold on this line',
+  MODIFY COLUMN l_extendedprice DECIMAL(15,2) NOT NULL
+    COMMENT 'Line amount in USD before discount and tax: units × the part list price',
+  MODIFY COLUMN l_discount DECIMAL(15,2) NOT NULL
+    COMMENT 'Discount granted on this line as a fraction, 0.00 to 0.10',
+  MODIFY COLUMN l_tax DECIMAL(15,2) NOT NULL
+    COMMENT 'Tax rate applied to this line as a fraction, 0.00 to 0.08',
+  MODIFY COLUMN l_returnflag CHAR(1) NOT NULL
+    COMMENT 'R = returned by the customer, A = accepted, N = not yet settled',
+  MODIFY COLUMN l_linestatus CHAR(1) NOT NULL COMMENT 'F = fulfilled, O = still open',
+  MODIFY COLUMN l_shipdate DATE NOT NULL COMMENT 'Date the line shipped',
+  MODIFY COLUMN l_commitdate DATE NOT NULL COMMENT 'Date we committed to the customer',
+  MODIFY COLUMN l_receiptdate DATE NOT NULL
+    COMMENT 'Date the customer received it; later than commitdate means late',
+  MODIFY COLUMN l_shipmode CHAR(10) NOT NULL
+    COMMENT 'Carrier mode: REG AIR, AIR, RAIL, SHIP, TRUCK, MAIL or FOB',
+  MODIFY COLUMN l_shipinstruct CHAR(25) NOT NULL COMMENT 'Handling instruction on the shipment',
+  MODIFY COLUMN l_comment VARCHAR(44) COMMENT 'Free-text remark typed by staff; no analytical meaning';

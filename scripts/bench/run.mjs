@@ -13,12 +13,12 @@
 //   node scripts/bench/run.mjs --corpus pharma --ontology /tmp/schemaorg.ttl --label schemaorg
 //
 // 环境变量：BENCH_BASE（默认 http://localhost:18080）、BENCH_EMAIL / BENCH_PASSWORD、
-//           BENCH_PSQL（默认 docker exec … psql；本体段字符数要直接查库）。
+//           BENCH_MYSQL / BENCH_APP_DB（默认本地 OceanBase 的 utopia 库）。
 
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { appRows, appValue, num } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE = process.env.BENCH_BASE || "http://localhost:18080";
@@ -62,14 +62,8 @@ async function api(method, url, body, isForm) {
   return text ? JSON.parse(text) : null;
 }
 
-function psql(sql) {
-  const cmd =
-    process.env.BENCH_PSQL ||
-    "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  const parts = cmd.split(" ");
-  return execFileSync(parts[0], [...parts.slice(1), sql], { encoding: "utf8" }).trim();
-}
-const num = (sql) => Number(psql(sql) || 0);
+const query = (sql) => appValue(sql) ?? "";
+const uuid = (id) => `UUID_TO_BIN('${id}')`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /// **卡住才算超时，慢不算。**
@@ -132,7 +126,7 @@ async function main() {
     // 已经注册过，走登录
   }
   await api("POST", "/api/v1/auth/login", { email: EMAIL, password: PASSWORD });
-  psql("UPDATE users SET is_admin=TRUE WHERE email='" + EMAIL + "'");
+  query("UPDATE users SET is_admin=TRUE WHERE email='" + EMAIL + "'");
   await api("POST", "/api/v1/auth/login", { email: EMAIL, password: PASSWORD });
 
   const ws = (await api("GET", "/api/v1/workspaces"))[0].id;
@@ -157,7 +151,7 @@ async function main() {
   // 两者都要，别只留一个。
   const autoExtend = "auto-extend" in args;
   if (!autoExtend) {
-    psql("UPDATE knowledge_bases SET auto_extend_ontology=FALSE WHERE id='" + kb + "'");
+    query("UPDATE knowledge_bases SET auto_extend_ontology=FALSE WHERE id=" + uuid(kb));
   }
   await sleep(6000);
 
@@ -192,11 +186,10 @@ async function main() {
         // **两份向量都要等**（0050）。只等 `embedding` 的话，label 那份还没补完
         // 就开跑，短说法那一路一条都检索不到——测出来的是个半成品，而且看不出来
         const left = num(
-          "SELECT count(*) FILTER (WHERE embedding IS NULL)" +
-            " + count(*) FILTER (WHERE label_embedding IS NULL)" +
-            " FROM entity_types WHERE kb_id='" +
-            kb +
-            "'",
+          "SELECT SUM(IF(embedding IS NULL, 1, 0))" +
+            " + SUM(IF(label_embedding IS NULL, 1, 0))" +
+            " FROM entity_types WHERE kb_id=" +
+            uuid(kb),
         );
         if (left) process.stderr.write("  类向量还差 " + left + "\n");
         // 返回剩余数当进度：它在减就说明没卡住（until 看的是"有没有动"）
@@ -210,31 +203,25 @@ async function main() {
 
   const sizeNow = () => {
     const c = num(
-      "SELECT coalesce(sum(length('- '||key||coalesce(': '||nullif(description,''),''))+1),0)" +
-        " FROM entity_types WHERE kb_id='" +
-        kb +
-        "'",
+      "SELECT COALESCE(SUM(LENGTH(CONCAT('- ', `key`, COALESCE(CONCAT(': ', NULLIF(description, '')), ''))) + 1), 0)" +
+        " FROM entity_types WHERE kb_id=" + uuid(kb),
     );
     const r = num(
-      "SELECT coalesce(sum(length('- '||key||' (x)'||coalesce(': '||nullif(description,''),''))+1),0)" +
-        " FROM relation_types WHERE kb_id='" +
-        kb +
-        "' AND kind<>'attribute'",
+      "SELECT COALESCE(SUM(LENGTH(CONCAT('- ', `key`, ' (x)', COALESCE(CONCAT(': ', NULLIF(description, '')), ''))) + 1), 0)" +
+        " FROM relation_types WHERE kb_id=" + uuid(kb) + " AND kind<>'attribute'",
     );
     const a = num(
-      "SELECT coalesce(sum((length('- '||r.key||' (text)'||coalesce(': '||nullif(r.description,''),''))+1)" +
-        " * greatest(1,(SELECT count(*) FROM relation_type_domains d WHERE d.relation_type_id=r.id))),0)" +
-        " FROM relation_types r WHERE r.kb_id='" +
-        kb +
-        "' AND r.kind='attribute'",
+      "SELECT COALESCE(SUM((LENGTH(CONCAT('- ', r.`key`, ' (text)', COALESCE(CONCAT(': ', NULLIF(r.description, '')), ''))) + 1)" +
+        " * GREATEST(1, (SELECT count(*) FROM relation_type_domains d WHERE d.relation_type_id=r.id))), 0)" +
+        " FROM relation_types r WHERE r.kb_id=" + uuid(kb) + " AND r.kind='attribute'",
     );
     return {
-      classes: num("SELECT count(*) FROM entity_types WHERE kb_id='" + kb + "'"),
+      classes: num("SELECT count(*) FROM entity_types WHERE kb_id=" + uuid(kb)),
       relations: num(
-        "SELECT count(*) FROM relation_types WHERE kb_id='" + kb + "' AND kind<>'attribute'",
+        "SELECT count(*) FROM relation_types WHERE kb_id=" + uuid(kb) + " AND kind<>'attribute'",
       ),
       attributes: num(
-        "SELECT count(*) FROM relation_types WHERE kb_id='" + kb + "' AND kind='attribute'",
+        "SELECT count(*) FROM relation_types WHERE kb_id=" + uuid(kb) + " AND kind='attribute'",
       ),
       prompt_chars: c + r + a,
       prompt_tokens_est: Math.round((c + r + a) / CHARS_PER_TOKEN),
@@ -265,11 +252,11 @@ async function main() {
   // 一个多小时，期间文档数一动不动，看着就像卡死了
   await until(async () => {
     const done = num(
-      "SELECT count(*) FROM documents WHERE kb_id='" + kb + "' AND graph_status='done'",
+      "SELECT count(*) FROM documents WHERE kb_id=" + uuid(kb) + " AND graph_status='done'",
     );
     if (done >= corpus.docs.length) return true;
     const chunks = num(
-      "SELECT count(*) FROM chunks WHERE kb_id='" + kb + "' AND extracted_at IS NOT NULL",
+      "SELECT count(*) FROM chunks WHERE kb_id=" + uuid(kb) + " AND extracted_at IS NOT NULL",
     );
     process.stderr.write(`  抽取 ${chunks} 块 / ${done} 篇完成\n`);
     return chunks;
@@ -291,21 +278,16 @@ async function main() {
   // **命中 = 可接受类或它的子类。** 答案卷给的是锚（organization、place），引擎答的
   // 常常更具体（research_organization、city）——精化正是要它做的事，不是错
   const ancestors = new Map();
-  for (const l of psql(
+  for (const [c, parent] of appRows(
     "WITH RECURSIVE up(child, parent) AS (" +
       " SELECT p.child_id, p.parent_id FROM entity_type_parents p JOIN entity_types t ON t.id = p.child_id" +
-      " WHERE t.kb_id = '" +
-      kb +
-      "' UNION SELECT up.child, p.parent_id FROM up JOIN entity_type_parents p ON p.child_id = up.parent)" +
-      " SELECT c.key || '|' || pk.key FROM up JOIN entity_types c ON c.id = up.child" +
+      " WHERE t.kb_id=" + uuid(kb) +
+      " UNION SELECT up.child, p.parent_id FROM up JOIN entity_type_parents p ON p.child_id = up.parent)" +
+      " SELECT c.`key`, pk.`key` FROM up JOIN entity_types c ON c.id = up.child" +
       " JOIN entity_types pk ON pk.id = up.parent",
-  )
-    .split(String.fromCharCode(10))
-    .filter((l) => l.includes("|"))) {
-    const i = l.lastIndexOf("|");
-    const c = l.slice(0, i);
+  )) {
     if (!ancestors.has(c)) ancestors.set(c, new Set());
-    ancestors.get(c).add(l.slice(i + 1));
+    ancestors.get(c).add(parent);
   }
   const accepts = (accept, key) =>
     accept.includes(key) || [...(ancestors.get(key) ?? [])].some((a) => accept.includes(a));
@@ -327,23 +309,11 @@ async function main() {
     }
     return c;
   };
-  const split = (out) =>
-    out
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => {
-        const i = l.lastIndexOf("|");
-        return [l.slice(0, i), l.slice(i + 1)];
-      });
   const autoPairs = outcome.batch
-    ? split(
-        psql(
-          "SELECT e.canonical_name || '|' || t.key FROM entity_retypes r" +
-            " JOIN entities e ON e.id = r.entity_id JOIN entity_types t ON t.id = r.to_type_id" +
-            " WHERE r.batch_id = '" +
-            outcome.batch +
-            "'",
-        ),
+    ? appRows(
+        "SELECT e.canonical_name, t.`key` FROM entity_retypes r" +
+          " JOIN entities e ON e.id = r.entity_id JOIN entity_types t ON t.id = r.to_type_id" +
+          " WHERE r.batch_id=" + uuid(outcome.batch),
       )
     : [];
   const reviewPairs = (outcome.for_review ?? []).map((r) => [r.name, r.choice]);
@@ -356,19 +326,11 @@ async function main() {
   // **LEFT JOIN，且没有类时写 `-`**（0009）。内连接会让未分类实体整个不出现，
   // 于是它们被算进 absent——"抽取压根没抽出来"——而实际是抽出来了、只是没定类。
   // 两种失败的修法完全不同，混在一栏里这张表就白做了。
-  const rows = psql(
-    "SELECT e.canonical_name || '|' || coalesce(t.key, '-') FROM entities e" +
+  const rows = appRows(
+    "SELECT e.canonical_name, COALESCE(t.`key`, '-') FROM entities e" +
       " LEFT JOIN entity_types t ON t.id=e.type_id" +
-      " WHERE e.kb_id='" +
-      kb +
-      "' AND e.merged_into IS NULL",
-  )
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => {
-      const i = l.lastIndexOf("|");
-      return [l.slice(0, i), l.slice(i + 1)];
-    });
+      " WHERE e.kb_id=" + uuid(kb) + " AND e.merged_into IS NULL",
+  );
 
   let hit = 0;
   let miss = 0;
@@ -417,14 +379,12 @@ async function main() {
         ontology_at_resolution: atResolution,
         graph: {
           entities: num(
-            "SELECT count(*) FROM entities WHERE kb_id='" +
-              kb +
-              "' AND merged_into IS NULL",
+            "SELECT count(*) FROM entities WHERE kb_id=" + uuid(kb) +
+              " AND merged_into IS NULL",
           ),
           facts: num(
-            "SELECT count(*) FROM facts WHERE kb_id='" +
-              kb +
-              "' AND invalidated_at IS NULL",
+            "SELECT count(*) FROM facts WHERE kb_id=" + uuid(kb) +
+              " AND invalidated_at IS NULL",
           ),
         },
         resolution: {

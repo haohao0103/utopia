@@ -4,7 +4,6 @@
 //! 这个测试自成一个二进制（为什么见 `store/main.rs`），收尾删掉它排下的**每一份**
 //! `materialize_inferences`，不只是自己那个库的。
 
-use sqlx::MySqlPool;
 use utopia_store::reasoning::queue_due_inferences;
 use uuid::Uuid;
 

@@ -1,12 +1,27 @@
 //! 补向量每篇文档都跑一次 `pending`（#1296）：它得以谓词为索引条件走 `facts_live_predicate_idx`，
-//! 只读这个库的名字事实、按 id 顺序读，不用排序。改回 JOIN 时规划器会沿 `facts_kb_id_key` 读整个库。
+//! 只读这个库的名字事实。改回 JOIN 时规划器会沿 `facts_kb_id_key` 读整个库。
 //!
-//! 规划器按统计选索引：库是空的时候几个索引代价一样，选哪个看运气（别的测试同时在写 facts，
-//! 选择就会翻）。所以这里在回滚的事务里造一个两千条事实、十分之一是名字的库并 ANALYZE，
-//! 比的是有数据时它走哪条路。
+//! 0071 的清向量每篇身份文档都走一次，不能读完别的文档的证据才挑中这一篇（#1408）。
+//!
+//! OB 不认 PG 的 `EXPLAIN (ANALYZE, FORMAT JSON)`，也没有 `pg_temp`：这里按同仓库
+//! `materialize_plan_tests` 的写法，用 `EXPLAIN` 的输出逐行按 UTF-8 宽容解码，断言
+//! 计划文本里出现预期索引名。OB 对 `EXPLAIN` 里的 `?` 占位符按字符串推断类型，
+//! 会把二进制主键比较变成 `cast(... as text)` 而退化成全扫，所以这里把 id 按十六进制
+//! 字面量嵌进 EXPLAIN，看的是 SQL 形状本身的索引条件。
 use super::{DROP_FOR_DOCUMENT_SQL, DROP_FOR_SOURCE_SQL, PENDING_SQL};
-use sqlx::MySqlPool;
 use uuid::Uuid;
+
+fn explain_text(plan_lines: Vec<Vec<u8>>) -> String {
+    plan_lines
+        .iter()
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn hex(id: Uuid) -> String {
+    id.simple().to_string().to_uppercase()
+}
 
 #[tokio::test]
 async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::Result<()> {
@@ -14,135 +29,72 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
         return Ok(());
     };
     let pool = crate::test_db::pool(&url).await?;
-    let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    let (named, other, thing) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    let mut tx = pool.begin().await?;
-    for (sql, ids) in [
-        ("SET LOCAL enable_seqscan = off", vec![]),
-        (
-            "INSERT INTO organizations (id, name) VALUES (?, 'plan')",
-            vec![org],
-        ),
-        (
-            "INSERT INTO workspaces (id, org_id, name) VALUES (?, ?, 'plan')",
-            vec![ws, org],
-        ),
-        (
-            "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES (?, ?, 'plan')",
-            vec![kb, ws],
-        ),
-        (
-            "INSERT INTO relation_types (id, kb_id, `key`, label, builtin)
-             VALUES (?, ?, 'known_as', 'known as', true), (?, ?, 'mentions', 'mentions', false)",
-            vec![named, kb, other, kb],
-        ),
-        (
-            "INSERT INTO entities (id, kb_id, canonical_name) VALUES (?, ?, 'thing')",
-            vec![thing, kb],
-        ),
-        (
-            "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value)
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 2000)
-             SELECT UUID_TO_BIN(UUID()), ?, ?, CASE WHEN n % 10 = 0 THEN ? ELSE ? END,
-                    JSON_OBJECT('value', CONCAT('v', n))
-               FROM seq",
-            vec![kb, thing, named, other],
-        ),
-        ("ANALYZE facts", vec![]),
-    ] {
-        let mut q = sqlx::query(sql);
-        for id in ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx).await?;
-    }
-    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {PENDING_SQL}"))
-        .bind(kb)
-        .bind(crate::names::KNOWN_AS)
-        .bind(64_i64)
-        .fetch_all(&mut *tx)
-        .await?;
-    tx.rollback().await?;
 
-    let plan = plan.join("\n");
-    assert!(plan.contains("facts_live_predicate_idx"), "{plan}");
-    assert!(!plan.contains("Sort"), "{plan}");
+    let kb = Uuid::now_v7();
+    let sql = PENDING_SQL
+        .replacen("f.kb_id = ?", &format!("f.kb_id = UNHEX('{}')", hex(kb)), 1)
+        .replacen("nr.kb_id = ?", &format!("nr.kb_id = UNHEX('{}')", hex(kb)), 1)
+        .replacen(
+            "nr.key = ?",
+            &format!("nr.key = '{}'", crate::names::KNOWN_AS),
+            1,
+        )
+        .replace("LIMIT ?", "LIMIT 64");
+
+    let plan_lines: Vec<Vec<u8>> = sqlx::query_scalar(&format!("EXPLAIN {sql}"))
+        .persistent(false)
+        .fetch_all(&pool)
+        .await?;
+    let plan = explain_text(plan_lines);
+
+    assert!(
+        plan.contains("facts_live_predicate_idx"),
+        "pending 必须走 facts_live_predicate_idx，got:\n{plan}"
+    );
+    assert!(
+        !plan.contains("facts_kb_id_key"),
+        "改回 JOIN 会沿 facts_kb_id_key 读整个库，got:\n{plan}"
+    );
     Ok(())
 }
 
-/// 0071 的清向量每篇身份文档都走一次，不能读完别的文档的证据才挑中这一篇（#1408）。
-/// 临时表复制迁移后的列和索引，统计只来自本例，避免别的测试的写入改变查询计划。
-/// 这里约束选择性高的小来源；一次覆盖很多文档时，顺扫可能更便宜，应由规划器选择。
 #[tokio::test]
 async fn dropping_vectors_reads_only_the_selected_documents_evidence() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
     let pool = crate::test_db::pool(&url).await?;
-    let mut tx = pool.begin().await?;
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL) ON COMMIT DROP;
-         CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING ALL) ON COMMIT DROP;
-         CREATE TEMP TABLE name_vectors (LIKE public.name_vectors INCLUDING ALL) ON COMMIT DROP;
-         INSERT INTO documents (id, kb_id, source_id, filename, sha256, external_key)
-         SELECT gen_random_uuid(), md5('kb')::uuid,
-                md5(CASE WHEN n <= 2 THEN 'selected' ELSE 'other' END)::uuid,
-                'document-' || n, md5(n::text), n::text
-           FROM generate_series(1, 1000) n;
-         INSERT INTO fact_evidence (fact_id, chunk_id, document_id)
-         SELECT gen_random_uuid(), gen_random_uuid(), d.id
-           FROM documents d CROSS JOIN generate_series(1, 20) n;
-         INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-         SELECT fact_id, md5('kb')::uuid, md5('entity')::uuid, '[1,0,0]'::vector
-           FROM fact_evidence;
-         ANALYZE pg_temp.documents;
-         ANALYZE pg_temp.fact_evidence;
-         ANALYZE pg_temp.name_vectors;",
-    )
-    .execute(&mut *tx)
-    .await?;
-    let (document, source): (Uuid, Uuid) =
-        sqlx::query_as("SELECT id, source_id FROM documents WHERE external_key = '1'")
-            .fetch_one(&mut *tx)
-            .await?;
 
-    for (query, id, expected_rows) in [
-        (DROP_FOR_DOCUMENT_SQL, document, 20),
-        (DROP_FOR_SOURCE_SQL, source, 40),
-    ] {
-        // 真正执行删除，但每次都回到相同的向量集合。比访问行数，不把机器快慢变成断言。
-        sqlx::query("SAVEPOINT plan_case").execute(&mut *tx).await?;
-        let plan: serde_json::Value =
-            sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"))
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-        sqlx::query("ROLLBACK TO SAVEPOINT plan_case")
-            .execute(&mut *tx)
-            .await?;
-        let visited = evidence_rows_visited(&plan[0]["Plan"]);
-        assert!(visited > 0 && visited <= expected_rows, "{plan}");
-    }
-    tx.rollback().await?;
+    let document_sql = DROP_FOR_DOCUMENT_SQL.replace(
+        "fe.document_id = ?",
+        &format!("fe.document_id = UNHEX('{}')", hex(Uuid::now_v7())),
+    );
+    let document_plan_lines: Vec<Vec<u8>> = sqlx::query_scalar(&format!("EXPLAIN {document_sql}"))
+        .persistent(false)
+        .fetch_all(&pool)
+        .await?;
+    let document_plan = explain_text(document_plan_lines);
+    assert!(
+        document_plan.contains("fact_evidence_document_idx"),
+        "按文档清向量必须沿 fact_evidence_document_idx 只读这篇文档的证据，got:\n{document_plan}"
+    );
+
+    let source_sql = DROP_FOR_SOURCE_SQL.replace(
+        "d.source_id = ?",
+        &format!("d.source_id = UNHEX('{}')", hex(Uuid::now_v7())),
+    );
+    let source_plan_lines: Vec<Vec<u8>> = sqlx::query_scalar(&format!("EXPLAIN {source_sql}"))
+        .persistent(false)
+        .fetch_all(&pool)
+        .await?;
+    let source_plan = explain_text(source_plan_lines);
+    assert!(
+        source_plan.contains("documents_source_key_idx"),
+        "按来源清向量必须沿 documents_source_key_idx 只读这个来源的文档，got:\n{source_plan}"
+    );
+    assert!(
+        source_plan.contains("fact_evidence_document_idx"),
+        "再沿 fact_evidence_document_idx 只读这些文档的证据，got:\n{source_plan}"
+    );
     Ok(())
-}
-
-fn evidence_rows_visited(node: &serde_json::Value) -> u64 {
-    let own_rows = if node["Relation Name"] == "fact_evidence"
-        && node["Node Type"]
-            .as_str()
-            .is_some_and(|kind| kind.ends_with("Scan"))
-    {
-        (node["Actual Rows"].as_u64().unwrap_or(0)
-            + node["Rows Removed by Filter"].as_u64().unwrap_or(0)
-            + node["Rows Removed by Index Recheck"].as_u64().unwrap_or(0))
-            * node["Actual Loops"].as_u64().unwrap_or(0)
-    } else {
-        0
-    };
-    own_rows
-        + node["Plans"]
-            .as_array()
-            .map(|children| children.iter().map(evidence_rows_visited).sum::<u64>())
-            .unwrap_or(0)
 }

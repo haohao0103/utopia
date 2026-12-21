@@ -4,7 +4,6 @@ use axum::{
     Router,
 };
 use serde_json::json;
-use sqlx::MySqlPool;
 use std::sync::Arc;
 use tower::ServiceExt;
 use utopia_store::graph;

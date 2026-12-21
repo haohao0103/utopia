@@ -10,7 +10,6 @@
 //! 还有一条只有连库才验得出：两个连接的小池子也跑得完一整批，不会撞上取连接的超时。
 
 use utopia_core::Vector;
-use sqlx::mysql::MySqlPoolOptions;
 use sqlx::MySqlPool;
 use std::collections::HashSet;
 use utopia_store::resolution::{self, DescendantsMemo};
@@ -77,7 +76,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
         (employee, "employee"),
     ] {
         sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
-            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
+            .bind(id).bind(kb).bind(key).bind(key)
             .execute(pool)
             .await?;
     }

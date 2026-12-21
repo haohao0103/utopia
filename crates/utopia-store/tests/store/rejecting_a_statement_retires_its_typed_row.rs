@@ -1,7 +1,6 @@
 //! 否决一条开放陈述会排一次类型化重算（#1366）：陈述全没了的类型化行退掉，
 //! 还有别的活陈述撑着的行留着。排不进去时否决照样成功：作废已经提交，下一次对齐会重算。
 
-use sqlx::MySqlPool;
 use utopia_store::{graph, materialize, phrase_bindings};
 use uuid::Uuid;
 

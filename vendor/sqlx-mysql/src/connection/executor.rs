@@ -117,6 +117,7 @@ impl MySqlConnection {
             // to re-use this memory freely between result sets
             let mut columns = Arc::new(Vec::new());
 
+            let mut close_statement = None;
             let (mut column_names, format, mut needs_metadata) = if let Some(arguments) = arguments {
                 if persistent && self.inner.cache_statement.is_enabled() {
                     let (id, metadata) = self
@@ -145,7 +146,10 @@ impl MySqlConnection {
                         })
                         .await?;
 
-                    self.inner.stream.send_packet(StmtClose { statement: id }).await?;
+                    // defer `COM_STMT_CLOSE` until the execute response is read; OBProxy drops
+                    // the connection when it is pipelined behind a large `COM_STMT_EXECUTE`
+                    self.inner.stream.pending_stmt_close.push(id);
+                    close_statement = Some(id);
 
                     (metadata.column_names, MySqlValueFormat::Binary, false)
                 }
@@ -183,6 +187,9 @@ impl MySqlConnection {
                     }
 
                     self.inner.stream.waiting.pop_front();
+                    if let Some(id) = close_statement.take() {
+                        self.inner.stream.close_prepared_statement(id).await?;
+                    }
                     return Ok(());
                 }
 
@@ -224,6 +231,9 @@ impl MySqlConnection {
                         }
 
                         self.inner.stream.waiting.pop_front();
+                        if let Some(id) = close_statement.take() {
+                            self.inner.stream.close_prepared_statement(id).await?;
+                        }
                         return Ok(());
                     }
 

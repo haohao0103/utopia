@@ -51,7 +51,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<(Uuid, Vec<(&'static str, Uuid
     for k in keys {
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO entity_types (id, kb_id, `key`, label) VALUES (?, ?, ?, ?)")
-            .bind(id).bind(kb).bind((k).clone()).bind((k).clone())
+            .bind(id).bind(kb).bind(k).bind(k)
             .execute(pool)
             .await?;
         ids.push((k, id));

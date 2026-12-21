@@ -1,5 +1,4 @@
 //! 签名的陈述数和例句名额不随证据条数增长。
-use sqlx::MySqlPool;
 use utopia_store::{graph, phrase_bindings};
 use uuid::Uuid;
 

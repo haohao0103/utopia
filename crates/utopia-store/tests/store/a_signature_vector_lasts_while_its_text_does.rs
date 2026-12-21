@@ -1,6 +1,5 @@
 //! 签名向量的缓存（#1097，0110）：按 (库, 模型, 哈希) 取回；一轮收尾删掉这一轮不再出现的
 //! 文本和别的模型嵌的行，别的库的不碰。
-use sqlx::MySqlPool;
 use utopia_store::signature_vectors;
 use utopia_store::test_db::padded_vec;
 use uuid::Uuid;

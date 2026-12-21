@@ -1418,7 +1418,7 @@ pub async fn create_described(
         "INSERT INTO entities (id, kb_id, type_id, canonical_name, description, specific_type, attrs)
          VALUES (?, ?, NULL, ?, ?, left(?, 80), CAST('{}' AS JSON))",
     )
-    .bind(id).bind(kb_id).bind((description).clone()).bind((description).clone()).bind(kind_word.map(str::trim).filter(|k| !k.is_empty()))
+    .bind(id).bind(kb_id).bind(description).bind(description).bind(kind_word.map(str::trim).filter(|k| !k.is_empty()))
     .execute(pool)
     .await?;
     Ok(id)
@@ -2779,7 +2779,7 @@ pub async fn put_verdict(
          VALUES (?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE same = ?, confidence = ?, model = ?, created_at = now(6)",
     )
-    .bind(kb_id).bind(pair_key).bind((same).clone()).bind((confidence).clone()).bind((model).clone()).bind((same).clone()).bind((confidence).clone()).bind((model).clone())
+    .bind(kb_id).bind(pair_key).bind((same).clone()).bind((confidence).clone()).bind(model).bind((same).clone()).bind((confidence).clone()).bind(model)
     .execute(pool)
     .await?;
     Ok(())

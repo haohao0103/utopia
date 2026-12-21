@@ -71,7 +71,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
                  (id, kb_id, `key`, label, temporal, functional, inverse_functional, is_asymmetric)
              VALUES (?, ?, ?, ?, 'state', ?, ?, ?)",
         )
-        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(functional).bind(inverse).bind(asymmetric)
+        .bind(id).bind(kb).bind(key).bind(key).bind(functional).bind(inverse).bind(asymmetric)
         .execute(pool)
         .await?;
     }

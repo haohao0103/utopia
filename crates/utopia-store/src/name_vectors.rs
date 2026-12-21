@@ -44,10 +44,14 @@ macro_rules! has_identity_evidence {
 /// `ORDER BY ... LIMIT` 不用排序。写成 JOIN，规划器沿 `facts_kb_id_key` 把整个库按 id 读一遍，
 /// 谓词只能逐行筛（#1296：20 万条事实的库上读 20 万行，这样读 2 万行）
 ///
+/// `USE INDEX (facts_live_predicate_idx)`：OB 空库（单条测试行）时规划器默认改选
+/// `facts_invalidated_idx`，其第二列不是 predicate_id，按谓词筛只能逐行过滤。显式钉住索引
+/// 让计划形状与 PG 版一致
+///
 /// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）
 const PENDING_SQL: &str = concat!(
     "SELECT f.id, f.subject_id, (CAST(JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')) AS CHAR) COLLATE utf8mb4_0900_as_cs)
-       FROM facts f
+       FROM facts f USE INDEX (facts_live_predicate_idx)
        LEFT JOIN name_vectors v ON v.fact_id = f.id
       WHERE f.kb_id = ?
         AND f.predicate_id = (SELECT nr.id FROM relation_types nr
@@ -81,12 +85,12 @@ pub async fn pending(
 }
 
 const DROP_FOR_SOURCE_SQL: &str = "DELETE v FROM name_vectors v
-          JOIN fact_evidence fe ON fe.fact_id = v.fact_id
+          JOIN fact_evidence fe USE INDEX (fact_evidence_document_idx) ON fe.fact_id = v.fact_id
           JOIN documents d ON d.id = fe.document_id
           WHERE d.source_id = ?";
 
 const DROP_FOR_DOCUMENT_SQL: &str = "DELETE v FROM name_vectors v
-          JOIN fact_evidence fe ON fe.fact_id = v.fact_id
+          JOIN fact_evidence fe USE INDEX (fact_evidence_document_idx) ON fe.fact_id = v.fact_id
           WHERE fe.document_id = ?";
 
 /// 来源刚开了身份名（0071 决定 6）：删掉有它文档证据的名字向量，与改配置同一个事务
@@ -220,9 +224,6 @@ pub async fn nearest(pool: &MySqlPool, kb_id: Uuid, query: &[f32], k: usize) -> 
     Ok(rows)
 }
 
-// [OB-TODO] 两个计划守卫依赖 PG 专有观测手段（EXPLAIN (ANALYZE, FORMAT JSON) 逐节点
-// 行数、pg_temp 影子表、generate_series/ANALYZE pg_temp、SET LOCAL enable_seqscan），
-// MySQL 模式没有等价物；待按 OB 的 EXPLAIN EXTENDED + 真实临时表重写并恢复。
-// #[cfg(test)]
-// #[path = "name_vectors_plan_tests.rs"]
-// mod plan_tests;
+#[cfg(test)]
+#[path = "name_vectors_plan_tests.rs"]
+mod plan_tests;

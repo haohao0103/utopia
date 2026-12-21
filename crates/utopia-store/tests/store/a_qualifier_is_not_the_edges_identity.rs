@@ -3,7 +3,6 @@
 //! 同一条边再听到一次带了金额的，是同一条边补上金额；同一条边两次金额打架，
 //! 先写者留着、报冲突，不覆盖。声明那一侧：只有本库的属性能当限定项，自己不行。
 
-use sqlx::MySqlPool;
 use utopia_store::graph::QualifierWrite;
 use uuid::Uuid;
 

@@ -1,5 +1,4 @@
 //! Required-DB acceptance for the unreleased RSS discovery contract.
-use sqlx::MySqlPool;
 
 #[tokio::test]
 async fn rss_has_one_observation_table_and_typed_source_activation() -> anyhow::Result<()> {

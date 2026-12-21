@@ -83,7 +83,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
             "INSERT INTO relation_types (id, kb_id, `key`, label, temporal, is_transitive)
              VALUES (?, ?, ?, ?, ?, TRUE)",
         )
-        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(temporal)
+        .bind(id).bind(kb).bind(key).bind(key).bind(temporal)
         .execute(pool)
         .await?;
     }

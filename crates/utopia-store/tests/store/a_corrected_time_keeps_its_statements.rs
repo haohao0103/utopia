@@ -57,7 +57,7 @@ async fn a_corrected_time_keeps_its_statements() -> anyhow::Result<()> {
                 "INSERT INTO entity_types (id, kb_id, `key`, label, color, shape)
                  VALUES (?, ?, ?, ?, '#7fd0ff', 'circle')",
             )
-            .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
+            .bind(id).bind(kb).bind(key).bind(key)
             .execute(&pool)
             .await?;
         }

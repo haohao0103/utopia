@@ -3,7 +3,7 @@
 //! `claim_one` 认领的是全库的任务，所以这两条放在一百年前，排在库里别的一切前面。
 
 use super::claim_one;
-use sqlx::{Connection, MySqlConnection, MySqlPool};
+use sqlx::{Connection, MySqlConnection};
 
 #[tokio::test]
 async fn a_later_intake_job_is_claimed_before_an_earlier_extraction() -> anyhow::Result<()> {

@@ -1383,16 +1383,18 @@ async fn record_conflict_tx(
 ) -> AppResult<bool> {
     // 人已经裁过「两个都留着」的，不因为两行后来被改写（换了 id）就再问一遍：
     // 顺着 supersedes 往上找两行的前身，那一对裁过就不记（#679 第三轮评审）
+    // 锚点要显式 CAST(? AS BINARY(16))：OB 上递归 CTE 的裸绑定参数会被推成别的类型，
+    // UNION 不报错，但跟 BINARY(16) 列比较时永远不命中，去重静默失效
     let inserted = sqlx::query(
         "INSERT IGNORE INTO fact_conflicts (id, kb_id, old_fact_id, new_fact_id, reason)
          SELECT ?, ?, ?, ?, ?
          WHERE NOT EXISTS (
              WITH RECURSIVE a(id) AS (
-                     SELECT ?
+                     SELECT CAST(? AS BINARY(16))
                      UNION SELECT f.supersedes FROM facts f JOIN a ON f.id = a.id
                       WHERE f.supersedes IS NOT NULL),
                  b(id) AS (
-                     SELECT ?
+                     SELECT CAST(? AS BINARY(16))
                      UNION SELECT f.supersedes FROM facts f JOIN b ON f.id = b.id
                       WHERE f.supersedes IS NOT NULL)
              SELECT 1 FROM fact_conflicts c

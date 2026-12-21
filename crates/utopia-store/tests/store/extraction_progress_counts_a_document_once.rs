@@ -22,7 +22,7 @@ async fn document(
         "INSERT INTO documents (id, kb_id, filename, sha256, status, graph_status, deleted_at)
          VALUES (?, ?, ?, ?, 'ready', ?, CASE WHEN ? THEN now(6) END)",
     )
-    .bind(Uuid::now_v7()).bind(kb).bind((name).clone()).bind((name).clone()).bind(graph_status).bind(deleted)
+    .bind(Uuid::now_v7()).bind(kb).bind(name).bind(name).bind(graph_status).bind(deleted)
     .execute(pool)
     .await?;
     Ok(())

@@ -31,11 +31,11 @@ axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "fs", "set-header"] }
 sqlx = { version = "0.8", default-features = false, features = [
-    # 本体的库是 OB（MySQL 模式）。postgres 只剩问数引擎那一条外部数据源
-    # （query_engine::postgres）在用——那是连用户的 PG 数仓，不是本体的存储。
+    # 本体及应用存储只使用 OceanBase（MySQL 模式）。PostgreSQL feature 只在
+    # utopia-server 开启，供 query_engine::postgres 连接外部数仓。
     # bigdecimal 是 DECIMAL 唯一的读法——驱动把 DECIMAL 同时挡在 f64 和 String
     # 之外（"floating-point numbers have different semantics"），没有它金额列会整列变 null
-    "runtime-tokio", "tls-rustls", "postgres", "mysql", "bigdecimal", "uuid", "chrono", "json", "migrate", "macros",
+    "runtime-tokio", "tls-rustls", "mysql", "bigdecimal", "uuid", "chrono", "json", "migrate", "macros",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -111,12 +111,18 @@ debug = 1
 lto = "thin"
 strip = true
 
-# sqlx-mysql 的本地补丁，**升级 sqlx 时必须重新打**（改动只有一处，见
-# `vendor/sqlx-mysql/src/protocol/response/err.rs`）：错误包的消息按 lossy 解码。
+# sqlx-mysql 的本地补丁，**升级 sqlx 时必须重新打**（改动有两处）：
 #
-# OB 的 1062 把唯一键的值原样写进消息，键里有 binary(16) 列（kb_id / user_id /
-# document_id……）时那段是原始字节、并不保证是合法 UTF-8。上游用严格校验，整包会
-# 炸成 `invalid utf-8 sequence …`：1062 没了，`is_unique_violation()` 恒为 false，
-# 去重 / 冲突语义（AppError::Conflict、幂等摄入）在 OB 上直接失效。
+# 1. `vendor/sqlx-mysql/src/protocol/response/err.rs`：错误包的消息按 lossy 解码。
+#    OB 的 1062 把唯一键的值原样写进消息，键里有 binary(16) 列（kb_id / user_id /
+#    document_id……）时那段是原始字节、并不保证是合法 UTF-8。上游用严格校验，整包会
+#    炸成 `invalid utf-8 sequence …`：1062 没了，`is_unique_violation()` 恒为 false，
+#    去重 / 冲突语义（AppError::Conflict、幂等摄入）在 OB 上直接失效。
+#
+# 2. `vendor/sqlx-mysql/src/connection/{executor,stream,tls}.rs`：非缓存的预编译语句
+#    （`.persistent(false)`）不再把 `COM_STMT_CLOSE` 紧跟在 `COM_STMT_EXECUTE` 后面发，
+#    而是等执行响应读完（或下一条命令前 `wait_until_ready`）再关。OBProxy 在大参数
+#    （如几千字节的 JSON 数组）的 EXECUTE 后紧挨着收到 CLOSE 会静默断开连接，客户端
+#    读到 EOF。
 [patch.crates-io]
 sqlx-mysql = { path = "vendor/sqlx-mysql" }

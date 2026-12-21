@@ -96,7 +96,7 @@ async fn a_viewer_never_sees_a_credential() -> anyhow::Result<()> {
             sqlx::query(
                 "INSERT INTO sources (id, kb_id, kind, name, config) VALUES (?, ?, ?, ?, ?)",
             )
-            .bind(Uuid::now_v7()).bind(kb).bind((kind).clone()).bind((kind).clone()).bind(config)
+            .bind(Uuid::now_v7()).bind(kb).bind(kind).bind(kind).bind(config)
             .execute(&pool)
             .await?;
         }

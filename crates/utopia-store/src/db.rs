@@ -39,16 +39,8 @@ pub const MDL_WAIT_TIMEOUT_SECS: u32 = 5;
 pub const GROUP_CONCAT_MAX_LEN: u64 = 64 * 1024 * 1024;
 
 pub async fn connect(database_url: &str, max_connections: Option<u32>) -> anyhow::Result<MySqlPool> {
-    let max = max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS).max(2);
-    let pool = MySqlPoolOptions::new()
-        .max_connections(max)
-        // 取不到连接时早点响亮地失败，而不是把请求悬在默认的 30 秒上——
-        // 池子配小了要看得出来是池子的问题
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(database_url)
-        .await?;
-    tracing::info!(max_connections = max, "数据库连接池已建立");
-    Ok(pool)
+    // 兼容旧调用方，但不能绕过 OB 的会话排序规则、UTC 与锁等待设置。
+    connect_mysql(database_url, max_connections).await
 }
 
 /// 每条连接建立后要固定下来的会话状态。生产（[`connect_mysql`]）与测试
@@ -169,14 +161,13 @@ pub async fn connect_mysql(
 }
 
 pub async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
-    sqlx::migrate!("../../migrations").run(pool).await?;
-    Ok(())
+    // OB 不支持 sqlx 默认的 GET_LOCK；所有入口必须共用 OB 迁移互斥锁。
+    migrate_mysql(pool).await
 }
 
 /// 在 OceanBase 上跑迁移。
 ///
-/// `sqlx::migrate!` 的校验和与 PG 版迁移脚本绑定；迁移脚本重写（阶段 1）完成后
-/// 才能真正在 OB 上跑通。
+/// 已应用脚本的校验和必须保持稳定；OB 兼容性补丁以新的前向迁移追加。
 ///
 /// **sqlx 自带的迁移锁在 OB 上不能用**：MySQL 迁移器的 `lock()` 发的是
 /// `SELECT GET_LOCK(?, -1)`，OB 实测报 `1235 Not supported feature or function`

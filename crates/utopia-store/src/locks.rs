@@ -20,8 +20,9 @@ use sqlx::{MySql, MySqlPool, Transaction};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
-/// 阻塞等锁的上限：等的是同库的另一次重算/治理，超过它就答忙，不抱连接无限排
-const WAIT_TIMEOUT_US: i64 = 10_000_000;
+/// 阻塞等锁的上限：等的是同库的另一次重算/治理，超过它就答忙，不抱连接无限排。
+/// 远端 OB 下一笔带多步查询的事务可能超过 10 秒，排在其后的等待要留够窗口
+const WAIT_TIMEOUT_US: i64 = 30_000_000;
 /// try 锁里补建行时的等待上限：撞未提交插入立即让路（1205 → None），不是给人等的
 const TRY_INSERT_TIMEOUT_US: i64 = 200_000;
 

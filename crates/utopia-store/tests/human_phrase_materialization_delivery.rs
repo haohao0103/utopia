@@ -1,6 +1,6 @@
 //! Isolated delivery regression; no production job kind or HTTP route is registered.
 use serde_json::json;
-use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
+use sqlx::MySqlPool;
 use std::time::{Duration, Instant};
 use utopia_store::{jobs, materialize, phrase_bindings};
 use uuid::Uuid;

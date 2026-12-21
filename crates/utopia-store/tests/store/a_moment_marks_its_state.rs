@@ -162,7 +162,7 @@ impl Base {
                      CASE WHEN ? IS NULL THEN NULL ELSE 'A' END,
                      ?, CASE WHEN ? IS NULL THEN NULL ELSE ? END)",
         )
-        .bind(id).bind(self.kb).bind(self.lin).bind(object).bind(phrase).bind((from).clone()).bind((from).clone()).bind((precision).clone()).bind((from).clone()).bind((to).clone()).bind((to).clone()).bind((precision).clone())
+        .bind(id).bind(self.kb).bind(self.lin).bind(object).bind(phrase).bind((from).clone()).bind((from).clone()).bind(precision).bind((from).clone()).bind((to).clone()).bind((to).clone()).bind(precision)
         .execute(&self.pool)
         .await?;
         Ok(id)

@@ -9,10 +9,14 @@ import { execFileSync } from "node:child_process";
 export const BASE = process.env.BENCH_BASE || "http://127.0.0.1:8322";
 export const EMAIL = process.env.BENCH_EMAIL || "bench@test.local";
 export const PASSWORD = process.env.BENCH_PASSWORD || "benchbench123";
-const PSQL = process.env.BENCH_PSQL || "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-/// 应用库与语料库都不是 BENCH_PSQL 里写的那个：**测量台跑在自己的库上**
-/// （bench/README 的第一条规则），而 BENCH_PSQL 与 govern.mjs 共用，指着开发库
-export const APP_DB = process.env.BENCH_APP_DB || "utopia_mapbench";
+const MYSQL = process.env.BENCH_MYSQL ||
+  "mysql --no-defaults --host=127.0.0.1 --port=2881 --user=utopia";
+const MYSQL_PASSWORD = process.env.BENCH_MYSQL_PASSWORD ??
+  process.env.BENCH_DB_PASSWORD ??
+  (process.env.BENCH_MYSQL ? undefined : "utopia");
+/// `onDb()` 未显式给库时使用。测量台应通过 BENCH_APP_DB 指向本轮服务端使用的库；
+/// 默认与 docker-compose 的本地 OceanBase 服务一致。
+export const APP_DB = process.env.BENCH_APP_DB || process.env.BENCH_DB || "utopia";
 
 export function parseArgs(argv) {
   return Object.fromEntries(
@@ -48,31 +52,63 @@ export async function login() {
   }
 }
 
-/// 把命令行里的 `-d <库>` 换成指定的库；命令行里本来没写 `-d`（PGDATABASE 那种写法）
-/// 就插在 SQL 前面——**不能是「换不到就算了」**：那样每条 onDb() 都落到命令的默认库，
-/// 而 DROP SCHEMA 与模型写的 SQL 都走 onDb()
-function withDb(cmdline, db) {
-  const parts = cmdline.split(" ");
-  const i = parts.indexOf("-d");
-  if (i >= 0 && i + 1 < parts.length) parts[i + 1] = db;
-  else parts.splice(parts.length - 1, 0, "-d", db);
-  return parts.join(" ");
-}
-function run(cmdline, sql) {
-  const parts = cmdline.split(" ");
+function run(db, sql, timeoutMs = 0) {
+  const args = [
+    "--batch", "--skip-column-names", "--default-character-set=utf8mb4",
+    "--connect-timeout=5",
+  ];
+  if (db) args.push(db);
+  const env = { ...process.env };
+  if (MYSQL_PASSWORD !== undefined) env.MYSQL_PWD = MYSQL_PASSWORD;
+  const prefix = "SET SESSION time_zone='+00:00';" +
+    "SET SESSION lock_wait_timeout=5;" +
+    "SET NAMES utf8mb4 COLLATE utf8mb4_0900_as_cs;" +
+    "SET SESSION group_concat_max_len=67108864;" +
+    "SET SESSION autocommit=1;" +
+    (timeoutMs ? `SET SESSION max_execution_time=${Number(timeoutMs)};` : "");
+  // SQL 走 stdin：不受命令行长度限制，也不需要把用户/语料内容拼进 shell 参数。
   // stderr 收进异常里，不直接漏到终端：跑不通的 SQL 是 `value()` 的正常返回值
-  // （broken 那一栏），不该在报告里刷一屏 ERROR
-  return execFileSync(parts[0], [...parts.slice(1), sql], {
-    encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  // （broken 那一栏），不该在报告里刷一屏 ERROR。
+  return execFileSync("/bin/sh", ["-c", `${MYSQL} "$@"`, "sh", ...args], {
+    encoding: "utf8", maxBuffer: 64 << 20, input: prefix + sql, env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
-export const psql = (sql) => run(withDb(PSQL, APP_DB), sql);
-export const onDb = (db, sql) => run(withDb(PSQL, db), sql);
-export const num = (sql) => Number(psql(sql) || 0);
 
-// psql 默认把 NULL 与空字符串都印成空字段；Number("") 却是 0，
-// 让没有数的字段命中零值真值。两条读数路径都先排除空白，真实的 0 照常读。
-const numericField = (field) => field.trim() === "" ? undefined : Number(field);
+// mysql batch 模式会转义字段里的 tab、换行和反斜杠，因此真实换行只分隔数据行。
+// 必须先按行/列切分，再反转义；否则文本中的换行仍会破坏后续解析。
+function decodeField(field) {
+  if (field === "NULL") return null;
+  const escapes = { "0": "\0", b: "\b", n: "\n", r: "\r", t: "\t", Z: "\x1a", "\\": "\\" };
+  return field.replace(/\\(.)/gs, (all, c) => Object.hasOwn(escapes, c) ? escapes[c] : all);
+}
+
+/// 返回全部数据行；每列是已反转义的字符串，SQL NULL 为 null。
+export function queryRows(db, sql, timeoutMs = 0) {
+  const out = run(db, sql, timeoutMs);
+  if (out === "") return [];
+  const lines = out.endsWith("\n") ? out.slice(0, -1).split("\n") : out.split("\n");
+  return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line)
+    .map((line) => line.split("\t").map(decodeField));
+}
+
+/// 第一行第一列；无行或 SQL NULL 都返回 null。需要区分时使用 queryRows()。
+export function onDb(db, sql, timeoutMs = 0) {
+  return queryRows(db, sql, timeoutMs)[0]?.[0] ?? null;
+}
+
+export const appRows = (sql) => queryRows(APP_DB, sql);
+export const appValue = (sql) => onDb(APP_DB, sql);
+export const num = (sql) => Number(appValue(sql) ?? 0);
+
+/// SQL 字符串字面量。MySQL 默认把反斜杠当转义符，不能只替换单引号。
+export const sqlString = (value) =>
+  `'${String(value).replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+export const uuidSql = (id) => `UUID_TO_BIN(${sqlString(id)})`;
+
+// Number("") 是 0，会让没有数的字段命中零值真值。NULL、空字符串和纯空白都先排除，
+// 真实的 0 照常读取。
+const numericField = (field) => field == null || field.trim() === "" ? undefined : Number(field);
 
 /// 一条 SQL 第一行里的所有数字。
 ///
@@ -82,10 +118,9 @@ const numericField = (field) => field.trim() === "" ? undefined : Number(field);
 /// 头一轮基线上五道题栽在这里，全被记成「数对了但 SQL 不对」。
 export function firstRow(db, sql) {
   try {
-    const out = onDb(db, `SET statement_timeout = '20s'; ${sql}`);
-    const first = out.split("\n").map((l) => l.trim()).filter((l) => l !== "" && l !== "SET")[0];
+    const first = queryRows(db, sql, 20000)[0];
     if (first === undefined) return { empty: true };
-    const ns = first.split("|").map(numericField).filter((n) => Number.isFinite(n));
+    const ns = first.map(numericField).filter((n) => Number.isFinite(n));
     return { ns };
   } catch (e) {
     return { error: String(e.stderr || e.message).split("\n").filter((l) => l.trim())[0]?.slice(0, 120) };
@@ -96,12 +131,9 @@ export function firstRow(db, sql) {
 /// 判模型跑过的 SQL 用 [`firstRow`]。
 export function value(db, sql) {
   try {
-    const out = onDb(db, `SET statement_timeout = '20s'; ${sql}`);
-    // **命令标签也走 stdout。** `SET statement_timeout` 先打一行 `SET`，
-    // 而 -tA 下数据行不带标签——不滤掉它，每条读到的第一行都是 `SET`
-    const first = out.split("\n").map((l) => l.trim()).filter((l) => l !== "" && l !== "SET")[0];
+    const first = queryRows(db, sql, 20000)[0];
     if (first === undefined) return { empty: true };
-    const n = numericField(first.split("|")[0]);
+    const n = numericField(first[0]);
     return n === undefined ? { empty: true } : { n };
   } catch (e) {
     return { error: String(e.stderr || e.message).split("\n").filter((l) => l.trim())[0]?.slice(0, 120) };

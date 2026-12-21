@@ -1,4 +1,3 @@
-use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
 use std::time::Duration;
 use utopia_ingest::{ChunkPiece, Provenance};
 use uuid::Uuid;

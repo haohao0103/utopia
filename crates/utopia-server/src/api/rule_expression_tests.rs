@@ -139,7 +139,7 @@ async fn expression_operands_round_trip_and_execute_through_authenticated_routes
             .into_iter().map(|key| (key,Uuid::now_v7())).collect();
         for (key, datatype) in [("amount","text"),("channel","number"),("recorded_on","date"),("paid_amount","number"),("channel_name","text"),("recorded_month","date"),("eligible","text")] {
             sqlx::query("INSERT INTO relation_types(id,kb_id,`key`,label,kind,datatype) VALUES(?,?,?,?,'attribute',?)")
-                .bind(fields[key]).bind(kb).bind((key).clone()).bind((key).clone()).bind(datatype).execute(&pool).await?;
+                .bind(fields[key]).bind(kb).bind(key).bind(key).bind(datatype).execute(&pool).await?;
         }
         let mut conversion_facts = std::collections::HashMap::new();
         for (key,value) in [("amount",json!("12550")),("channel",json!(1)),("recorded_on",json!("2024-03-01T00:30:00+08:00"))] {

@@ -6,7 +6,7 @@
 //   - 同一份文档跑几遍，每句话的结果一不一样；
 //   - token（服务端日志的 llm usage 行）。
 //
-//   BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+//   BENCH_BASE=http://127.0.0.1:1524 BENCH_MYSQL="mysql --host=... --user=..." \
 //   BENCH_SERVER_LOG=/path/to/server.log \
 //   node scripts/bench/timewords.mjs --db utopia_bench4 [--runs 3] [--out file.json]
 //
@@ -14,7 +14,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BASE, api, login, cookieHeader, parseArgs, log, onDb, sleep } from "./lib.mjs";
+import {
+  BASE, api, login, cookieHeader, parseArgs, log, onDb, queryRows,
+  sleep, sqlString, uuidSql,
+} from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = parseArgs(process.argv);
@@ -24,7 +27,6 @@ const LOG = process.env.BENCH_SERVER_LOG;
 if (!DB) { console.error("--db <bench database> 是必须的"); process.exit(2); }
 const corpus = JSON.parse(fs.readFileSync(path.join(HERE, "truth", "timewords.json"), "utf8"));
 const q = (sql) => onDb(DB, sql);
-const esc = (s) => String(s).replace(/'/g, "''");
 
 async function run(n) {
   const ws = (await api("GET", "/api/v1/workspaces"))[0];
@@ -40,7 +42,8 @@ async function run(n) {
   let documentsReady = false;
   for (let i = 0; i < 60; i++) {
     await sleep(3000);
-    if (q(`SELECT count(*) FROM documents WHERE kb_id='${KB}' AND status<>'ready'`) === "0") {
+    if (Number(q(`SELECT count(*) FROM documents
+                   WHERE kb_id=${uuidSql(KB)} AND status<>'ready'`)) === 0) {
       documentsReady = true;
       break;
     }
@@ -53,8 +56,14 @@ async function run(n) {
   let extractionReady = false;
   for (let i = 0; i < 240; i++) {
     await sleep(5000);
-    const pending = q(`SELECT count(*) FROM jobs WHERE status IN ('queued','running') AND kind IN ('extract_document','resolve_time','process_document') AND (payload->>'kb_id'='${KB}' OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id='${KB}'))`);
-    if (pending === "0" && i > 3) {
+    const pending = q(`SELECT count(*) FROM jobs
+                        WHERE status IN ('queued','running')
+                          AND kind IN ('extract_document','resolve_time','process_document')
+                          AND (JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id'))=${sqlString(KB)}
+                               OR JSON_UNQUOTE(JSON_EXTRACT(payload, '$.document_id')) IN
+                                  (SELECT BIN_TO_UUID(id) FROM documents
+                                    WHERE kb_id=${uuidSql(KB)}))`);
+    if (Number(pending) === 0 && i > 3) {
       extractionReady = true;
       break;
     }
@@ -64,14 +73,20 @@ async function run(n) {
   // 每句话：这篇文档里出处引文含 key 的开放陈述
   const rows = [];
   for (const d of corpus.docs) for (const e of d.expect) {
-    const facts = JSON.parse(q(`SELECT coalesce(json_agg(json_build_object(
-        'from', f.valid_from, 'to', f.valid_to, 'grade', f.valid_from_grade,
-        'attested', f.attested_from, 'recorded', f.recorded_at,
-        'mentions', (SELECT count(*) FROM time_mentions m WHERE m.fact_id = f.id),
-        'phrase', f.phrase)), '[]')
-      FROM facts f JOIN fact_evidence fe ON fe.fact_id = f.id JOIN documents doc ON doc.id = fe.document_id
-     WHERE f.kb_id='${KB}' AND f.layer='open' AND f.invalidated_at IS NULL
-       AND doc.filename='${esc(d.filename)}' AND fe.quote LIKE '%${esc(e.key)}%'`));
+    const facts = queryRows(DB, `
+      SELECT f.valid_from, f.valid_to, f.valid_from_grade,
+             f.attested_from, f.recorded_at,
+             (SELECT count(*) FROM time_mentions m WHERE m.fact_id = f.id),
+             f.phrase
+        FROM facts f
+        JOIN fact_evidence fe ON fe.fact_id = f.id
+        JOIN documents doc ON doc.id = fe.document_id
+       WHERE f.kb_id=${uuidSql(KB)} AND f.layer='open' AND f.invalidated_at IS NULL
+         AND doc.filename=${sqlString(d.filename)}
+         AND fe.quote LIKE ${sqlString(`%${e.key}%`)}`)
+      .map(([from, to, grade, attested, recorded, mentions, phrase]) => ({
+        from, to, grade, attested, recorded, mentions: Number(mentions), phrase,
+      }));
     const day = (t) => (t ? String(t).slice(0, 10) : null);
     const within = (t, range) => !!t && !!range && day(t) >= range[0] && day(t) <= range[1];
     const timed = e.kind !== "none";
@@ -94,8 +109,12 @@ async function run(n) {
     const usage = [...text.matchAll(/llm usage .*prompt=(\d+) completion=(\d+)/g)];
     tokens = { calls: usage.length, prompt: usage.reduce((a, m) => a + +m[1], 0), completion: usage.reduce((a, m) => a + +m[2], 0) };
   }
-  const chunks = Number(q(`SELECT count(*) FROM chunks c JOIN documents d ON d.id=c.document_id WHERE d.kb_id='${KB}' AND c.superseded_at IS NULL`));
-  const statements = Number(q(`SELECT count(*) FROM facts WHERE kb_id='${KB}' AND layer='open' AND invalidated_at IS NULL`));
+  const chunks = Number(q(`SELECT count(*) FROM chunks c
+                            JOIN documents d ON d.id=c.document_id
+                           WHERE d.kb_id=${uuidSql(KB)} AND c.superseded_at IS NULL`));
+  const statements = Number(q(`SELECT count(*) FROM facts
+                                WHERE kb_id=${uuidSql(KB)} AND layer='open'
+                                  AND invalidated_at IS NULL`));
   return { kb: KB, rows, tokens, chunks, statements };
 }
 

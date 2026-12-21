@@ -1123,6 +1123,10 @@ pub async fn delete(
 ) -> AppResult<DeletionReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
+    // 先拿时间线锁再改行：OB 里咨询锁是 advisory_locks 的行锁，且改 chunks/documents
+    // 会挡住在持时间线锁的事务里写 fact_evidence（外键校验要拿父行共享锁），
+    // 先改行再等咨询锁会交叉成死锁（PG 的 FK 校验是 FOR KEY SHARE，不与行更新冲突）
+    lock_cited_timelines(&mut tx, kb_id, id, &[]).await?;
     // OB 的 `now(6)` 是「这条语句开始的时刻」，不是 PG 那个事务内恒定的 `now(6)`：删除是
     // 一个事务里的好几条语句，文档打墓碑与事实作废各自 `now(6)` 就会差出几毫秒甚至跨秒。
     // 复活时靠 `facts.invalidated_at = documents.deleted_at` 认出「是这次删除作废的」

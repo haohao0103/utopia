@@ -10,7 +10,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{MySqlPool, MySql};
+use sqlx::MySqlPool;
 use utopia_core::models::{AgentDecisionView, ReviewItem};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;

@@ -10,7 +10,7 @@
 //! 进来的存量坏行。
 
 use crate::write_guards::{drop_write_guards, restore_write_guards, DB_SERIAL};
-use sqlx::{Acquire, MySqlPool, MySql, Transaction};
+use sqlx::{Acquire, MySql, Transaction};
 use utopia_store::export;
 use uuid::Uuid;
 

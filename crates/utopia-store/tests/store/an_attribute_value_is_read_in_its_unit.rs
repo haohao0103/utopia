@@ -7,7 +7,6 @@
 //! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
 
 use serde_json::json;
-use sqlx::MySqlPool;
 use utopia_store::materialize::materialize;
 use uuid::Uuid;
 

@@ -726,7 +726,7 @@ async fn apply(
           ORDER BY c.seq LIMIT 1
          ",
     )
-    .bind(new).bind((quote.unwrap_or("")).clone()).bind(document_id).bind((quote.unwrap_or("")).clone())
+    .bind(new).bind(quote.unwrap_or("")).bind(document_id).bind(quote.unwrap_or(""))
     .execute(&mut *conn)
     .await?
     .rows_affected();

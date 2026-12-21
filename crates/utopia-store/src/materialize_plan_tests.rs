@@ -2,7 +2,6 @@
 //! statement switches to a generic plan after a few runs, and the generic plan of the source
 //! cleanup ran for hours on a production base where the plan for the base's own id takes seconds.
 use super::materialize;
-use sqlx::mysql::MySqlPoolOptions;
 use sqlx::Connection;
 use uuid::Uuid;
 

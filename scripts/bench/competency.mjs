@@ -2,7 +2,7 @@
 // competency bench（ADR 0061 决定 5）：把一个库接受了的能力问题按人在 chat 里问的方式问一遍，
 // 判答没答上，把结果写回问题（last_result），再读服务端算的两个数。
 //
-//   BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+//   BENCH_BASE=http://127.0.0.1:1524 BENCH_MYSQL="mysql --host=... --user=..." \
 //   BENCH_JUDGE_BASE=... BENCH_JUDGE_KEY=... BENCH_JUDGE_MODEL=... \
 //   node scripts/bench/competency.mjs --kb <kb-id> [--seed truth/redocred-typed.questions.json] [--rejudge] [--only-report]
 //
@@ -15,7 +15,9 @@
 // 工具，search / document 是正文。答对但只走了正文的问题不需要本体——这是 0061 的开放问题，
 // 现在至少能数出来。
 import fs from "node:fs";
-import { api, login, askChat, parseArgs, log, psql } from "./lib.mjs";
+import {
+  api, login, askChat, parseArgs, log, appRows, uuidSql,
+} from "./lib.mjs";
 
 const args = parseArgs(process.argv);
 const KB = args.kb;
@@ -35,9 +37,13 @@ function viaOf(steps) {
 
 function judgeEndpoint() {
   if (process.env.BENCH_JUDGE_BASE) return { base: process.env.BENCH_JUDGE_BASE, key: process.env.BENCH_JUDGE_KEY || "", model: process.env.BENCH_JUDGE_MODEL || "" };
-  const [base, key, model] = psql(`SELECT s.chat_base_url, s.chat_api_key, s.chat_model FROM llm_settings s JOIN knowledge_bases k ON k.workspace_id=s.workspace_id WHERE k.id='${KB}'`).split("|");
+  const [base, key, model] = appRows(`
+    SELECT s.chat_base_url, s.chat_api_key, s.chat_model
+      FROM llm_settings s
+      JOIN knowledge_bases k ON k.workspace_id=s.workspace_id
+     WHERE k.id=${uuidSql(KB)}`)[0] ?? [];
   if (!base || !model) throw new Error("工作区没配对话模型，也没给 BENCH_JUDGE_*");
-  if (key.startsWith("enc:")) throw new Error("库里的 chat_api_key 是封印过的密文，裁判读不了它：给 BENCH_JUDGE_BASE / _KEY / _MODEL");
+  if (key?.startsWith("enc:")) throw new Error("库里的 chat_api_key 是封印过的密文，裁判读不了它：给 BENCH_JUDGE_BASE / _KEY / _MODEL");
   return { base, key, model };
 }
 async function judgeChat(ep, messages) {

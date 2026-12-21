@@ -181,7 +181,7 @@ pub(crate) async fn ensure_concept_types(pool: &sqlx::MySqlPool, kb_id: Uuid) ->
              SELECT ?, ?, ?, ?, TRUE, ?
              WHERE NOT EXISTS (SELECT 1 FROM entity_types WHERE kb_id = ? AND `key` = ?)",
         )
-        .bind(Uuid::now_v7()).bind((kb_id).clone()).bind((key).clone()).bind(label).bind(description).bind((kb_id).clone()).bind((key).clone())
+        .bind(Uuid::now_v7()).bind((kb_id).clone()).bind(key).bind(label).bind(description).bind((kb_id).clone()).bind(key)
         .execute(pool)
         .await?;
     }

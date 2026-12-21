@@ -1,6 +1,5 @@
 //! A merge keeps distinct open phrases and the sources of deduplicated typed facts.
 
-use sqlx::MySqlPool;
 use utopia_store::resolution;
 use uuid::Uuid;
 

@@ -17,6 +17,37 @@ node scripts/bench/run.mjs --corpus pharma --ontology /tmp/schemaorg.ttl --label
 前置：`utopia-server` 已启动、连着一个能写的库、工作区配好了对话与嵌入模型。
 环境变量见 `run.mjs` 头部。
 
+### OceanBase / MySQL 连接
+
+所有脚本都通过 mysql 或 obclient 客户端访问应用库，默认参数为：
+
+```bash
+export BENCH_BASE=http://127.0.0.1:8322
+export BENCH_APP_DB=utopia
+export BENCH_MYSQL='mysql --no-defaults --host=127.0.0.1 --port=2881 --user=utopia'
+export BENCH_MYSQL_PASSWORD=utopia
+```
+
+- `BENCH_MYSQL` 是完整的客户端命令前缀；设置它以后不会自动套用默认口令，需要同时给
+  `BENCH_MYSQL_PASSWORD`（或 `BENCH_DB_PASSWORD`）。未设置 `BENCH_MYSQL` 时使用上面的
+  本机默认连接和口令。
+- `BENCH_APP_DB`（兼容 `BENCH_DB`）必须与服务端当前使用的应用库一致。`agent.mjs`、
+  `timewords.mjs` 等脚本的 `--db` 可单独覆盖自己的目标库。
+- `govern.mjs --reset` 还会调用 Rust store 的回滚实现。此时用 `BENCH_DATABASE_URL`
+  或 `UTOPIA_DATABASE_URL` 给出 MySQL 连接串，并且必须与 `BENCH_APP_DB` 指向同一个库。
+- 语料库 `tpch` / `dw` 是 MySQL database，对应旧实验中的同名 schema；truth 与模型 SQL
+  使用 `tpch.` / `dw.` 限定名，通常不要改 `BENCH_CORPUS_DB`。服务端连接串由
+  `BENCH_CORPUS_CONN` 控制，默认是 `mysql://utopia:utopia@127.0.0.1:2881/tpch` 或 `/dw`。
+- `schemas/tpch.sql` 与 `schemas/wide.sql` 会删除并重建同名 database。**只能在专用
+  测量实例或有权重建语料库的环境运行，不要对共享环境的应用库执行。**
+
+`audit.sql` 可用客户端直接执行；`@kb_text` 是待审计的 KB UUID：
+
+```bash
+mysql --table --default-character-set=utf8mb4 \
+  --init-command="SET @kb_text='<kb-uuid>'" utopia < scripts/bench/audit.sql
+```
+
 ## 目录
 
 - `corpora/*.json` —— 固定语料。**实体跨文档反复出现**是刻意的：单篇语料里每个
@@ -186,15 +217,15 @@ node scripts/bench/mappings.mjs --kb <id> --score      # 只打分，不动库
 - **口径不是我们定的。** TPC-H 的 22 条查询里写死了「收入」在这个 schema 上就是
   `sum(l_extendedprice * (1 - l_discount))`，真值从那儿抄。自己拟一份口径来量自己的
   探索，量出来的是自我一致。
-- **行是 `generate_series` 造的，不按 TPC 的生成规范。** 探索只读 schema 不读数据，
+- **行是数字辅助表造的，不按 TPC 的生成规范。** 探索只读 schema 不读数据，
   打分时 gold 与提议跑在同一批行上，比的是两个数一不一样——那份规范值钱的是 schema
-  与查询，不是它的数据分布。`setseed` 固定，两轮之间语料不变。
+  与查询，不是它的数据分布。随机值由行号和固定列种子计算，两轮之间语料不变。
 - **列注释单独一个文件，因为它是一个自变量。** 真 TPC-H 一条注释都没有，而真实库里
   注释是探索最主要的线索（提示词专门要求 citing column comments）。加载与不加载各跑
   一轮，两个分数之差就是注释值多少分。注释只描述列，不描述口径——写「折后收入 =
   extendedprice × (1 - discount)」等于把 gold SQL 抄给模型。
-- **每一组一个新库**在这里还多一层理由：`propose` 的 `ON CONFLICT … WHERE status =
-  'proposed'` 让第二轮探索继承第一轮的行，同一个库上跑两次，第二次的分不是第二次的。
+- **每一组一个新库**在这里还多一层理由：重复提议的写入会复用仍处于 `proposed`
+  状态的行，让第二轮探索继承第一轮的结果；同一个库上跑两次，第二次的分不是第二次的。
 
 ## 问数的测量台（#520）
 
@@ -255,14 +286,15 @@ node scripts/bench/ask.mjs --kb <id> --recall 8       # 只量检索：那条对
 `lib.mjs` 是两个测量台共用的地基——**判等必须是同一份**，各写一份 `same()`
 迟早漂移，而一旦漂移，「提议对了几条」与「答案对了几条」就不是同一把尺子量出来的。
 
-SQL 的空字段（psql 默认显示的 NULL、空字符串）与纯空白不参与数值判等，不能当成 `0`。
+SQL 的空字段（NULL、空字符串）与纯空白不参与数值判等，不能当成 `0`。
 `firstRow()` 仍取第一行各列的数；`value()` 只读第一列，第一列为空就返回空，不取后面的数。
-回归测试不需要模型服务；第二条额外验证真实 PostgreSQL 的输出，只执行 SELECT：
+回归测试不需要模型服务；第二条额外验证真实 OceanBase/MySQL 的输出，只执行 SELECT：
 
 ```bash
 node --test scripts/bench/lib.test.mjs
-BENCH_TEST_PSQL="psql -X -h 127.0.0.1 -p 1517 -U utopia -tAc" BENCH_TEST_DB=utopia PGPASSWORD=utopia \
-  node --test scripts/bench/lib.pg.test.mjs
+BENCH_TEST_MYSQL='mysql --no-defaults --host=127.0.0.1 --port=2881 --user=utopia' \
+BENCH_MYSQL_PASSWORD=utopia BENCH_TEST_DB=utopia \
+  node --test scripts/bench/lib.ob.test.mjs
 ```
 
 ## 本体的两个数（0061 决定 5）
@@ -271,7 +303,7 @@ BENCH_TEST_PSQL="psql -X -h 127.0.0.1 -p 1517 -U utopia -tAc" BENCH_TEST_DB=utop
 不另造引擎），判答没答上，把结果写回问题（`last_result`），再读服务端算的两个数：
 
 ```
-BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+BENCH_BASE=http://127.0.0.1:8322 BENCH_APP_DB=utopia_bench4 \
 BENCH_JUDGE_BASE=... BENCH_JUDGE_KEY=... BENCH_JUDGE_MODEL=... \
 node scripts/bench/competency.mjs --kb <kb-id> --seed scripts/bench/truth/redocred-typed.questions.json
 ```
@@ -295,7 +327,7 @@ node scripts/bench/competency.mjs --kb <kb-id> --seed scripts/bench/truth/redocr
 `POST /ontology/propose` 的 `glossary: full` 是给全词表那一臂用的旋钮，产品路径不开。
 
 ```
-BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+BENCH_BASE=http://127.0.0.1:8322 BENCH_APP_DB=utopia_bench4 \
 BENCH_SERVER_LOG=/path/to/server.log BENCH_JUDGE_BASE=... BENCH_JUDGE_KEY=... BENCH_JUDGE_MODEL=... \
 node scripts/bench/agent.mjs --kb <kb-id> --db utopia_bench4 --reset --arms trimmed,full,trimmed,full
 ```
@@ -330,7 +362,7 @@ node scripts/bench/agent.mjs --kb <kb-id> --db utopia_bench4 --reset --arms trim
 新库，不删任何东西。
 
 ```
-BENCH_BASE=http://127.0.0.1:1524 BENCH_PSQL="docker exec ... -d utopia_bench4 -tAc" \
+BENCH_BASE=http://127.0.0.1:8322 BENCH_APP_DB=utopia_bench4 \
 BENCH_SERVER_LOG=/path/to/server.log node scripts/bench/timewords.mjs --db utopia_bench4 --runs 3
 ```
 

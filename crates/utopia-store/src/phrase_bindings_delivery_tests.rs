@@ -185,7 +185,7 @@ async fn a_busy_projection_is_declined_not_waited_for() -> anyhow::Result<()> {
         assert!(materialize::try_materialize(&pool, f.kb).await?.is_none());
         // 「让开」在 OB 上不是零往返：SKIP LOCKED 一趟、补建行前设一次等待上限、撞锁等
         // 200ms 再放弃、恢复上限——每一步都是一趟远程 RTT，最坏还有三段各 800ms 的应用层
-        // 限时兜底。真去等锁是 `locks::WAIT_TIMEOUT_US` 的 10 秒，而 gate 在这条断言之后
+        // 限时兜底。真去等锁是 `locks::WAIT_TIMEOUT_US` 的 30 秒，而 gate 在这条断言之后
         // 才提交，所以 5 秒照样把「等锁」和「让开」分开（1 秒是本地 PG 时代的数，远程库上
         // 一整轮跑下来必抖）
         let declined_in = started.elapsed();

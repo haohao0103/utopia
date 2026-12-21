@@ -21,7 +21,7 @@
 //   node scripts/bench/mappings.mjs --kb <id> --score        # 只打分，不动库
 //
 // 环境变量：BENCH_BASE（默认 http://127.0.0.1:8322）、BENCH_EMAIL / BENCH_PASSWORD、
-//           BENCH_PSQL（默认 docker exec … psql -d utopia -tAc）、
+//           BENCH_MYSQL / BENCH_MYSQL_PASSWORD（OB MySQL 协议客户端）、
 //           BENCH_CORPUS_CONN（服务端用来连语料库的连接串）。
 
 import fs from "node:fs";
@@ -30,36 +30,44 @@ import { fileURLToPath } from "node:url";
 // **判等与连库的那几样住在 lib.mjs，两个测量台共用。** 各写一份 `same()`
 // 迟早漂移，而一旦漂移，「提议对了几条」与「答案对了几条」就不是同一把尺子
 // 量出来的（#520）
-import { api, login, psql, onDb, num, value, same, log, until, sleep, parseArgs } from "./lib.mjs";
+import {
+  api, login, appRows, appValue, queryRows, uuidSql, num, value, same,
+  log, until, sleep, parseArgs,
+} from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = parseArgs(process.argv);
 const corpusName = args.corpus || "tpch";
 const truth = JSON.parse(fs.readFileSync(path.join(HERE, "truth", `${corpusName}.mappings.json`), "utf8"));
-const CORPUS_DB = process.env.BENCH_CORPUS_DB || `bench_${corpusName}`;
-const CORPUS_CONN = process.env.BENCH_CORPUS_CONN || `postgres://utopia:utopia@localhost:5432/${CORPUS_DB}`;
-const corpusPsql = (sql) => onDb(CORPUS_DB, `SET statement_timeout = '20s'; ${sql}`);
+// MySQL/OB 的 database 同时就是原 PG 语料脚本里的 schema。truth 与模型 SQL
+// 使用 `tpch.` / `dw.` 限定名，因此默认库名必须与 truth.db_schema 一致。
+const CORPUS_DB = process.env.BENCH_CORPUS_DB || truth.db_schema;
+const CORPUS_CONN = process.env.BENCH_CORPUS_CONN ||
+  `mysql://utopia:utopia@127.0.0.1:2881/${CORPUS_DB}`;
+const corpusSql = (sql) => queryRows(CORPUS_DB, sql);
 
 // ---------- 语料 ----------
 //
 // **每一组一个新库**（bench/README 的第一条规则），这里还多一层理由：
-// `propose` 的 `ON CONFLICT … WHERE status = 'proposed'` 让第二轮探索
-// 继承第一轮的行，同一个库上跑两次，第二次的分不是第二次的。
+// 重复提议的写入会复用仍处于 proposed 状态的行，让第二轮探索继承第一轮的结果，
+// 同一个库上跑两次，第二次的分不是第二次的。
 function loadCorpus() {
   const db = CORPUS_DB;
-  const exists = onDb("postgres", `SELECT 1 FROM pg_database WHERE datname='${db}'`);
+  if (!/^[A-Za-z0-9_]+$/.test(db)) throw new Error(`非法语料库名：${db}`);
+  const exists = queryRows(null,
+    `SELECT 1 FROM information_schema.schemata WHERE schema_name='${db}'`).length > 0;
   if (!exists) {
-    onDb("postgres", `CREATE DATABASE ${db}`);
+    queryRows(null, `CREATE DATABASE \`${db}\` CHARACTER SET utf8mb4`);
     log(`建库 ${db}`);
   }
-  corpusPsql(fs.readFileSync(path.join(HERE, "schemas", `${corpusName}.sql`), "utf8"));
+  corpusSql(fs.readFileSync(path.join(HERE, "schemas", `${corpusName}.sql`), "utf8"));
   // 行可以单独一个文件：`wide` 的建表与造数各自都不短，放一起读不动
   const data = path.join(HERE, "schemas", `${corpusName}.data.sql`);
-  if (fs.existsSync(data)) corpusPsql(fs.readFileSync(data, "utf8"));
+  if (fs.existsSync(data)) corpusSql(fs.readFileSync(data, "utf8"));
   log(`${corpusName} 表与行就位`);
   // 注释是自变量：不加载就是一份同构但没有注释的语料，两轮之差即注释值多少分
   if (!args["no-comments"]) {
-    corpusPsql(fs.readFileSync(path.join(HERE, "schemas", `${corpusName}.comments.sql`), "utf8"));
+    corpusSql(fs.readFileSync(path.join(HERE, "schemas", `${corpusName}.comments.sql`), "utf8"));
     log("列注释已加载");
   } else {
     log("列注释**未**加载（--no-comments）");
@@ -98,7 +106,7 @@ async function fresh() {
     const ex = (await api("GET", "/api/v1/admin/data-sources")).data_sources.find((d) => d.name === other);
     const dsOther = ex?.id
       ?? (await api("POST", "/api/v1/admin/data-sources", {
-        name: other, conn_string: process.env.BENCH_ALSO_CONN || `postgres://utopia:utopia@localhost:5432/bench_${other}`,
+        name: other, conn_string: process.env.BENCH_ALSO_CONN || `mysql://utopia:utopia@127.0.0.1:2881/${other}`,
       })).id;
     await api("PUT", `/api/v1/admin/data-sources/${dsOther}/grants/${ws}`);
     const m2 = await api("PUT", `/api/v1/kbs/${kb}/data-sources/${dsOther}`);
@@ -116,15 +124,17 @@ async function fresh() {
   log("探索已入队，等提议落库");
   let said = "";
   await until(async () => {
-    const row = psql(`SELECT status || E'\\t' || attempts || E'\\t' || coalesce(left(last_error, 160), '')
-                        FROM jobs WHERE kind='explore_mappings' AND payload->>'kb_id'='${kb}'
-                        ORDER BY id DESC LIMIT 1`);
-    const [status, attempts, err] = (row || "queued\t0\t").split("\t");
+    const row = appRows(`SELECT status, attempts, COALESCE(LEFT(last_error, 160), '')
+                           FROM jobs
+                          WHERE kind='explore_mappings'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id'))='${kb}'
+                          ORDER BY id DESC LIMIT 1`)[0];
+    const [status, attempts, err] = row ?? ["queued", 0, ""];
     // **任务重试期间就把错话说出来。** 头一轮等满十分钟拿到的是「没有任何进展」，
     // 而真正该看见的是「模型密钥解不开」——它第一次失败时就已经写在 last_error 里了
     if (err && err !== said) { said = err; log(`  第 ${attempts} 次失败：${err}`); }
     if (status === "done" || status === "failed") return true;
-    return num(`SELECT count(*) FROM concept_mappings WHERE kb_id='${kb}'`);
+    return num(`SELECT count(*) FROM concept_mappings WHERE kb_id=${uuidSql(kb)}`);
   }, 5000, 600000);
   return kb;
 }
@@ -142,13 +152,15 @@ function proposalSql(m) {
 
 
 function score(kb) {
-  const rows = JSON.parse(psql(`SELECT coalesce(json_agg(x), '[]') FROM (
-      SELECT m.id, e.canonical_name AS concept, t.key AS kind, m.source, m.table_name,
-             m.expr, m.sql, m.unit, m.status
-        FROM concept_mappings m
-        JOIN entities e ON e.id = m.concept_id
-        JOIN entity_types t ON t.id = e.type_id
-       WHERE m.kb_id = '${kb}' ORDER BY e.canonical_name) x`));
+  const rows = appRows(`SELECT BIN_TO_UUID(m.id), e.canonical_name, t.\`key\`,
+                               m.source, m.table_name, m.expr, m.sql, m.unit, m.status
+                          FROM concept_mappings m
+                          JOIN entities e ON e.id = m.concept_id
+                          JOIN entity_types t ON t.id = e.type_id
+                         WHERE m.kb_id = ${uuidSql(kb)}
+                         ORDER BY e.canonical_name`)
+    .map(([id, concept, kind, source, table_name, expr, sql, unit, status]) =>
+      ({ id, concept, kind, source, table_name, expr, sql, unit, status }));
 
   const gold = truth.metrics.map((m) => ({ ...m, value: value(CORPUS_DB, m.gold).n }));
   // 22 条查询没说、但读得懂这个 schema 的人不会反对的口径（退货率、客均余额）。
@@ -219,7 +231,7 @@ function score(kb) {
   const missed = gold.filter((g) => !hit.has(g.id));
   // **那一轮带没带注释，问库名而不是问命令行参数。** `--score` 重打一次分时
   // 命令行上没有 `--no-comments`，照参数写就把不带注释的那轮报成带注释的
-  const kbName = psql(`SELECT name FROM knowledge_bases WHERE id = '${kb}'`);
+  const kbName = appValue(`SELECT name FROM knowledge_bases WHERE id = ${uuidSql(kb)}`) ?? "";
   const out = {
     kb, corpus: corpusName,
     comments: !kbName.includes("no-comments"),

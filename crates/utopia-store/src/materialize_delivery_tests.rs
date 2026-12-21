@@ -3,7 +3,7 @@
 use super::{materialize_in_tx, Outcome};
 use crate::{jobs, materialize, phrase_bindings};
 use serde_json::json;
-use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
+use sqlx::MySqlPool;
 use std::time::{Duration, Instant};
 use utopia_core::AppResult;
 use uuid::Uuid;

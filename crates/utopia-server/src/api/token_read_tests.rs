@@ -268,7 +268,7 @@ async fn seed_pushed_and_foreign_sources(
             "INSERT INTO documents(id,kb_id,source_id,external_key,filename,sha256)
              VALUES(?,?,?,?,?,?)",
         )
-        .bind(doc).bind(kb).bind(pushed).bind(format!("api:{identity}")).bind((identity).clone()).bind((identity).clone())
+        .bind(doc).bind(kb).bind(pushed).bind(format!("api:{identity}")).bind(identity).bind(identity)
         .execute(&f.pool)
         .await?;
         sqlx::query(

@@ -18,7 +18,6 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::MySqlPool;
 use utopia_core::models::EntityFact;
 use utopia_store::graph::{self, Validity};
 use uuid::Uuid;

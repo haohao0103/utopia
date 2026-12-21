@@ -1,23 +1,23 @@
 // 数字覆盖：一个库里，段落写了的钱、百分比、带单位或带千分位的数，有多少没进它那块的任何一条
 // 陈述（宾语、字面值、限定词、时间词都算）。只看形状，不看词；年份不算数。表格行（以 | 起头）
-// 与散文分开数。用法：node scripts/bench/figures.mjs --kb <id>；库用 BENCH_PSQL 指定，同 judge_open。
-import { execFileSync } from "node:child_process";
-const KB = process.argv[process.argv.indexOf("--kb") + 1];
-if (!KB || KB.startsWith("--")) { console.error("要一个 --kb <id>"); process.exit(1); }
-function psql(sql) {
-  const cmd = process.env.BENCH_PSQL || "docker exec -e PGPASSWORD=utopia landscapebi-db-1 psql -U utopia -d utopia -tAc";
-  const parts = cmd.split(" ");
-  return execFileSync(parts[0], [...parts.slice(1), sql], { encoding: "utf8", maxBuffer: 64 << 20 }).trim();
-}
-const SEP = String.fromCharCode(31);
-const chunks = psql(`SELECT concat_ws(chr(31), c.id, d.filename, replace(c.text, chr(10), chr(30))) FROM chunks c JOIN documents d ON d.id=c.document_id WHERE d.kb_id='${KB}' ORDER BY d.filename, c.id`)
-  .split("\n").filter(Boolean).map(l => { const [id, file, t] = l.split(SEP); return { id, file, text: t.replace(/\x1e/g, "\n") }; });
-const stmts = psql(`SELECT concat_ws(chr(31), fe.chunk_id, s.canonical_name, f.phrase, coalesce(o.canonical_name, f.object_value #>> '{value}', ''),
-  coalesce((SELECT string_agg(coalesce(sq.value #>> '{}', qe.canonical_name, ''), ' ') FROM statement_qualifiers sq LEFT JOIN entities qe ON qe.id=sq.entity_id WHERE sq.fact_id=f.id), ''),
-  coalesce((SELECT string_agg(tm.text, ' ') FROM time_mentions tm WHERE tm.fact_id=f.id), ''))
+// 与散文分开数。用法：node scripts/bench/figures.mjs --kb <id>；库用 BENCH_APP_DB / BENCH_MYSQL 指定。
+import { appRows, parseArgs, uuidSql } from "./lib.mjs";
+const KB = parseArgs(process.argv).kb;
+if (!KB || KB === true) { console.error("要一个 --kb <id>"); process.exit(1); }
+const chunks = appRows(`SELECT BIN_TO_UUID(c.id), d.filename, c.text
+  FROM chunks c JOIN documents d ON d.id=c.document_id
+  WHERE d.kb_id=${uuidSql(KB)} ORDER BY d.filename, c.id`)
+  .map(([id, file, text]) => ({ id, file, text: text ?? "" }));
+const stmts = appRows(`SELECT BIN_TO_UUID(fe.chunk_id), s.canonical_name, f.phrase,
+  COALESCE(o.canonical_name,
+           JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$.value')),
+           JSON_UNQUOTE(JSON_EXTRACT(f.object_value, '$')), ''),
+  COALESCE((SELECT GROUP_CONCAT(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sq.value, '$')), qe.canonical_name, '') SEPARATOR ' ')
+    FROM statement_qualifiers sq LEFT JOIN entities qe ON qe.id=sq.entity_id WHERE sq.fact_id=f.id), ''),
+  COALESCE((SELECT GROUP_CONCAT(tm.text SEPARATOR ' ') FROM time_mentions tm WHERE tm.fact_id=f.id), '')
   FROM facts f JOIN fact_evidence fe ON fe.fact_id=f.id JOIN entities s ON s.id=f.subject_id LEFT JOIN entities o ON o.id=f.object_id
-  WHERE f.kb_id='${KB}' AND f.layer='open' AND f.invalidated_at IS NULL`)
-  .split("\n").filter(Boolean).map(l => { const [chunk, ...rest] = l.split(SEP); return { chunk, text: rest.join(" ") }; });
+  WHERE f.kb_id=${uuidSql(KB)} AND f.layer='open' AND f.invalidated_at IS NULL`)
+  .map(([chunk, subj, phrase, obj, quals, times]) => ({ chunk, text: [subj, phrase, obj, quals, times].join(" ") }));
 const byChunk = new Map();
 for (const s of stmts) byChunk.set(s.chunk, (byChunk.get(s.chunk) || "") + " " + s.text);
 const norm = (s) => s.replace(/[,\s]/g, "").toLowerCase();

@@ -99,7 +99,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
         "INSERT INTO entities (id, kb_id, canonical_name, description, specific_type)
          VALUES (?, ?, ?, ?, 'stockholder proposal')",
     )
-    .bind(proposal).bind(kb).bind((PROPOSAL).clone()).bind((PROPOSAL).clone())
+    .bind(proposal).bind(kb).bind(PROPOSAL).bind(PROPOSAL)
     .execute(pool)
     .await?;
     // 几条开放陈述：主语是公司的

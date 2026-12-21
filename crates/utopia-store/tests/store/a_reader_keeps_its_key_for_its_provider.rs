@@ -1,7 +1,6 @@
 //! 读字服务的密钥跟着供应商走（0065 决定 2）：同一供应商留空保留，换供应商留空清掉。
 //! 比较和写在同一条 SQL 里，所以两次保存并发也带不过去。
 
-use sqlx::MySqlPool;
 use utopia_core::secrets;
 use utopia_store::settings;
 use uuid::Uuid;

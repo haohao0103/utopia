@@ -1036,7 +1036,7 @@ pub async fn attest_statement(
             AND (attested_from IS NULL OR attested_from > ?
                  OR (attested_from = ? AND NOT (attested_by <=> ?)))",
     )
-    .bind((at).clone()).bind((by).clone()).bind(fact_id).bind((at).clone()).bind((at).clone()).bind((by).clone())
+    .bind((at).clone()).bind(by).bind(fact_id).bind((at).clone()).bind((at).clone()).bind(by)
     .execute(pool)
     .await?;
     Ok(moved.rows_affected() > 0)
@@ -1059,7 +1059,7 @@ pub async fn witness_evidence(
           WHERE fact_id = ? AND chunk_id = ?
             AND (NOT (attested_at <=> ?) OR NOT (attested_by <=> ?))",
     )
-    .bind((at).clone()).bind((by).clone()).bind(fact_id).bind(chunk_id).bind((at).clone()).bind((by).clone())
+    .bind((at).clone()).bind(by).bind(fact_id).bind(chunk_id).bind((at).clone()).bind(by)
     .execute(pool)
     .await?;
     Ok(())

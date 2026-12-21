@@ -1,5 +1,5 @@
 //! Two materializers must not create two typed facts from the same statement.
-use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
+use sqlx::MySqlPool;
 use utopia_store::{materialize, phrase_bindings};
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ async fn waiters(pool: &MySqlPool, blocker: i64) -> anyhow::Result<i64> {
     .await?)
 }
 async fn wait_for(pool: &MySqlPool, blocker: i64, count: i64) -> anyhow::Result<()> {
-    // 必须远小于 locks::WAIT_TIMEOUT_US（10s）：观测失败时 gate 尽快放锁，
+    // 必须远小于 locks::WAIT_TIMEOUT_US（30s）：观测失败时 gate 尽快放锁，
     // 否则 worker 先撞 1205（实测）
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while waiters(pool, blocker).await? < count {

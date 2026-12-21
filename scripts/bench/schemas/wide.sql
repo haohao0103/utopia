@@ -21,14 +21,14 @@
 -- join 打平是宽表的定义，也是它没有外键的原因——#502 的 `fetch_keys` 在这种
 -- 表上一无所获，只有抽样与基数分得出 `buyer_id` 是键而 `qty` 是数。
 
-DROP SCHEMA IF EXISTS dw CASCADE;
-CREATE SCHEMA dw;
-SET search_path TO dw;
+DROP DATABASE IF EXISTS dw;
+CREATE DATABASE dw CHARACTER SET utf8mb4;
+USE dw;
 
 -- 订单明细宽表。一行 = 一个订单里的一个商品行
 CREATE TABLE dwd_ord_dtl (
     -- 键。**全是整数，全都 sum 得动**
-    id          BIGSERIAL PRIMARY KEY,
+    id          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     ord_id      BIGINT NOT NULL,
     ord_ln      SMALLINT NOT NULL,
     buyer_id    BIGINT NOT NULL,
@@ -75,12 +75,12 @@ CREATE TABLE dwd_ord_dtl (
     chnl        SMALLINT NOT NULL,
     pay_mtd     SMALLINT NOT NULL,
 
-    -- 时间
-    dt_crt      TIMESTAMPTZ NOT NULL,
-    dt_pay      TIMESTAMPTZ,
-    dt_shp      TIMESTAMPTZ,
-    dt_fin      TIMESTAMPTZ,
-    dt_rfnd     TIMESTAMPTZ,
+    -- 时间。会话固定为 UTC，DATETIME(6) 不做隐式时区转换
+    dt_crt      DATETIME(6) NOT NULL,
+    dt_pay      DATETIME(6),
+    dt_shp      DATETIME(6),
+    dt_fin      DATETIME(6),
+    dt_rfnd     DATETIME(6),
     stat_dt     DATE NOT NULL,
 
     -- 打平进来的维度
@@ -99,7 +99,10 @@ CREATE TABLE dwd_ord_dtl (
     ver         SMALLINT NOT NULL DEFAULT 1,
     rmk         VARCHAR(200),
     ext         VARCHAR(200),
-    etl_dt      TIMESTAMPTZ NOT NULL DEFAULT now()
+    etl_dt      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+
+    KEY idx_dwd_stat_dt (stat_dt),
+    KEY idx_dwd_status (ord_st, pay_st)
 );
 
 -- 店铺维表。**只有它有一条外键关系**，而宽表这边没有约束声明——

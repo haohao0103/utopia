@@ -72,7 +72,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
             "INSERT INTO relation_types (id, kb_id, `key`, label, kind, datatype)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(id).bind(kb).bind((key).clone()).bind((key).clone()).bind(kind).bind(datatype)
+        .bind(id).bind(kb).bind(key).bind(key).bind(kind).bind(datatype)
         .execute(pool)
         .await?;
     }
@@ -81,7 +81,7 @@ async fn seed(pool: &MySqlPool) -> anyhow::Result<Fixture> {
             "INSERT INTO relation_types (id, kb_id, `key`, label, kind)
              VALUES (?, ?, ?, ?, 'relation')",
         )
-        .bind(id).bind(kb).bind((key).clone()).bind((key).clone())
+        .bind(id).bind(kb).bind(key).bind(key)
         .execute(pool)
         .await?;
     }

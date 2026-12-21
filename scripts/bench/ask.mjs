@@ -32,7 +32,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BASE, api, login, psql, value, firstRow, same, roughly, log, parseArgs, cookieHeader,
+  BASE, api, login, appRows, appValue, value, firstRow, same, roughly, log,
+  parseArgs, cookieHeader, sqlString, uuidSql,
 } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -40,7 +41,7 @@ const args = parseArgs(process.argv);
 const corpusName = args.corpus || "tpch";
 const truth = JSON.parse(fs.readFileSync(path.join(HERE, "truth", `${corpusName}.mappings.json`), "utf8"));
 const qs = JSON.parse(fs.readFileSync(path.join(HERE, "truth", `${corpusName}.questions.json`), "utf8"));
-const CORPUS_DB = process.env.BENCH_CORPUS_DB || `bench_${corpusName}`;
+const CORPUS_DB = process.env.BENCH_CORPUS_DB || truth.db_schema;
 
 /// 一轮问答。SSE 帧是 `event: X\ndata: {...}\n\n`。
 async function ask(kb, message) {
@@ -108,22 +109,29 @@ function sqlsIn(node, out = []) {
 /// 拿旧回答重跑一遍，才谈得上多轮迭代。
 ///
 /// 同一个问题问过多次时取最新的一次。
+function exchangesFromDb(conversation) {
+  return appRows(`SELECT tool_exchange FROM conversation_messages
+                   WHERE conversation_id = ${uuidSql(conversation)}
+                     AND role = 'assistant'`)
+    .map(([exchange]) => exchange == null ? null : JSON.parse(exchange));
+}
+
 function replayFromDb(kb) {
-  const rows = JSON.parse(psql(`SELECT coalesce(json_agg(x), '[]') FROM (
-      SELECT c.id,
+  const conversations = appRows(`SELECT BIN_TO_UUID(c.id),
              (SELECT content FROM conversation_messages
                WHERE conversation_id = c.id AND role = 'user'
                ORDER BY created_at LIMIT 1) AS ask,
              (SELECT content FROM conversation_messages
                WHERE conversation_id = c.id AND role = 'assistant'
-               ORDER BY created_at DESC LIMIT 1) AS said,
-             (SELECT coalesce(json_agg(tool_exchange), '[]') FROM conversation_messages
-               WHERE conversation_id = c.id AND role = 'assistant') AS ex
+               ORDER BY created_at DESC LIMIT 1) AS said
         FROM conversations c
-       WHERE c.kb_id = '${kb}'
-       ORDER BY c.created_at DESC) x`));
+       WHERE c.kb_id = ${uuidSql(kb)}
+       ORDER BY c.created_at DESC`);
   const byAsk = new Map();
-  for (const r of rows) if (r.ask && !byAsk.has(r.ask.trim())) byAsk.set(r.ask.trim(), r);
+  for (const [id, ask, said] of conversations) {
+    const r = { id, ask, said, ex: exchangesFromDb(id) };
+    if (ask && !byAsk.has(ask.trim())) byAsk.set(ask.trim(), r);
+  }
   return byAsk;
 }
 
@@ -137,33 +145,37 @@ function replayFromDb(kb) {
 /// 概念实体按名字复用探索建好的那些；`Metric` 类由探索的 `ensure_concept_types`
 /// 建下，所以这一步要在跑过一轮探索的库上做。
 function seedTruth(kb) {
-  const typeId = psql(`SELECT id FROM entity_types WHERE kb_id = '${kb}' AND key = 'metric'`);
+  const typeId = appValue(`SELECT BIN_TO_UUID(id) FROM entity_types
+                           WHERE kb_id = ${uuidSql(kb)} AND \`key\` = 'metric'`);
   if (!typeId) throw new Error("这个库还没有 Metric 类——先跑一轮探索");
   let n = 0;
   for (const m of [...truth.metrics, ...(truth.plausible ?? [])]) {
     // **概念名加个记号，别撞上探索建的实体。** 头一次跑没加，`Average order
-    // value` 正好与探索起的名字同名，`ON CONFLICT … DO UPDATE` 就把那条提议的
-    // sql 改成了 gold——上界那一轮顺手污染了产品路径那一轮的语料
-    const label = `${m.label} (truth)`.replace(/'/g, "''");
-    const gold = m.gold.replace(/'/g, "''");
-    // **说明要是真的说明。** 从前写的是 `label — from`（wide 上就是「Paid orders — bench
-    // truth」），嵌进去的文字基本是句废话；中文问题对着它一个词都不沾，recall@8 只有
-    // 13/18（#574）。真值里有 `summary` 就用它——那是一个人会写的那句话，用提问的语言
-    const summary = (m.summary ?? m.note ?? `${m.label} — ${m.from ?? "bench truth"}`).replace(/'/g, "''");
-    const ent = psql(`
-      WITH found AS (SELECT id FROM entities
-                      WHERE kb_id = '${kb}' AND lower(canonical_name) = lower('${label}')
-                        AND merged_into IS NULL LIMIT 1),
-           made AS (INSERT INTO entities (id, kb_id, type_id, canonical_name)
-                    SELECT gen_random_uuid(), '${kb}', '${typeId}', '${label}'
-                     WHERE NOT EXISTS (SELECT 1 FROM found) RETURNING id)
-      SELECT id FROM found UNION ALL SELECT id FROM made`);
-    psql(`
+    // value` 正好与探索起的名字同名，upsert 就把那条提议的 sql 改成了 gold。
+    const label = `${m.label} (truth)`;
+    const gold = m.gold;
+    // **说明要是真的说明。** 真值里有 `summary` 就用它——那是一个人会写的那句话。
+    const summary = m.summary ?? m.note ?? `${m.label} — ${m.from ?? "bench truth"}`;
+    let ent = appValue(`SELECT BIN_TO_UUID(id) FROM entities
+                         WHERE kb_id = ${uuidSql(kb)}
+                           AND lower(canonical_name) = lower(${sqlString(label)})
+                           AND merged_into IS NULL
+                         LIMIT 1`);
+    if (!ent) {
+      appValue(`INSERT INTO entities (id, kb_id, type_id, canonical_name)
+                VALUES (UUID_TO_BIN(UUID()), ${uuidSql(kb)}, ${uuidSql(typeId)}, ${sqlString(label)})`);
+      ent = appValue(`SELECT BIN_TO_UUID(id) FROM entities
+                       WHERE kb_id = ${uuidSql(kb)}
+                         AND lower(canonical_name) = lower(${sqlString(label)})
+                         AND merged_into IS NULL
+                       LIMIT 1`);
+    }
+    appValue(`
       INSERT INTO concept_mappings (id, kb_id, concept_id, source, table_name, sql, summary, status)
-      VALUES (gen_random_uuid(), '${kb}', '${ent}', '${corpusName}', NULL, '${gold}', '${summary}', 'confirmed')
-      ON CONFLICT (kb_id, concept_id, source)
-      DO UPDATE SET sql = EXCLUDED.sql, summary = EXCLUDED.summary,
-                    status = 'confirmed', updated_at = now()`);
+      VALUES (UUID_TO_BIN(UUID()), ${uuidSql(kb)}, ${uuidSql(ent)}, ${sqlString(corpusName)},
+              NULL, ${sqlString(gold)}, ${sqlString(summary)}, 'confirmed')
+      ON DUPLICATE KEY UPDATE sql = VALUES(sql), summary = VALUES(summary),
+                              status = 'confirmed', updated_at = NOW(6)`);
     n++;
   }
   log(`真值已写成 ${n} 条确认口径`);
@@ -179,12 +191,12 @@ function seedTruth(kb) {
 /// （#501），一个照着看的人会把它们都点过——**审阅者不知道哪条是对的，
 /// 那正是他要判断的事**。
 function confirmProposals(kb) {
-  const before = Number(psql(`SELECT count(*) FROM concept_mappings
-                               WHERE kb_id = '${kb}' AND status = 'proposed'`));
-  psql(`UPDATE concept_mappings
-           SET status = 'confirmed', decided_at = now(),
-               decided_by = (SELECT id FROM users ORDER BY created_at LIMIT 1)
-         WHERE kb_id = '${kb}' AND status = 'proposed'`);
+  const before = Number(appValue(`SELECT count(*) FROM concept_mappings
+                                   WHERE kb_id = ${uuidSql(kb)} AND status = 'proposed'`));
+  appValue(`UPDATE concept_mappings
+               SET status = 'confirmed', decided_at = NOW(6),
+                   decided_by = (SELECT id FROM users ORDER BY created_at LIMIT 1)
+             WHERE kb_id = ${uuidSql(kb)} AND status = 'proposed'`);
   log(`探索提议已确认 ${before} 条`);
 }
 
@@ -223,10 +235,12 @@ const main = async () => {
   // 或工具）。两种该做的事完全不同，而从前它们在结果里长得一样
   // 只看这份语料那个源上的口径：双源库里另一半引用的是另一个库的表，
   // 拿到这个语料库上跑只会报「关系不存在」（#574 的双源那轮刷了一屏）
-  const confirmed = JSON.parse(psql(`SELECT coalesce(json_agg(x), '[]') FROM (
-      SELECT m.id, m.source, m.table_name, m.expr, m.sql FROM concept_mappings m
-       WHERE m.kb_id = '${kb}' AND m.status = 'confirmed'
-         AND lower(m.source) = lower('${corpusName}')) x`));
+  const confirmed = appRows(`SELECT BIN_TO_UUID(m.id), m.source, m.table_name, m.expr, m.sql
+                               FROM concept_mappings m
+                              WHERE m.kb_id = ${uuidSql(kb)} AND m.status = 'confirmed'
+                                AND lower(m.source) = lower(${sqlString(corpusName)})`)
+    .map(([id, source, table_name, expr, sql]) =>
+      ({ id, source, table_name, expr, sql }));
   const mapped = new Set();
   // 每条真值口径由哪几行确认映射算出来（按数判，不看名字）——recall@k 的答案卷
   const rowsFor = new Map();
@@ -292,10 +306,7 @@ const main = async () => {
         rows.push({ i, text: `FAILED  ${q.id} — ${String(e.message).slice(0, 120)}` });
         return;
       }
-      r.exchange = r.conversation
-        ? JSON.parse(psql(`SELECT coalesce(json_agg(tool_exchange), '[]') FROM conversation_messages
-                            WHERE conversation_id = '${r.conversation}' AND role = 'assistant'`))
-        : [];
+      r.exchange = r.conversation ? exchangesFromDb(r.conversation) : [];
     }
     const sqls = sqlsIn(r.exchange);
     // **第一行的每一列都算数。** 模型问「平均行金额」跑的是

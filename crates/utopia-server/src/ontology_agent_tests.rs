@@ -267,7 +267,7 @@ impl Fx {
                     (SELECT count(*) FROM jobs WHERE (CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.kb_id')) AS CHAR) COLLATE utf8mb4_0900_as_cs)=?),
                     (SELECT count(*) FROM ontology_regression_cases WHERE kb_id=?)",
         )
-        .bind((self.kb).clone()).bind((key).clone()).bind((self.kb).clone()).bind((key).clone()).bind((self.kb).clone()).bind((key).clone()).bind(self.kb.to_string()).bind((self.kb).clone())
+        .bind((self.kb).clone()).bind(key).bind((self.kb).clone()).bind(key).bind((self.kb).clone()).bind(key).bind(self.kb.to_string()).bind((self.kb).clone())
         .fetch_one(&self.pool)
         .await?)
     }
