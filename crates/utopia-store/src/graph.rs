@@ -1470,7 +1470,7 @@ async fn edges_among(
          UNION ALL
          SELECT d.id, d.subject_id AS source, d.object_id AS target,
                 r.key AS predicate, r.label AS label, CAST(NULL AS CHAR) AS said_as,
-                FALSE AS inferred, TRUE AS derived, ru.kind AS rule,
+                FALSE AS inferred, TRUE AS derived, COALESCE(ru.kind, 'business') AS rule,
                 -- OB 的 JSON_ARRAYAGG 不支持 ORDER BY，也不保证元素顺序：先把前提按 seq
                 -- 排好再聚（派生链的顺序是证明树的层次，丢了就读不出推导路径）
                 COALESCE((SELECT JSON_ARRAYAGG(p.premise) FROM
@@ -1482,7 +1482,7 @@ async fn edges_among(
                 d.valid_from AS holds_from, d.valid_to AS holds_to, d.confidence,
                 FALSE AS contested, FALSE AS blocked
          FROM derived_facts d JOIN relation_types r ON r.id = d.predicate_id
-                              JOIN rules ru ON ru.id = d.rule_id
+                              LEFT JOIN rules ru ON ru.id = d.rule_id
          WHERE d.kb_id = ? AND {derived_held}
            AND d.subject_id IN (SELECT UUID_TO_BIN(_j.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j)
            AND d.object_id IN (SELECT UUID_TO_BIN(_j2.v) FROM JSON_TABLE(CAST(? AS JSON), '$[*]' COLUMNS (v VARCHAR(36) PATH '$')) _j2)
