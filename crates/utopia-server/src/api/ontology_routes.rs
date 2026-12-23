@@ -229,6 +229,9 @@ pub async fn create_entity_type(
         json!({ "key": key, "label": req.label.trim() }),
     )
     .await;
+    if let Err(e) = utopia_store::domains::assign_element_by_key(&state.pool, kb_id, key).await {
+        tracing::warn!(%kb_id, key, error = %e, "新建类自动归入业务域失败");
+    }
     // 本体多了一个类：类别词的绑定里那些「没有」和「没定」的要重判（0044 对齐第一片）。
     // 先补它的向量，候选类的检索才找得到它
     let _ = reindex_then_align(&state, kb_id, "align_types").await;
@@ -422,6 +425,9 @@ pub async fn create_relation_type(
         json!({ "key": key, "label": req.label.trim(), "temporal": req.temporal, "kind": kind }),
     )
     .await;
+    if let Err(e) = utopia_store::domains::assign_element_by_key(&state.pool, kb_id, key).await {
+        tracing::warn!(%kb_id, key, error = %e, "新建属性/关系自动归入业务域失败");
+    }
     Ok(Json(json!({ "id": id })))
 }
 
@@ -615,11 +621,19 @@ pub struct DecideProposalReq {
 /// 这些和状态一起提交，只有 `/ontology/proposals/adopt` 做得到（0061 决定 3）
 pub async fn decide_proposal(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: crate::auth::SessionOrToken,
     Path(kb_id): Path<Uuid>,
     Json(req): Json<DecideProposalReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let user = caller.user.clone();
+    let curator_domain = super::domains_routes::require_proposal_reviewer(
+        &state,
+        &caller,
+        kb_id,
+        &req.section,
+        &req.key,
+    )
+    .await?;
     if req.status == "adopted" {
         return Err(AppError::invalid(
             "adoption_endpoint",
@@ -639,6 +653,24 @@ pub async fn decide_proposal(
         user.id,
     )
     .await?;
+    let _ = utopia_store::audit::record(
+        &state.pool,
+        Some(kb_id),
+        user.id,
+        "ontology_proposal.rejected",
+        req.section.trim_end_matches('s'),
+        None,
+        utopia_store::audit::via_token(
+            json!({
+                "section": req.section,
+                "key": req.key,
+                "domain_id": curator_domain,
+            }),
+            caller.token_id(),
+        ),
+    )
+    .await;
+    state.emit_review(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 

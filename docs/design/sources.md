@@ -2,7 +2,7 @@
 
 Records: [0013] (connectors), [0074] (Google Drive), [0023] and [0033] (RSS), [0039] (chunks), [0040] (origin and media),
 [0035] (vector index), [0036] d7 (schema documents), [0005] (sync alerts), [0022] and [0045] d3
-(document dates), [0016] E.
+(document dates), [0016] E, [0076] (snippets).
 
 ## What it does today
 
@@ -129,6 +129,23 @@ so retrieval rewinds [0019].
 
 **A schema document is a search corpus, not a source of facts**: a mounted database's schema is
 indexed and never extracted (`sources.config.extract`) [0036 d7].
+
+**Snippets** [0076]. A `snippets` source is the lightweight sync layer for glossary, metric-definition
+and wiki exports: `config.format` is `csv`, `json` or `glossary_md` (read from the URL suffix when the
+config does not say), and every entry is normalised to one snippet (key, title, kind `term` / `metric`
+/ `wiki` / `csv_row` / `custom`, definition, formula, unit, owner, aliases, tags) and rendered as one
+Markdown document, so a snippet is one `documents` row under its `external_key` plus one `snippets`
+metadata row; chunking, embedding, retrieval and citation are the existing ones and no second index
+exists. A round is a full reconciliation: an entry the feed no longer lists gets the `missing_since`
+tombstone and comes back when the feed lists it again, a re-run writes no duplicate, and
+`source_sync_runs.summary` keeps `added / updated / unchanged / tombstoned / refused`.
+`GET /kbs/{id}/sources/{source_id}/sync/preview` returns the diff (`discovered`, `added`, `updated`,
+`unchanged`, `tombstoned`, `live`, `delete_ratio`, `threshold`, `would_refuse`) and writes nothing,
+sharing the judgement the run itself uses; when the tombstones would exceed `delete_ratio_threshold`
+of the live snippets — 0.75 by default, overridable in the source's config — the run is recorded as
+`refused` with its `refused_reason` and no document changes, and only an `acknowledge_bulk_delete` on
+`POST /kbs/{id}/sources/{source_id}/sync` from an editor or above, audited as
+`source.bulk_delete_acknowledged` before the run is queued, lets it proceed.
 
 ## Why
 

@@ -253,13 +253,36 @@ pub struct AdoptReq {
 /// 复用时，代理读过之后人另定了、和提案不一样的形状或类别词留着没写，列在 `skipped` 里
 pub async fn adopt(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: crate::auth::SessionOrToken,
     Path(kb_id): Path<Uuid>,
     Json(req): Json<AdoptReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
+    let user = caller.user.clone();
+    let curator_domain = super::domains_routes::require_proposal_reviewer(
+        &state,
+        &caller,
+        kb_id,
+        &req.section,
+        &req.key,
+    )
+    .await?;
     let adopted =
         ontology_agent::adopt(&state, kb_id, &req.section, &req.key, req.edits, user.id).await?;
+    if let Some(did) = curator_domain {
+        let _ = utopia_store::audit::record(
+            &state.pool,
+            Some(kb_id),
+            user.id,
+            "ontology_proposal.adopted_by_curator",
+            req.section.trim_end_matches('s'),
+            Some(adopted.id),
+            utopia_store::audit::via_token(
+                json!({ "section": req.section, "key": req.key, "domain_id": did }),
+                caller.token_id(),
+            ),
+        )
+        .await;
+    }
     Ok(Json(
         json!({ "id": adopted.id, "skipped": adopted.skipped }),
     ))

@@ -2,7 +2,8 @@
 
 Records: [0014] (tokens and MCP scope), [0020] (the export and the read contract), [0026] (why on
 every decision), [0025] d1 (only people write precedent), [0005] d3 and d4 (visibility), [0013]
-(credentials), [0034] d5 and d6 (roles for actions), [0016] E, [0066] (exchanging an ID token).
+(credentials), [0034] d5 and d6 (roles for actions), [0016] E, [0066] (exchanging an ID token),
+[0076] (domain approval and the agent red lines).
 
 ## What it does today
 
@@ -37,6 +38,17 @@ accepts an ID token from the configured issuer whose audience is in
 identity the person linked themselves, spends it once (`oidc_exchanges`) and audits
 `auth.oidc_exchange`; with no trusted audience the endpoint is a 404. Forced JWKS refreshes are at
 most one a minute per URL [0066].
+
+**A domain curator approves inside one domain, and a token never approves** [0076]. Domain membership
+(`ontology_domain_members`, `viewer` or `curator`) is additive: the KB role check always runs first, a
+curator of an unarchived domain gains that domain's page publishing and proposal review and nothing
+else, and no domain opens a read the KB role does not already allow. The page routes accept a session
+or a token and refuse a personal token outright, so an agent with `write` scope creates and edits
+only its own `draft` pages (`created_via = 'agent'`, `created_token_id` set) and never publishes,
+unpublishes, soft-deletes or adopts; every attempt, refused or not, lands in the ledger as
+`domain_page.publish_forbidden`, `domain_page.published` and their unpublish and delete pairs, and
+MCP feedback writes `ontology_feedback.submitted` or `ontology_feedback.skipped` with the token id in
+the detail.
 
 **The audit ledger.** `audit_events` records what people did, with an actor and an `actor_label`
 snapshot, kept forever, never a notification: entity retypes and renames with before and after,

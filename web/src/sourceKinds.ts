@@ -26,6 +26,7 @@ export const CREATABLE_SOURCE_KINDS = [
   "api",
   "statements",
   "custom",
+  "snippets",
 ] as const;
 
 export type CreatableSourceKind = (typeof CREATABLE_SOURCE_KINDS)[number];

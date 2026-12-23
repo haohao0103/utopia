@@ -388,6 +388,11 @@ async fn sync_schema_doc(state: &AppState, kb_id: Uuid, ds_id: Uuid) -> anyhow::
     )
     .await?;
     state.emit_source(kb_id);
+    // 来源元数据刚写入：按规则把表与模式归入未归档域（0077 §5.3）；
+    // 失败只告警，不推翻这次同步
+    if let Err(e) = utopia_store::domains::reconcile_tables_schemas(&state.pool, kb_id).await {
+        tracing::warn!(%kb_id, %ds_id, error = %e, "数据源结构同步后自动归入业务域失败");
+    }
     Ok(tables)
 }
 

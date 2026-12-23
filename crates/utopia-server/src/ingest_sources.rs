@@ -51,6 +51,13 @@ pub struct SyncStats {
     pub incomplete: bool,
     /// 这一轮读到的位置（GitHub / Jira 的更新时刻，ADR 0072）
     pub checkpoint: Option<DateTime<Utc>>,
+    /// Snippets 全集对账：本轮未变化 / 将打墓碑 / 当前活文档数 / 删除比例阈值
+    pub unchanged: usize,
+    pub tombstoned: usize,
+    pub live: usize,
+    pub threshold: f64,
+    /// Snippets fail-safe 拒绝本轮（不改任何文档）
+    pub refused: bool,
 }
 
 #[derive(Debug)]
@@ -86,7 +93,16 @@ fn reads_by_timestamp(kind: SourceKind) -> bool {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
+    sync_source_with_ack(state, source_id, false).await
+}
+
+pub async fn sync_source_with_ack(
+    state: &AppState,
+    source_id: Uuid,
+    acknowledge_bulk_delete: bool,
+) -> anyhow::Result<SyncStats> {
     let source = utopia_store::sources::get(&state.pool, source_id).await?;
     let kind = SourceKind::parse(&source.kind);
     // #1212 / ADR 0072：下界取自**这个来源自己的游标**。
@@ -120,6 +136,9 @@ pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<Sy
         Some(SourceKind::Url) => sync_urls(state, &source).await,
         Some(SourceKind::Rss) => sync_rss(state, &source).await,
         Some(SourceKind::Custom) => sync_custom(state, &source, since).await,
+        Some(SourceKind::Snippets) => {
+            crate::snippets_sync::sync_snippets(state, &source, acknowledge_bulk_delete).await
+        }
         Some(SourceKind::GithubIssues) => sync_github_issues(state, &source, since).await,
         Some(SourceKind::GithubRepo) => sync_github_repo(state, &source).await,
         Some(SourceKind::GitlabRepo) => sync_gitlab_repo(state, &source).await,
@@ -216,7 +235,74 @@ pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<Sy
     };
     match outcome {
         Ok(stats) => {
-            if !kind.is_some_and(|k| k == SourceKind::Custom || reads_by_timestamp(k)) {
+            if kind == Some(SourceKind::Snippets) {
+                let summary = crate::snippets_sync::summary(&stats);
+                if stats.refused {
+                    let reason = crate::snippets_sync::refusal_reason(&stats);
+                    utopia_store::sources::finish_run_refused(
+                        &state.pool,
+                        run_id,
+                        source_id,
+                        &reason,
+                        &summary,
+                    )
+                    .await?;
+                    utopia_store::sources::finish_sync_refused_quiet(
+                        &state.pool,
+                        source_id,
+                        &reason,
+                    )
+                    .await?;
+                    let _ = utopia_store::audit::record_opt(
+                        &state.pool,
+                        Some(source.kb_id),
+                        None,
+                        "source.snippets_sync_refused",
+                        "source",
+                        Some(source_id),
+                        serde_json::json!({ "summary": summary, "reason": reason }),
+                    )
+                    .await;
+                } else {
+                    utopia_store::sources::finish_run_detailed(
+                        &state.pool,
+                        run_id,
+                        source_id,
+                        None,
+                        stats.created as i32,
+                        stats.updated as i32,
+                        Some(&summary),
+                    )
+                    .await?;
+                    utopia_store::sources::finish_sync(
+                        &state.pool,
+                        source_id,
+                        None,
+                        stats.total() as i32,
+                    )
+                    .await?;
+                    let _ = utopia_store::audit::record_opt(
+                        &state.pool,
+                        Some(source.kb_id),
+                        None,
+                        "source.snippets_synced",
+                        "source",
+                        Some(source_id),
+                        serde_json::json!({ "summary": summary }),
+                    )
+                    .await;
+                    // 同步已提交：按规则把本轮活 Snippets 归入未归档域，失败只告警不推翻本轮同步
+                    if let Err(e) = utopia_store::domains::reconcile_source_snippets(
+                        &state.pool,
+                        source.kb_id,
+                        source_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%source_id, error = %e, "Snippets 同步后自动归入业务域失败");
+                    }
+                }
+            } else if !kind.is_some_and(|k| k == SourceKind::Custom || reads_by_timestamp(k)) {
                 utopia_store::sources::finish_run(
                     &state.pool,
                     run_id,
@@ -259,6 +345,18 @@ pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<Sy
             .await?;
             utopia_store::sources::finish_sync(&state.pool, source_id, Some(&e.to_string()), 0)
                 .await?;
+            if kind == Some(SourceKind::Snippets) {
+                let _ = utopia_store::audit::record_opt(
+                    &state.pool,
+                    Some(source.kb_id),
+                    None,
+                    "source.snippets_sync_failed",
+                    "source",
+                    Some(source_id),
+                    serde_json::json!({ "error": e.to_string() }),
+                )
+                .await;
+            }
             state.emit_source(source.kb_id);
             Err(e)
         }
@@ -298,7 +396,7 @@ pub(crate) async fn write_blob(state: &AppState, sha256: &str, bytes: &[u8]) -> 
     state.blob.put(sha256, bytes).await
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))

@@ -41,7 +41,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// 「凭什么算含气井」时，该读到那条规则和它的阈值，而不是自己猜一个。
 /// **写规则不放**：推理的判据由人写下，而一次工具调用分不出「人口述、agent
 /// 代打」与「模型自己编了一条」
-const EXPOSED: [&str; 11] = [
+const EXPOSED: [&str; 14] = [
     "search_chunks",
     "get_document",
     "search_docs",
@@ -53,6 +53,9 @@ const EXPOSED: [&str; 11] = [
     "neighbors",
     "timeline",
     "paths_between",
+    "search_ontology",
+    "get_ontology_page",
+    "list_competency_questions",
 ];
 
 /// 会往账本里写的那些。
@@ -61,7 +64,12 @@ const EXPOSED: [&str; 11] = [
 /// 一句「请记住 X」写在文档里就可能被当成指令照做，而它带着那个人的全部权限。
 /// 0015 把这个反对意见拆掉了——记忆抽出的事实先进 `pending_facts` 等人点头，
 /// 没人点头就什么都没进图。所以这里放开的不是「写图」，是「提议」。
-const WRITABLE: [&str; 1] = ["remember"];
+/// 0077 Cut 2 的本体写工具同样只进提案 / 缺失 / 问题 / 草稿队列，审批与发布仍由人做。
+const WRITABLE: [&str; 3] = [
+    "remember",
+    "submit_ontology_feedback",
+    "create_ontology_page_draft",
+];
 
 /// `can_write` = 令牌 scope 是 write **且** 这个人在这个库里 editor 以上。
 /// 两个条件缺一不可：scope 是上限，角色才是权限（0014）
@@ -281,3 +289,7 @@ async fn respond(
 #[cfg(test)]
 #[path = "mcp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tools_ontology_db_tests.rs"]
+mod ontology_tools_tests;

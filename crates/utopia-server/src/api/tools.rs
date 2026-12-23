@@ -247,6 +247,17 @@ pub async fn dispatch(
         "rule_matches" => rule_matches(ctx, args).await,
         "query_data" if !ctx.mounted_sources.is_empty() => query_data(ctx, args).await,
         "remember" if ctx.can_write => remember(ctx, args).await,
+        "search_ontology" => super::tools_ontology::search_ontology(ctx, sink, args).await,
+        "get_ontology_page" => super::tools_ontology::get_ontology_page(ctx, sink, args).await,
+        "list_competency_questions" => {
+            super::tools_ontology::list_competency_questions(ctx, sink, args).await
+        }
+        "submit_ontology_feedback" => {
+            super::tools_ontology::submit_ontology_feedback(ctx, sink, args).await
+        }
+        "create_ontology_page_draft" => {
+            super::tools_ontology::create_ontology_page_draft(ctx, sink, args).await
+        }
         other => ToolResult::new(
             format!("Unknown tool: {other}"),
             Step::new("tool", other, "unknown")

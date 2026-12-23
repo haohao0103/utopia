@@ -739,6 +739,26 @@ pub async fn apply(
     }
     utopia_store::ontology::link_domains_ranges_bulk(&state.pool, &attr_links, &[]).await?;
 
+    // 新建的元素按规则自动归入未归档域（0077 §5.2）；只归本次新建的，
+    // 已存在元素的归属不在导入里被改写。失败只告警，不推翻这次导入
+    let mut new_elements: Vec<(String, String)> = new_classes
+        .iter()
+        .map(|(key, ..)| ("entity_type".to_string(), key.clone()))
+        .collect();
+    new_elements.extend(
+        new_rels
+            .iter()
+            .map(|r| ("relation_type".to_string(), r.key.clone())),
+    );
+    new_elements.extend(
+        new_attrs
+            .iter()
+            .map(|a| ("attribute_type".to_string(), a.key.clone())),
+    );
+    if let Err(e) = utopia_store::domains::assign_elements(&state.pool, kb_id, &new_elements).await {
+        tracing::warn!(%kb_id, error = %e, "OWL 导入后自动归入业务域失败");
+    }
+
     let summary = serde_json::json!({
         "classes_created": created_classes,
         "classes_updated": updated_classes,

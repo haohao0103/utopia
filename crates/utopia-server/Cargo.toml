@@ -42,6 +42,8 @@ flate2.workspace = true
 reqwest.workspace = true
 # 方舟 OCR 把 PDF 写到临时目录给 Poppler 渲染（readers/ark_ocr.rs）
 tempfile.workspace = true
+# Snippets feed 的 CSV 解析（0077 Cut 1.1）
+csv.workspace = true
 
 feed-rs.workspace = true
 async-trait = "0.1.92"

@@ -91,6 +91,41 @@ pub async fn hybrid(
         .collect())
 }
 
+/// 按业务域过滤的混合检索（0077 Cut 1.2）：只在属于该域的活 snippet 文档与该域已发布页面
+/// 的物化文档里召回（复用既有两路与排序，不建独立索引）。归档域也可按其原归属检索过滤。
+pub async fn hybrid_in_domain(
+    state: &AppState,
+    kb_id: Uuid,
+    workspace_id: Uuid,
+    query: &str,
+    domain_id: Uuid,
+    top_k: usize,
+    embeddings: Option<&mut llm_util::EmbedCache>,
+) -> AppResult<Vec<ChunkView>> {
+    let ids = utopia_store::domains::document_ids_for_domain(&state.pool, kb_id, domain_id).await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (hits, _) = fused_hits(
+        state,
+        kb_id,
+        workspace_id,
+        query,
+        Recall {
+            per_channel: RECALL_PER_CHANNEL.max(top_k),
+            as_of: None,
+            documents: Some(&ids),
+        },
+        embeddings,
+    )
+    .await?;
+    Ok(hits
+        .into_iter()
+        .take(top_k)
+        .map(|hit| hit.chunk.chunk)
+        .collect())
+}
+
 /// 一页命中（#1271）。每一页都向每路要同样的 `MAX_DEPTH` 条，所以各页切的是
 /// 同一张融合表：页与页不重不漏。到了 `MAX_DEPTH` 的那一页没有下一页（再翻就是 422），
 /// `has_more` 是 false

@@ -6,6 +6,9 @@ mod chat;
 mod chat_context;
 mod datasource_routes;
 pub(crate) mod documents_routes;
+mod domains_routes;
+#[cfg(test)]
+mod domains_db_tests;
 mod events_routes;
 mod export_routes;
 mod google_drive_routes;
@@ -31,6 +34,7 @@ mod static_files_tests;
 mod token_routes;
 mod tools;
 mod tools_graph;
+mod tools_ontology;
 mod workspaces;
 
 use axum::extract::DefaultBodyLimit;
@@ -178,6 +182,83 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/kbs/{id}/readiness", get(kbs::readiness))
         .route("/kbs/{id}/members", get(kbs::members))
         .route("/kbs/{id}/audit", get(kbs::audit_log))
+        // 业务域（0077 Cut 1.2）与 Ontology Pages（Cut 1.3）
+        .route(
+            "/kbs/{id}/domains",
+            get(domains_routes::list_domains).post(domains_routes::create_domain),
+        )
+        .route(
+            "/kbs/{id}/domains/reconcile",
+            post(domains_routes::reconcile),
+        )
+        .route(
+            "/kbs/{id}/domains/objects",
+            put(domains_routes::upsert_object_assignment),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}",
+            get(domains_routes::get_domain)
+                .patch(domains_routes::update_domain)
+                .delete(domains_routes::archive_domain),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/archive",
+            post(domains_routes::archive_domain),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/unarchive",
+            post(domains_routes::unarchive_domain),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/rules",
+            get(domains_routes::list_rules).post(domains_routes::add_rule),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/rules/{rule_id}",
+            axum::routing::delete(domains_routes::delete_rule),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/members",
+            get(domains_routes::list_members),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/members/{user_id}",
+            put(domains_routes::set_member).delete(domains_routes::remove_member),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/objects",
+            get(domains_routes::list_domain_objects),
+        )
+        .route(
+            "/kbs/{id}/domains/{domain_id}/search",
+            post(domains_routes::search_in_domain),
+        )
+        .route(
+            "/kbs/{id}/pages",
+            get(domains_routes::list_pages).post(domains_routes::create_page),
+        )
+        .route(
+            "/kbs/{id}/pages/{page_id}",
+            get(domains_routes::get_page)
+                .patch(domains_routes::update_page)
+                .delete(domains_routes::delete_page),
+        )
+        .route(
+            "/kbs/{id}/pages/{page_id}/publish",
+            post(domains_routes::publish_page),
+        )
+        .route(
+            "/kbs/{id}/pages/{page_id}/unpublish",
+            post(domains_routes::unpublish_page),
+        )
+        .route(
+            "/kbs/{id}/pages/{page_id}/links",
+            put(domains_routes::put_page_links).post(domains_routes::add_page_link),
+        )
+        .route(
+            "/kbs/{id}/pages/{page_id}/links/{target_kind}/{target_id}",
+            axum::routing::delete(domains_routes::delete_page_link),
+        )
         // 整库导出为 RDF（0020）。viewer 就能导：能看见的东西本来就能一条条抄走，
         // 拦在这里只是让诚实的人多花点力气
         .route("/kbs/{id}/export", get(export_routes::export))
@@ -478,6 +559,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route(
             "/kbs/{id}/sources/{source_id}/runs",
             get(sources_routes::runs),
+        )
+        .route(
+            "/kbs/{id}/sources/{source_id}/sync/preview",
+            get(sources_routes::preview_sync),
         )
         // 按推送时的 external_id 读回文档（#1276）：id 里可能有 `/`，所以走查询参数
         .route(

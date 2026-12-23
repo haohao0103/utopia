@@ -249,6 +249,7 @@ pub async fn install(
             .await?
             .into_iter()
             .collect();
+    let mut new_elements: Vec<(String, String)> = Vec::new();
     for pack in &packs {
         for c in &pack.classes {
             if classes.contains_key(&c.key) {
@@ -278,6 +279,7 @@ pub async fn install(
             )
             .await?;
             classes.insert(c.key.clone(), id);
+            new_elements.push(("entity_type".to_string(), c.key.clone()));
             report.classes += 1;
         }
         for a in &pack.attributes {
@@ -313,6 +315,7 @@ pub async fn install(
             )
             .await?;
             properties.insert(a.key.clone(), id);
+            new_elements.push(("attribute_type".to_string(), a.key.clone()));
             report.properties += 1;
         }
         for r in &pack.relations {
@@ -356,6 +359,7 @@ pub async fn install(
             )
             .await?;
             properties.insert(r.key.clone(), id);
+            new_elements.push(("relation_type".to_string(), r.key.clone()));
             report.properties += 1;
         }
         // 规则排在类与属性之后：条件与结论指向的键此时都已建好。同名的跳过，
@@ -523,6 +527,10 @@ pub async fn install(
             std::time::Duration::from_secs(2),
         )
         .await?;
+    }
+    // 装完按规则把新元素归入未归档域（0077 §5.2）；失败只告警，不推翻这次安装
+    if let Err(e) = utopia_store::domains::assign_elements(pool, kb_id, &new_elements).await {
+        tracing::warn!(%kb_id, error = %e, "场景包装入后自动归入业务域失败");
     }
     if !report.skipped.is_empty() {
         tracing::info!(%kb_id, skipped = ?report.skipped, "场景包有跳过的元素");

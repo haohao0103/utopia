@@ -49,6 +49,11 @@ Three methods are served:
 | `rule_matches` | The entities a business rule currently marks, with its premises. Takes a business rule ID from `list_rules` |
 | `search_docs` | The platform's own manual, for questions about how the platform works. Never the user's documents |
 | `remember` | Record one sentence into the base's memory. **Needs a `write` token held by an editor**; a token without it does not see this tool in `tools/list`, and calling it anyway says why |
+| `search_ontology` | Search ontology classes, properties and published pages by `query` (optional filter `types` — `entity_type`, `relation_type`, `attribute_type`, `page`, `competency_question`, `snippet` — plus optional `domain_id` and `limit`). Draft edits that have not been published never appear; a page edited after publishing keeps serving its last published version until republished or withdrawn. Domain visibility matches the web app |
+| `get_ontology_page` | Read one ontology page by `page_id` or `slug`, with its links. Anyone who can open the base reads the published version (or its last published text while an edit is still an unpublished draft); only the creator sees an unpublished agent draft through this tool, and a withdrawn or deleted page reads as not found. Published pages also carry a citation `[n]` backed by `sources` |
+| `list_competency_questions` | List competency questions (`status` defaults to `all`; filter with `accepted`, `proposed`, `rejected` or `retired`) with the latest check result and an aggregate answer report. Optional `limit` (default 50, max 200) |
+| `submit_ontology_feedback` | **Needs a `write` token held by an editor.** Submit `kind` (`missing_entity_type`, `missing_relation_type`, `missing_attribute_type`, `proposal_entity_type`, `proposal_relation_type`, `proposal_attribute_type`, `proposal_map_to`, `proposal`, `wrong_definition`, `missing_competency_question`, `wrong_competency_question` or `missing_page`) with `key` / `label` / `question` / `title` as appropriate, plus at least one evidence reference (`chunk_ids`, `document_ids`, `snippet_ids`, `page_ids`, or an `evidence` object holding them). **Every cited id must belong to this knowledge base — a cross-base citation rejects the whole call with zero rows written.** Feedback only enters the existing review queues: proposals go to `ontology_proposals` (`open`, deduplicated per key while open, and a previously rejected key remembers its rejection), misses to `ontology_misses`, competency questions as `proposed`, and `missing_page` as a draft page. Nothing is published directly |
+| `create_ontology_page_draft` | **Needs a `write` token held by an editor.** Create or edit an **agent draft page** (`title`, `body`, `slug`, `summary`, `links`, optional `domain_id` or `page_id`) with `created_via = 'agent'` and `status = 'draft'`. Agents can only create new drafts or edit drafts they themselves created via this agent path — never a person's draft, never an already published page. **`status` must be omitted or `draft`: an agent token can never publish, unpublish or delete a page.** Publishing stays a person's action in the web session (ADR 0076) |
 
 The two time axes matter here. `at` reads **world time** (when something was true); `as_of` reads **record time** (what the platform held at that moment, before it revised it), and `changes` lists what moved on that axis in a window. They are separate parameters on purpose: folded into one they would answer "what happened in March" with "what we learned in March", and both look plausible.
 
@@ -107,7 +112,12 @@ versioned snapshot of the evidence set.
 
 `find_entities`, `search_chunks`, `entity_facts` and `changes` return a JSON object
 in `result.structuredContent`, beside the unchanged human-readable `content`.
-No extra argument or protocol upgrade is needed. Other tools remain text-only.
+No extra argument or protocol upgrade is needed. The ontology tools above also
+return `structuredContent` (`items` and `sources` for `search_ontology`; `found`,
+`view`, `page`, `links`, `citation` and `sources` for `get_ontology_page`; `questions`,
+`returned` and `report` for `list_competency_questions`; the created record or queue
+entry for the two write tools), and `sources` lists the citation numbers for MCP
+clients that have no UI source panel. Other tools remain text-only.
 Read the JSON field directly; the text is presentation, not a format to parse.
 
 Every structured result includes `kb_id`. IDs are opaque UUID strings, timestamps

@@ -982,6 +982,13 @@ pub async fn adopt(
     state.emit_graph(kb_id);
     if section == "map_to" {
         state.emit_review(kb_id);
+    } else {
+        // 采纳已提交：按规则给新本体元素归入未归档域，失败只告警不推翻采纳
+        if let Err(e) =
+            utopia_store::domains::assign_element_by_key(pool, kb_id, key).await
+        {
+            tracing::warn!(%kb_id, key, error = %e, "提案采纳后自动归入业务域失败");
+        }
     }
     Ok(adopted)
 }

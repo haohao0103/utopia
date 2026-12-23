@@ -3,7 +3,7 @@
 The ontology is the vocabulary a base answers questions in: classes, relations, attributes and their
 declarations. This file says where that vocabulary comes from, how it is governed, and how it binds
 to what documents say. Records: [0001], [0003], [0006], [0007], [0008], [0009], [0012], [0036],
-[0037], [0044]. The review side of proposals is in [governance](governance.md), the schema side of
+[0037], [0044], [0076]. The review side of proposals is in [governance](governance.md), the schema side of
 mappings in [lakehouse-and-actions](lakehouse-and-actions.md), the extraction contract in
 [extraction](extraction.md).
 
@@ -236,6 +236,33 @@ never auto-adopted, and with the typed path gone it receives no new input until 
 **Language.** `label` is data and follows no switch; `key` is never translated; `description` follows
 `knowledge_bases.ontology_lang` because it was the line the model read [0004]. With no ontology in
 the prompt, a description is read by people and by the aligner.
+
+**A page carries the prose the vocabulary lacks** [0076]. `ontology_pages` holds a base's business
+definitions, background, examples and 口径 notes beside the elements: `status` is `draft` or
+`published`, `created_via` is `person` or `agent`, `created_token_id` records the token an agent
+drafted through, `slug` is unique per base and `deleted_at` is the soft delete. `ontology_page_links`
+ties a page to an `entity_type`, `relation_type`, `attribute_type`, `competency_question` or
+`snippet`. Creating and editing a draft needs a KB editor or above; publishing, unpublishing and soft
+deletion need the domain's curator or a KB admin / owner, refuse a personal token outright even with
+`write` scope, and write both the refusal and the action to the audit ledger
+(`domain_page.published`, `domain_page.publish_forbidden`, and the unpublish and delete pairs).
+Publishing materialises the page into the existing document / chunk path through the base's pages
+source; editing a published page puts it back into `draft` and leaves the materialised document
+alone, so the published text stays retrievable until the new draft is published, while unpublishing
+and soft deletion withdraw it.
+
+**A domain groups, it never gates** [0076]. `ontology_domains` groups a base's tables, schemas,
+ontology elements, snippets and pages for navigation, retrieval filtering and scoped approval;
+`ontology_domain_rules` matches `tag_key`, `tag_value`, `table_prefix`, `schema_prefix` or
+`ontology_key` and the first matching rule in priority order assigns; assignments of elements, tables
+and schemas live in `ontology_domain_objects` and a snippet's in `snippets.domain_id`, a person can
+assign one by hand, and a re-run overwrites an assignment whenever a rule matches, so a manual
+assignment holds only while no rule claims the object. `POST /kbs/{id}/domains/reconcile` re-runs
+the whole base and a snippets sync re-runs its own source. Membership roles are `viewer` and `curator`:
+a curator of an unarchived domain gains only that domain's page approval and proposal review, never a
+read boundary and never a bypass of the KB role check, which always runs first; KB admins and owners
+manage every domain. Archiving sets `archived_at`: the rules stop matching and the curator's approval
+lapses, while existing assignments stay readable.
 
 ## Why
 

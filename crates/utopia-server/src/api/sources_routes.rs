@@ -1,6 +1,6 @@
 //! 来源管理 API + 文本推送摄入（ingest）。
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -154,7 +154,7 @@ pub async fn create(
     )
     .await?;
     // 拉取型来源建好立即同步一次（有配置即产出，无需等下一个调度周期）
-    if matches!(source.kind.as_str(), "url" | "rss" | "custom") {
+    if matches!(source.kind.as_str(), "url" | "rss" | "custom" | "snippets") {
         utopia_store::sources::enqueue_sync(&state.pool, source.id).await?;
     }
     // api 来源：生成专属推送密钥（此后可随时经 get_token 查看）
@@ -224,6 +224,9 @@ fn mask_secrets(source: utopia_core::models::Source) -> utopia_core::models::Sou
 fn validate_rss_config(kind: &str, config: &serde_json::Value) -> utopia_core::AppResult<()> {
     if kind == "rss" {
         utopia_store::sources::rss_content_mode(config)?;
+    }
+    if kind == "snippets" {
+        crate::snippets_sync::validate_config(config)?;
     }
     Ok(())
 }
@@ -397,18 +400,63 @@ pub async fn runs(
     Ok(Json(json!({ "runs": runs })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct SyncNowQuery {
+    /// Editor 及以上显式确认：放行 Snippets 超过删除比例阈值的全集对账（0077 Cut 1.1）
+    #[serde(default)]
+    pub acknowledge_bulk_delete: bool,
+}
+
 pub async fn sync_now(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<SyncNowQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    source_in_kb(&state, kb_id, source_id).await?;
+    let queued = utopia_store::sources::enqueue_sync_with_ack(
+        &state.pool,
+        source_id,
+        query.acknowledge_bulk_delete,
+    )
+    .await?;
+    if query.acknowledge_bulk_delete {
+        let _ = utopia_store::audit::record(
+            &state.pool,
+            Some(kb_id),
+            user.id,
+            "source.bulk_delete_acknowledged",
+            "source",
+            Some(source_id),
+            json!({ "acknowledge_bulk_delete": true }),
+        )
+        .await;
+    }
+    if queued {
+        state.emit_source(kb_id);
+    }
+    Ok(Json(json!({ "queued": queued })))
+}
+
+pub async fn preview_sync(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
-    source_in_kb(&state, kb_id, source_id).await?;
-    let queued = utopia_store::sources::enqueue_sync(&state.pool, source_id).await?;
-    if queued {
-        state.emit_source(kb_id);
+    let source = source_in_kb(&state, kb_id, source_id).await?;
+    if SourceKind::parse(&source.kind) != Some(SourceKind::Snippets) {
+        return Err(utopia_core::AppError::invalid(
+            "preview_not_supported",
+            "Sync preview is only available for snippets sources",
+        )
+        .into());
     }
-    Ok(Json(json!({ "queued": queued })))
+    let preview = crate::snippets_sync::preview(&state, &source)
+        .await
+        .map_err(|e| utopia_core::AppError::invalid("snippet_preview_failed", e.to_string()))?;
+    Ok(Json(json!(preview)))
 }
 
 #[derive(Deserialize)]

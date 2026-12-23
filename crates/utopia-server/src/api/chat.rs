@@ -231,6 +231,275 @@ pub(super) fn tools_schema(can_write: bool, data_source_names: &[String]) -> ser
             }));
         }
     }
+    if let Some(arr) = tools.as_array_mut() {
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_ontology",
+                "description": "Search the curated ontology of this knowledge base: entity types, \
+                    relation types, attribute types, published ontology pages, competency questions \
+                    and snippet summaries. Optionally filter by domain_id and types. Published pages \
+                    that were later edited back to draft still return their last published text.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Optional case-insensitive substring matched against names, keys, definitions or questions. Omit to list."
+                        },
+                        "domain_id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "Optional business domain uuid to restrict results to."
+                        },
+                        "types": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["entity_type", "relation_type", "attribute_type", "page", "competency_question", "snippet"]
+                            },
+                            "description": "Which kinds of ontology entries to return. Defaults to all kinds."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                            "description": "Maximum number of items to return (default 20)."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "get_ontology_page",
+                "description": "Read one ontology page by page_id or slug, with its links. By default only \
+                    published pages are returned; a draft page is only visible to the agent/user identity \
+                    that created it. For any other draft or a soft-deleted page, the result reports not found.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "page_id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "Page uuid. Provide either page_id or slug."
+                        },
+                        "slug": {
+                            "type": "string",
+                            "description": "Page slug. Provide either page_id or slug."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "list_competency_questions",
+                "description": "List the competency questions this knowledge base is meant to answer, \
+                    with each question's status and latest coverage check result, plus the overall \
+                    coverage report.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "status": {
+                            "type": "string",
+                            "enum": ["accepted", "proposed", "rejected", "retired", "all"],
+                            "description": "Filter by status (default all)."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Maximum number of questions to return (default 50)."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }));
+        if can_write {
+            arr.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "submit_ontology_feedback",
+                    "description": "Submit structured feedback into the existing human-governed queues: \
+                        missing ontology types go to ontology_misses, change proposals and wrong definitions \
+                        go to ontology_proposals, competency-question feedback goes to competency_questions \
+                        (status proposed), and missing_page creates a draft ontology page. Nothing here \
+                        directly edits or publishes the approved ontology. Evidence ids from this knowledge \
+                        base are required, and cross-base evidence is rejected.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "missing_entity_type", "missing_relation_type", "missing_attribute_type",
+                                    "proposal_entity_type", "proposal_relation_type", "proposal_attribute_type",
+                                    "proposal_map_to", "proposal", "wrong_definition",
+                                    "missing_competency_question", "wrong_competency_question", "missing_page"
+                                ],
+                                "description": "What kind of feedback this is."
+                            },
+                            "key": {
+                                "type": "string",
+                                "description": "Ontology element key (required for missing_* and proposal kinds)."
+                            },
+                            "question": {
+                                "type": "string",
+                                "description": "Competency question text (required for missing/wrong_competency_question)."
+                            },
+                            "expected_answer": {
+                                "type": "string",
+                                "description": "Optional expected answer or key facts for a competency question."
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Page title (required for missing_page)."
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "Markdown body (optional; used by missing_page drafts)."
+                            },
+                            "label": {
+                                "type": "string",
+                                "description": "Human-readable label for a proposed element (defaults to key)."
+                            },
+                            "description": {
+                                "type": "string",
+                                "description": "Proposed definition or description of the element."
+                            },
+                            "current_definition": {
+                                "type": "string",
+                                "description": "The current definition that looks wrong (for wrong_definition)."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Why you are submitting this feedback."
+                            },
+                            "example": {
+                                "type": "string",
+                                "description": "Concrete example text that triggered this gap or proposal."
+                            },
+                            "target_kind": {
+                                "type": "string",
+                                "enum": ["entity_type", "relation_type", "attribute_type", "map_to"],
+                                "description": "Target kind for generic 'proposal' or 'wrong_definition'."
+                            },
+                            "datatype": {
+                                "type": "string",
+                                "description": "Datatype for a proposed attribute type (default text)."
+                            },
+                            "domains": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Domain keys for a proposed relation type."
+                            },
+                            "ranges": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Range keys for a proposed relation type."
+                            },
+                            "serves": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Competency questions or goals this proposal serves."
+                            },
+                            "domain_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "Optional business domain uuid for a missing_page draft."
+                            },
+                            "evidence": {
+                                "type": "object",
+                                "description": "Evidence items from THIS knowledge base. At least one id list must be non-empty.",
+                                "properties": {
+                                    "chunk_ids": { "type": "array", "items": { "type": "string" } },
+                                    "document_ids": { "type": "array", "items": { "type": "string" } },
+                                    "snippet_ids": { "type": "array", "items": { "type": "string" } },
+                                    "page_ids": { "type": "array", "items": { "type": "string" } }
+                                }
+                            },
+                            "chunk_ids": { "type": "array", "items": { "type": "string" } },
+                            "document_ids": { "type": "array", "items": { "type": "string" } },
+                            "snippet_ids": { "type": "array", "items": { "type": "string" } },
+                            "page_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["kind"]
+                    }
+                }
+            }));
+            arr.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "create_ontology_page_draft",
+                    "description": "Create or update an agent-owned DRAFT ontology page for later human review. \
+                        Agents can only edit drafts they themselves created (created_via='agent'). It can never \
+                        publish or update a published page: publishing requires a curator or KB admin in a web \
+                        session. Omit page_id and pass a fresh slug to create a new draft.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "page_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "Existing draft page uuid to update (must be your own agent draft)."
+                            },
+                            "slug": {
+                                "type": "string",
+                                "description": "Slug for a new draft, or to locate your own existing draft."
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Page title (required when creating a new draft)."
+                            },
+                            "summary": {
+                                "type": "string",
+                                "description": "Short one-paragraph summary of the page."
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "Markdown body of the page."
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": ["draft"],
+                                "description": "Always draft. Passing 'published' is rejected."
+                            },
+                            "domain_id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "Optional business domain uuid. Pass null to clear on update."
+                            },
+                            "links": {
+                                "type": "array",
+                                "description": "Links from this page to ontology targets in the same knowledge base.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "target_kind": {
+                                            "type": "string",
+                                            "enum": ["entity_type", "relation_type", "attribute_type", "competency_question", "snippet"]
+                                        },
+                                        "target_id": {
+                                            "type": "string",
+                                            "format": "uuid"
+                                        }
+                                    },
+                                    "required": ["target_kind", "target_id"]
+                                }
+                            }
+                        },
+                        "required": []
+                    }
+                }
+            }));
+        }
+    }
     tools
 }
 

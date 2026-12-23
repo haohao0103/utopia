@@ -329,6 +329,8 @@ pub enum SourceKind {
     Memory,
     /// 老数据里 `sources.kind` 的默认值，没有对应的界面
     Upload,
+    /// 轻量知识同步层：Wiki 导出、术语表、指标口径、CSV 等外部条目归一化后物化为文档（0077）
+    Snippets,
 }
 
 impl SourceKind {
@@ -360,11 +362,15 @@ pub struct SyncRun {
     pub id: Uuid,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// running | ok | failed
+    /// running | ok | failed | refused
     pub status: String,
     pub created_docs: i32,
     pub updated_docs: i32,
     pub error: Option<String>,
+    /// 本次同步各分类计数：added / updated / unchanged / tombstoned / refused（0077）
+    pub summary: Option<serde_json::Value>,
+    /// 拒绝完成的原因（状态为 refused 时）：
+    pub refused_reason: Option<String>,
 }
 
 /// 分块的抽取产物视图（文档查看器右栏：这个 chunk 抽出了什么）。
@@ -1879,4 +1885,103 @@ pub struct TokenView {
     /// **撤销打戳不删行**：撤过这件事本身要留痕
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+/// 业务域（0077 Cut 1.2）：KB 内的检索分组、导航与审批分权容器。
+/// 归档用 `archived_at` 软删除，原归属保留可查。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OntologyDomain {
+    pub id: Uuid,
+    pub kb_id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub color: Option<String>,
+    pub created_by: Option<Uuid>,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OntologyDomainRule {
+    pub id: Uuid,
+    pub domain_id: Uuid,
+    pub kb_id: Uuid,
+    /// tag_key | tag_value | table_prefix | schema_prefix | ontology_key
+    pub match_kind: String,
+    pub match_value: String,
+    /// 数值越小优先级越高
+    pub priority: i32,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OntologyDomainMember {
+    pub domain_id: Uuid,
+    pub kb_id: Uuid,
+    pub user_id: Uuid,
+    /// viewer | curator
+    pub role: String,
+    pub added_by: Option<Uuid>,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DomainMemberView {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    pub role: String,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DomainObjectAssignment {
+    pub kb_id: Uuid,
+    /// table | schema | entity_type | relation_type | attribute_type
+    pub target_kind: String,
+    pub target_key: String,
+    pub domain_id: Option<Uuid>,
+    pub tags: Option<serde_json::Value>,
+    pub assigned_by: String,
+    pub updated_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OntologyPageRow {
+    pub id: Uuid,
+    pub kb_id: Uuid,
+    pub domain_id: Option<Uuid>,
+    pub title: String,
+    pub slug: String,
+    pub summary: Option<String>,
+    pub body: String,
+    pub status: String,
+    pub created_by: Option<Uuid>,
+    pub created_via: String,
+    pub created_token_id: Option<Uuid>,
+    pub updated_by: Option<Uuid>,
+    pub published_by: Option<Uuid>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OntologyPageLink {
+    pub page_id: Uuid,
+    pub target_kind: String,
+    pub target_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageLinkView {
+    pub target_kind: String,
+    pub target_id: Uuid,
+    pub key: String,
+    pub label: String,
 }

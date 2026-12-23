@@ -495,13 +495,26 @@ pub async fn due_sources(pool: &MySqlPool) -> AppResult<Vec<Source>> {
 
 /// 状态、任务和 worker 通知一起提交；已在队列/运行中则返回 false。
 pub async fn enqueue_sync(pool: &MySqlPool, id: Uuid) -> AppResult<bool> {
+    enqueue_sync_with_ack(pool, id, false).await
+}
+
+/// 与 enqueue_sync 相同，但把批量删除确认带进同步任务载荷（0077 Cut 1.1）。
+/// 只有 editor 及以上能通过 API 传入；任务执行侧按载荷决定是否放行超阈值的删除。
+pub async fn enqueue_sync_with_ack(
+    pool: &MySqlPool,
+    id: Uuid,
+    acknowledge_bulk_delete: bool,
+) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let queued = mark_queued_tx(&mut tx, id).await?;
     if queued {
         crate::jobs::enqueue_with_max_attempts_tx(
             &mut tx,
             "sync_source",
-            serde_json::json!({ "source_id": id }),
+            serde_json::json!({
+                "source_id": id,
+                "acknowledge_bulk_delete": acknowledge_bulk_delete
+            }),
             3,
         )
         .await?;
@@ -744,14 +757,71 @@ pub async fn finish_run(
     created_docs: i32,
     updated_docs: i32,
 ) -> AppResult<()> {
+    finish_run_detailed(
+        pool,
+        run_id,
+        source_id,
+        error,
+        created_docs,
+        updated_docs,
+        None,
+    )
+    .await
+}
+
+/// 带分类计数的同步收尾（0077）：summary 写入 source_sync_runs，不改变既有调用方语义。
+pub async fn finish_run_detailed(
+    pool: &MySqlPool,
+    run_id: Uuid,
+    source_id: Uuid,
+    error: Option<&str>,
+    created_docs: i32,
+    updated_docs: i32,
+    summary: Option<&serde_json::Value>,
+) -> AppResult<()> {
     sqlx::query(
         "UPDATE source_sync_runs SET finished_at = now(6), status = ?, error = ?,
-                created_docs = ?, updated_docs = ?
+                created_docs = ?, updated_docs = ?,
+                summary = CASE WHEN ? IS NULL THEN summary ELSE CAST(? AS JSON) END
          WHERE id = ?",
     )
-    .bind(if error.is_some() { "failed" } else { "ok" }).bind(error).bind(created_docs).bind(updated_docs).bind(run_id)
+    .bind(if error.is_some() { "failed" } else { "ok" })
+    .bind(error)
+    .bind(created_docs)
+    .bind(updated_docs)
+    .bind(summary.map(|v| v.to_string()))
+    .bind(summary.map(|v| v.to_string()))
+    .bind(run_id)
     .execute(pool)
     .await?;
+    prune_runs(pool, source_id).await?;
+    Ok(())
+}
+
+/// fail-safe 拒绝完成（0077 Cut 1.1）：本轮不改任何文档，运行记录记 refused。
+pub async fn finish_run_refused(
+    pool: &MySqlPool,
+    run_id: Uuid,
+    source_id: Uuid,
+    reason: &str,
+    summary: &serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE source_sync_runs SET finished_at = now(6), status = 'refused',
+                error = ?, refused_reason = ?, summary = CAST(? AS JSON)
+         WHERE id = ?",
+    )
+    .bind(reason)
+    .bind(reason)
+    .bind(summary.to_string())
+    .bind(run_id)
+    .execute(pool)
+    .await?;
+    prune_runs(pool, source_id).await?;
+    Ok(())
+}
+
+async fn prune_runs(pool: &MySqlPool, source_id: Uuid) -> AppResult<()> {
     // 每来源只留最近 50 条
     sqlx::query(
         "DELETE FROM source_sync_runs WHERE source_id = ? AND id NOT IN
@@ -764,9 +834,28 @@ pub async fn finish_run(
     Ok(())
 }
 
+/// 拒绝完成时来源状态不冒充成功：保留 failed + 原因，但不发同步失败告警。
+pub async fn finish_sync_refused_quiet(
+    pool: &MySqlPool,
+    id: Uuid,
+    reason: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE sources SET last_sync_status = 'failed', last_sync_error = ?,
+                last_sync_added = 0, last_sync_at = now(6)
+         WHERE id = ?",
+    )
+    .bind(reason)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn list_runs(pool: &MySqlPool, source_id: Uuid, limit: i64) -> AppResult<Vec<SyncRun>> {
     let rows: Vec<SyncRun> = sqlx::query_as(
-        "SELECT id, started_at, finished_at, status, created_docs, updated_docs, error
+        "SELECT id, started_at, finished_at, status, created_docs, updated_docs, error,
+                summary, refused_reason
          FROM source_sync_runs WHERE source_id = ?
          ORDER BY started_at DESC LIMIT ?",
     )

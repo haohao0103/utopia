@@ -3,7 +3,7 @@
 Records: [0042] (the loop), [0014] (MCP tools and scope), [0015] (`remember` and the nod), [0020]
 (the read contract), [0021] (rule tools), [0019] and [0022] (timed reads), [0035] (retrieval),
 [0011] and [0036] (mappings in the prompt), [0040] (origin in results), [0046] (where an app gets built),
-[0063] (stopping a generation).
+[0063] (stopping a generation), [0076] (the ontology tools).
 
 ## What it does today
 
@@ -67,6 +67,26 @@ previous turn's tool calls are replayed so the model knows what it did, not only
 what it said [0015]; a turn that gathers nothing, such as a restatement, keeps the previous answer's
 sources for the citation numbers it repeats (#943).
 
+**Ontology tools** [0076]. Five more tools sit in the same `tools.rs` dispatch and the same `chat.rs`
+definitions, so chat and MCP cannot drift. `search_ontology` reads classes, properties, pages,
+competency questions and snippets (`types` picks from `entity_type`, `relation_type`,
+`attribute_type`, `page`, `competency_question`, `snippet`; `domain_id` must belong to the base and
+not be archived): a page is returned only while its materialised document lives, and what comes back
+is the published text with a `[n]` citation, so an unpublished draft's title, summary and body never
+reach the caller. `get_ontology_page` takes a `page_id` or a `slug` and says which view answered
+(`published`, with the numbers in `structuredContent.sources`; `draft`, only for the agent that
+created it; `found: false` once the page is unpublished or soft-deleted).
+`list_competency_questions` returns the questions with their status, the latest evaluation and the
+aggregate report. `submit_ontology_feedback` and `create_ontology_page_draft` need `can_write`:
+feedback covers twelve kinds, carries at least one of `chunk_ids`, `document_ids`, `snippet_ids` and
+`page_ids`, and one id from another base refuses the whole submission as `evidence_outside_kb` with
+nothing written; what survives is a missing-type row (`origin = 'mcp'`, with the token and the
+evidence), an open proposal (`proposed_by = 'mcp_agent'`, the same `section` + `key` refreshing the
+open one instead of stacking, a key a person already rejected skipped and audited), a proposed
+competency question (`origin = 'agent'`, `status = 'proposed'`) or an agent draft page for a missing
+page. A draft tool creates or edits only the caller's own `created_via = 'agent'` draft and refuses
+any other status. No tool writes an ontology element or publishes a page.
+
 **Retrieval.** Hybrid: vector recall on `chunks.embedding` through the per-dimension HNSW index with
 `relaxed_order` iterative scan, plus full text in embedded Tantivy; both take `as_of`; full text is
 "now" only; neither takes `at` [0035, 0019, 0022]. Confirmed mappings and a schema document reach
@@ -94,7 +114,11 @@ propose [0015 d6].
 **MCP.** Streamable HTTP at `POST /api/v1/kbs/{kb_id}/mcp`, JSON responses, a personal token per
 person with scope read or write and a base list, every call re-authenticated and audited [0014].
 The external read contract is the RDF export; MCP fields documented in `web/src/docs/mcp.md` are
-removed or renamed only with a record, and clients tolerate additions [0020].
+removed or renamed only with a record, and clients tolerate additions [0020]. The tool list is
+filtered twice, by `EXPOSED` and then by `WRITABLE` against `can_write`, so a read-scope token does
+not see a write tool in `tools/list` and is refused when it calls one; the ontology tools sit in the
+same two lists, and no token reaches publishing, unpublishing, soft deletion or adoption, which stay
+session-only [0076].
 
 **Measured.** DeepSeek-V3 skips the tool on 1 to 3 of 12 data questions and Qwen2.5-72B on 0;
 prompt wording did not move it; the miss is recorded in `tool_exchange` and `sources` is empty,

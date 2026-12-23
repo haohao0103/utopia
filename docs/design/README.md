@@ -11,18 +11,18 @@ the dead ends behind one sentence of it. Records are cited as [0022]; issues and
 
 | File | What it covers |
 |---|---|
-| [ontology](ontology.md) | Classes, relations, attributes and their declarations; packs and OWL import; growth and adoption; the workbench and alignment over the open graph (0044) |
+| [ontology](ontology.md) | Classes, relations, attributes and their declarations; packs and OWL import; growth and adoption; the workbench and alignment over the open graph (0044); business domains and the two-state pages (0076) |
 | [extraction](extraction.md) | What extraction reads and writes, the open contract, drop signals, benches and thresholds |
 | [identity](identity.md) | Entities, names (0041), resolution, adjudication, merges and their undo |
 | [time](time.md) | Two clocks, the world axis and its precision, unknown bounds, the temporal engine, events, time mentions (0045) |
 | [ledger](ledger.md) | Facts and their layers, evidence, invalidation and supersedes, qualifiers, pending facts, purge, export |
 | [governance](governance.md) | Review queues, the governor and its gates, agent decisions, nods, the queue redesign (#725) |
 | [rules](rules.md) | Axioms, business rules, derived facts, proofs, contradictions |
-| [sources](sources.md) | Ingestion, connectors, documents and versions, chunks, media origins (0040), embeddings |
+| [sources](sources.md) | Ingestion, connectors, documents and versions, chunks, media origins (0040), embeddings, the snippets sync layer (0076) |
 | [lakehouse-and-actions](lakehouse-and-actions.md) | Query engines over mounted data, the semantic layer, declared actions |
-| [access-and-audit](access-and-audit.md) | Roles, tokens, credentials, the audit ledger, the export an auditor reads |
+| [access-and-audit](access-and-audit.md) | Roles, tokens, credentials, the audit ledger, the export an auditor reads, domain approval and the agent red lines (0076) |
 | [interface](interface.md) | Language, theme, alerts, the design rules, what the browse pages show |
-| [chat-and-mcp](chat-and-mcp.md) | The chat loop, tools, retrieval, `remember`, MCP |
+| [chat-and-mcp](chat-and-mcp.md) | The chat loop, tools, retrieval, `remember`, MCP, the ontology tools (0076) |
 
 ## What changed on 2026-09-16
 

@@ -32,6 +32,7 @@ mod ontology_index;
 mod ontology_packs;
 mod owl_import;
 mod pack_alignment;
+mod pages_service;
 mod phrase_alignment;
 mod pipeline;
 mod pushed_keys;
@@ -41,6 +42,7 @@ mod readers;
 mod retrieval;
 mod rss_full_content;
 mod scenario_packs;
+mod snippets_sync;
 mod search_recovery;
 mod state;
 mod ticket;
@@ -691,7 +693,14 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 source_id"))?;
-            ingest_sources::sync_source(st, source_id).await.map(|_| ())
+            let acknowledge_bulk_delete = job
+                .payload
+                .get("acknowledge_bulk_delete")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            ingest_sources::sync_source_with_ack(st, source_id, acknowledge_bulk_delete)
+                .await
+                .map(|_| ())
         }
         "hydrate_rss_entry" => {
             let source_id: Uuid = job
